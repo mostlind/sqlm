@@ -5,8 +5,8 @@ use rowan::TextRange;
 
 use crate::ast::{
     CallExpr, Cte, CteBody, DefKind, Definition, DeleteStmt, Expr, InsertStmt, JoinClause,
-    JoinKind, Literal, OrderItem, Param, SelectItem, SelectStmt, Stmt, TableAlias, TableFactor,
-    UpdateStmt, WithClause,
+    JoinKind, Literal, OrderItem, Param, SelectItem, SelectStmt, SetOpStmt, Stmt, TableAlias,
+    TableFactor, UpdateStmt, WithClause,
 };
 use crate::diagnostic::Diagnostic;
 use crate::resolver::{ResolvedProject, is_postgres_srf};
@@ -127,11 +127,17 @@ fn coerce_arg(arg: &Expr, param: &Param) -> Expr {
 }
 
 fn normalize_ctes_stmt(stmt: &mut Stmt) {
+    if let Stmt::SetOp(so) = stmt {
+        normalize_ctes_stmt(&mut so.left);
+        normalize_ctes_stmt(&mut so.right);
+        return;
+    }
     let with_opt = match stmt {
         Stmt::Select(s) => &mut s.with,
         Stmt::Update(u) => &mut u.with,
         Stmt::Delete(d) => &mut d.with,
         Stmt::Insert(i) => &mut i.with,
+        Stmt::SetOp(_) => unreachable!(),
     };
     if let Some(w) = with_opt {
         for cte in &mut w.ctes {
@@ -170,6 +176,7 @@ fn normalize_ctes_stmt(stmt: &mut Stmt) {
                 normalize_ctes_stmt(q);
             }
         }
+        Stmt::SetOp(_) => unreachable!(),
     }
 }
 
@@ -180,11 +187,15 @@ fn normalize_ctes_tf(tf: &mut TableFactor) {
 }
 
 fn contains_materialized_cte(stmt: &Stmt) -> bool {
+    if let Stmt::SetOp(so) = stmt {
+        return contains_materialized_cte(&so.left) || contains_materialized_cte(&so.right);
+    }
     let with_opt = match stmt {
         Stmt::Select(s) => &s.with,
         Stmt::Update(u) => &u.with,
         Stmt::Delete(d) => &d.with,
         Stmt::Insert(i) => &i.with,
+        Stmt::SetOp(_) => unreachable!(),
     };
     if let Some(w) = with_opt {
         for cte in &w.ctes {
@@ -209,6 +220,7 @@ fn contains_materialized_cte(stmt: &Stmt) -> bool {
         }
         Stmt::Delete(d) => d.using.iter().any(contains_materialized_tf),
         Stmt::Insert(i) => i.query.as_deref().is_some_and(contains_materialized_cte),
+        Stmt::SetOp(_) => unreachable!(),
     }
 }
 
@@ -308,6 +320,48 @@ fn substitute_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
             stmt: Box::new(substitute_stmt(stmt, map)),
             range: *range,
         },
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+            range,
+        } => Expr::Between {
+            expr: Box::new(substitute_expr(expr, map)),
+            negated: *negated,
+            low: Box::new(substitute_expr(low, map)),
+            high: Box::new(substitute_expr(high, map)),
+            range: *range,
+        },
+        Expr::Exists { stmt, range } => Expr::Exists {
+            stmt: Box::new(substitute_stmt(stmt, map)),
+            range: *range,
+        },
+        Expr::Extract { field, expr, range } => Expr::Extract {
+            field: field.clone(),
+            expr: Box::new(substitute_expr(expr, map)),
+            range: *range,
+        },
+        Expr::Over {
+            expr,
+            partition_by,
+            order_by,
+            frame,
+            range,
+        } => Expr::Over {
+            expr: Box::new(substitute_expr(expr, map)),
+            partition_by: partition_by.iter().map(|e| substitute_expr(e, map)).collect(),
+            order_by: order_by
+                .iter()
+                .map(|o| OrderItem {
+                    expr: substitute_expr(&o.expr, map),
+                    desc: o.desc,
+                    nulls_first: o.nulls_first,
+                })
+                .collect(),
+            frame: frame.clone(),
+            range: *range,
+        },
         _ => expr.clone(),
     }
 }
@@ -374,6 +428,7 @@ fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
         Stmt::Select(s) => Stmt::Select(SelectStmt {
             with: s.with.as_ref().map(|w| substitute_with(w, map)),
             distinct: s.distinct,
+            distinct_on: s.distinct_on.iter().map(|e| substitute_expr(e, map)).collect(),
             projection: s
                 .projection
                 .iter()
@@ -405,6 +460,24 @@ fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
             limit: s.limit.as_ref().map(|e| substitute_expr(e, map)),
             offset: s.offset.as_ref().map(|e| substitute_expr(e, map)),
             range: s.range,
+        }),
+        Stmt::SetOp(so) => Stmt::SetOp(SetOpStmt {
+            op: so.op,
+            all: so.all,
+            left: Box::new(substitute_stmt(&so.left, map)),
+            right: Box::new(substitute_stmt(&so.right, map)),
+            order_by: so
+                .order_by
+                .iter()
+                .map(|o| OrderItem {
+                    expr: substitute_expr(&o.expr, map),
+                    desc: o.desc,
+                    nulls_first: o.nulls_first,
+                })
+                .collect(),
+            limit: so.limit.as_ref().map(|e| substitute_expr(e, map)),
+            offset: so.offset.as_ref().map(|e| substitute_expr(e, map)),
+            range: so.range,
         }),
         Stmt::Update(u) => Stmt::Update(UpdateStmt {
             with: u.with.as_ref().map(|w| substitute_with(w, map)),
@@ -466,11 +539,17 @@ fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
 }
 
 fn collect_used_names(stmt: &Stmt, used: &mut HashSet<String>) {
+    if let Stmt::SetOp(so) = stmt {
+        collect_used_names(&so.left, used);
+        collect_used_names(&so.right, used);
+        return;
+    }
     let with_opt = match stmt {
         Stmt::Select(s) => &s.with,
         Stmt::Update(u) => &u.with,
         Stmt::Delete(d) => &d.with,
         Stmt::Insert(i) => &i.with,
+        Stmt::SetOp(_) => unreachable!(),
     };
     if let Some(w) = with_opt {
         for cte in &w.ctes {
@@ -510,6 +589,7 @@ fn collect_used_names(stmt: &Stmt, used: &mut HashSet<String>) {
                 collect_used_names(q, used);
             }
         }
+        Stmt::SetOp(_) => unreachable!(),
     }
 }
 
@@ -731,12 +811,16 @@ impl<'a> Compiler<'a> {
 
         // 4. Prepend lifted CTEs to statement's WITH clause
         if !lifted_ctes.is_empty() {
-            let with_slot = match stmt {
-                Stmt::Select(s) => &mut s.with,
-                Stmt::Update(u) => &mut u.with,
-                Stmt::Delete(d) => &mut d.with,
-                Stmt::Insert(i) => &mut i.with,
-            };
+            fn leftmost_with_mut(stmt: &mut Stmt) -> &mut Option<WithClause> {
+                match stmt {
+                    Stmt::Select(s) => &mut s.with,
+                    Stmt::SetOp(so) => leftmost_with_mut(&mut so.left),
+                    Stmt::Update(u) => &mut u.with,
+                    Stmt::Delete(d) => &mut d.with,
+                    Stmt::Insert(i) => &mut i.with,
+                }
+            }
+            let with_slot = leftmost_with_mut(stmt);
             if let Some(existing) = with_slot {
                 lifted_ctes.append(&mut existing.ctes);
                 existing.ctes = lifted_ctes;
@@ -820,6 +904,10 @@ impl<'a> Compiler<'a> {
                     self.count_calls_tf(&j.table, module_path, counts, first_args)?;
                 }
             }
+            Stmt::SetOp(so) => {
+                self.count_calls_stmt(&so.left, module_path, counts, first_args)?;
+                self.count_calls_stmt(&so.right, module_path, counts, first_args)?;
+            }
             Stmt::Update(u) => {
                 for tf in &u.from {
                     self.count_calls_tf(tf, module_path, counts, first_args)?;
@@ -870,11 +958,17 @@ impl<'a> Compiler<'a> {
         module_path: &Path,
         lifted_map: &HashMap<CallKey, String>,
     ) -> Result<(), Vec<Diagnostic>> {
+        if let Stmt::SetOp(so) = stmt {
+            self.rewrite_stmt(&mut so.left, module_path, lifted_map)?;
+            self.rewrite_stmt(&mut so.right, module_path, lifted_map)?;
+            return Ok(());
+        }
         let with_opt = match stmt {
             Stmt::Select(s) => &mut s.with,
             Stmt::Update(u) => &mut u.with,
             Stmt::Delete(d) => &mut d.with,
             Stmt::Insert(i) => &mut i.with,
+            Stmt::SetOp(_) => unreachable!(),
         };
         if let Some(w) = with_opt {
             for cte in &mut w.ctes {
@@ -921,6 +1015,7 @@ impl<'a> Compiler<'a> {
                     self.rewrite_stmt(q, module_path, lifted_map)?;
                 }
             }
+            Stmt::SetOp(_) => unreachable!(),
         }
         Ok(())
     }
@@ -978,10 +1073,52 @@ fn indent_str(level: usize) -> String {
 pub fn format_stmt(stmt: &Stmt, indent: usize) -> String {
     match stmt {
         Stmt::Select(s) => format_select(s, indent),
+        Stmt::SetOp(so) => format_set_op(so, indent),
         Stmt::Update(u) => format_update(u, indent),
         Stmt::Delete(d) => format_delete(d, indent),
         Stmt::Insert(i) => format_insert(i, indent),
     }
+}
+
+fn format_order_items(items: &[OrderItem]) -> String {
+    items
+        .iter()
+        .map(|o| {
+            let mut part = format_expr(&o.expr);
+            if let Some(desc) = o.desc {
+                part.push_str(if desc { " DESC" } else { " ASC" });
+            }
+            if let Some(nf) = o.nulls_first {
+                part.push_str(if nf { " NULLS FIRST" } else { " NULLS LAST" });
+            }
+            part
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_set_op(so: &SetOpStmt, indent: usize) -> String {
+    let pad = indent_str(indent);
+    let op = if so.all {
+        format!("{} ALL", so.op.as_sql())
+    } else {
+        so.op.as_sql().to_string()
+    };
+    let mut out = format!(
+        "{}\n{pad}{op}\n{}",
+        format_stmt(&so.left, indent),
+        format_stmt(&so.right, indent)
+    );
+    if !so.order_by.is_empty() {
+        out.push_str(&format!("\n{pad}ORDER BY {}", format_order_items(&so.order_by)));
+    }
+    if let Some(lim) = &so.limit {
+        out.push_str(&format!("\n{pad}LIMIT {}", format_expr(lim)));
+    }
+    if let Some(off) = &so.offset {
+        out.push_str(&format!("\n{pad}OFFSET {}", format_expr(off)));
+    }
+    out
 }
 
 fn format_with(w: &WithClause, indent: usize) -> String {
@@ -1012,7 +1149,19 @@ fn format_select(s: &SelectStmt, indent: usize) -> String {
     if let Some(w) = &s.with {
         out.push_str(&format_with(w, indent));
     }
-    let dist = if s.distinct { "DISTINCT " } else { "" };
+    let dist = if !s.distinct_on.is_empty() {
+        let on_exprs = s
+            .distinct_on
+            .iter()
+            .map(format_expr)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("DISTINCT ON ({on_exprs}) ")
+    } else if s.distinct {
+        "DISTINCT ".to_string()
+    } else {
+        String::new()
+    };
     let projs = s
         .projection
         .iter()
@@ -1280,6 +1429,49 @@ pub fn format_expr(expr: &Expr) -> String {
             let not = if *negated { "NOT " } else { "" };
             let items = list.iter().map(format_expr).collect::<Vec<_>>().join(", ");
             format!("{} {not}IN ({items})", format_expr(expr))
+        }
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+            ..
+        } => {
+            let not = if *negated { "NOT " } else { "" };
+            format!(
+                "{} {not}BETWEEN {} AND {}",
+                format_expr(expr),
+                format_expr(low),
+                format_expr(high)
+            )
+        }
+        Expr::Exists { stmt, .. } => format!("EXISTS ({})", format_stmt(stmt, 0)),
+        Expr::Extract { field, expr, .. } => {
+            format!("EXTRACT({field} FROM {})", format_expr(expr))
+        }
+        Expr::Over {
+            expr,
+            partition_by,
+            order_by,
+            frame,
+            ..
+        } => {
+            let mut spec_parts = Vec::new();
+            if !partition_by.is_empty() {
+                let ps = partition_by
+                    .iter()
+                    .map(format_expr)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                spec_parts.push(format!("PARTITION BY {ps}"));
+            }
+            if !order_by.is_empty() {
+                spec_parts.push(format!("ORDER BY {}", format_order_items(order_by)));
+            }
+            if let Some(f) = frame {
+                spec_parts.push(f.clone());
+            }
+            format!("{} OVER ({})", format_expr(expr), spec_parts.join(" "))
         }
         Expr::Cast { expr, type_sql, .. } => {
             format!("{}::{}", format_expr(expr), type_sql)

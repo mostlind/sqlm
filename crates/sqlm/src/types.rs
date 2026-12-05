@@ -5,7 +5,7 @@ use rowan::TextRange;
 
 use crate::ast::{
     CallExpr, CteBody, DefKind, Definition, DeleteStmt, Expr, InsertStmt, JoinKind, Literal, Param,
-    SelectItem, SelectStmt, Stmt, TableFactor, UpdateStmt, WithClause,
+    SelectItem, SelectStmt, SetOpStmt, Stmt, TableFactor, UpdateStmt, WithClause,
 };
 use crate::diagnostic::Diagnostic;
 use crate::resolver::{ResolvedProject, is_postgres_srf};
@@ -486,6 +486,7 @@ impl<'a> TypeChecker<'a> {
 
         let returns = match stmt {
             Stmt::Select(sel) => Some(self.infer_select(sel, module_path, &scope)?),
+            Stmt::SetOp(set_op) => Some(self.infer_set_op(set_op, module_path, &scope)?),
             Stmt::Update(upd) => self.infer_update(upd, module_path, &scope)?,
             Stmt::Delete(del) => self.infer_delete(del, module_path, &scope)?,
             Stmt::Insert(ins) => self.infer_insert(ins, module_path, &scope)?,
@@ -513,6 +514,7 @@ impl<'a> TypeChecker<'a> {
             let row = match &cte.body {
                 CteBody::Call(call) => self.infer_fn_call(call, module_path, &child)?.1,
                 CteBody::Stmt(stmt) => match stmt.as_ref() {
+                    Stmt::SetOp(set_op) => self.infer_set_op(set_op, module_path, &child)?,
                     Stmt::Select(sel) => self.infer_select(sel, module_path, &child)?,
                     Stmt::Update(upd) => self
                         .infer_update(upd, module_path, &child)?
@@ -682,6 +684,7 @@ impl<'a> TypeChecker<'a> {
             TableFactor::Subquery { stmt, alias, range } => {
                 let row = match stmt.as_ref() {
                     Stmt::Select(sel) => self.infer_select(sel, module_path, scope)?,
+                    Stmt::SetOp(set_op) => self.infer_set_op(set_op, module_path, scope)?,
                     _ => {
                         return Err(vec![Diagnostic::error(
                             "Subquery in FROM must be a SELECT statement",
@@ -696,6 +699,59 @@ impl<'a> TypeChecker<'a> {
                 Ok((rel_alias, row))
             }
         }
+    }
+
+    fn infer_set_op(
+        &mut self,
+        set_op: &SetOpStmt,
+        module_path: &Path,
+        parent: &Scope<'_>,
+    ) -> Result<RowType, Vec<Diagnostic>> {
+        let left_row = match set_op.left.as_ref() {
+            Stmt::Select(s) => self.infer_select(s, module_path, parent)?,
+            Stmt::SetOp(so) => self.infer_set_op(so, module_path, parent)?,
+            _ => {
+                return Err(vec![Diagnostic::error(
+                    "Set operation branch must be a SELECT query",
+                    set_op.range,
+                )]);
+            }
+        };
+        let right_row = match set_op.right.as_ref() {
+            Stmt::Select(s) => self.infer_select(s, module_path, parent)?,
+            Stmt::SetOp(so) => self.infer_set_op(so, module_path, parent)?,
+            _ => {
+                return Err(vec![Diagnostic::error(
+                    "Set operation branch must be a SELECT query",
+                    set_op.range,
+                )]);
+            }
+        };
+
+        if left_row.columns.len() != right_row.columns.len() {
+            return Err(vec![Diagnostic::error(
+                format!(
+                    "{} branches have different column counts ({} vs {})",
+                    set_op.op.as_sql(),
+                    left_row.columns.len(),
+                    right_row.columns.len()
+                ),
+                set_op.range,
+            )]);
+        }
+
+        let columns = left_row
+            .columns
+            .iter()
+            .zip(right_row.columns.iter())
+            .map(|(l, r)| ColumnType {
+                name: l.name.clone(),
+                pg_type: common_type(&[l.pg_type.clone(), r.pg_type.clone()]),
+                nullable: l.nullable || r.nullable,
+            })
+            .collect();
+
+        Ok(RowType { columns })
     }
 
     fn infer_select(
@@ -750,6 +806,11 @@ impl<'a> TypeChecker<'a> {
 
         let has_group_by = !sel.group_by.is_empty();
 
+        for d_expr in &sel.distinct_on {
+            if let Err(mut diags) = self.infer_expr(d_expr, module_path, &block_scope, has_group_by) {
+                errors.append(&mut diags);
+            }
+        }
         if let Some(ref where_expr) = sel.selection {
             if let Err(mut diags) = self.infer_expr(where_expr, module_path, &block_scope, false) {
                 errors.append(&mut diags);
@@ -1131,6 +1192,54 @@ impl<'a> TypeChecker<'a> {
                     nullable,
                 })
             }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                let et = self.infer_expr(expr, module_path, scope, has_group_by)?;
+                let lt = self.infer_expr(low, module_path, scope, has_group_by)?;
+                let ht = self.infer_expr(high, module_path, scope, has_group_by)?;
+                Ok(ValueType {
+                    pg_type: "boolean".to_string(),
+                    nullable: et.nullable || lt.nullable || ht.nullable,
+                })
+            }
+            Expr::Exists { stmt, .. } => {
+                match stmt.as_ref() {
+                    Stmt::Select(sel) => {
+                        self.infer_select(sel, module_path, scope)?;
+                    }
+                    Stmt::SetOp(so) => {
+                        self.infer_set_op(so, module_path, scope)?;
+                    }
+                    _ => {}
+                }
+                Ok(ValueType {
+                    pg_type: "boolean".to_string(),
+                    nullable: false,
+                })
+            }
+            Expr::Extract { expr, .. } => {
+                let inner = self.infer_expr(expr, module_path, scope, has_group_by)?;
+                Ok(ValueType {
+                    pg_type: "numeric".to_string(),
+                    nullable: inner.nullable,
+                })
+            }
+            Expr::Over {
+                expr,
+                partition_by,
+                order_by,
+                frame,
+                ..
+            } => {
+                for p in partition_by {
+                    self.infer_expr(p, module_path, scope, has_group_by)?;
+                }
+                for o in order_by {
+                    self.infer_expr(&o.expr, module_path, scope, has_group_by)?;
+                }
+                self.infer_window_expr(expr, module_path, scope, frame.is_some())
+            }
             Expr::Binary {
                 left, op, right, ..
             } => {
@@ -1294,6 +1403,22 @@ impl<'a> TypeChecker<'a> {
                     nullable: false,
                 })
             }
+            "date_trunc" => {
+                let mut arg_types = Vec::new();
+                for arg in &call.args {
+                    arg_types.push(self.infer_expr(arg, module_path, scope, has_group_by)?);
+                }
+                let nullable = arg_types.iter().any(|t| t.nullable);
+                let res_type = match arg_types.get(1).map(|t| t.pg_type.as_str()) {
+                    Some("timestamp") => "timestamp".to_string(),
+                    Some("interval") => "interval".to_string(),
+                    _ => "timestamptz".to_string(),
+                };
+                Ok(ValueType {
+                    pg_type: res_type,
+                    nullable,
+                })
+            }
             "random" => Ok(ValueType {
                 pg_type: "double precision".to_string(),
                 nullable: false,
@@ -1336,12 +1461,141 @@ impl<'a> TypeChecker<'a> {
             }
         }
     }
+
+    fn infer_window_expr(
+        &mut self,
+        expr: &Expr,
+        module_path: &Path,
+        scope: &Scope<'_>,
+        has_frame: bool,
+    ) -> Result<ValueType, Vec<Diagnostic>> {
+        let (call, has_filter) = match expr {
+            Expr::Call(c) => (c, false),
+            Expr::Filter { agg, where_expr, .. } => {
+                self.infer_expr(where_expr, module_path, scope, false)?;
+                match agg.as_ref() {
+                    Expr::Call(c) => (c, true),
+                    other => return self.infer_expr(other, module_path, scope, false),
+                }
+            }
+            other => return self.infer_expr(other, module_path, scope, false),
+        };
+
+        let lower = call.name.to_ascii_lowercase();
+        match lower.as_str() {
+            "row_number" | "rank" | "dense_rank" => Ok(ValueType {
+                pg_type: "bigint".to_string(),
+                nullable: false,
+            }),
+            "ntile" => {
+                for a in &call.args {
+                    self.infer_expr(a, module_path, scope, false)?;
+                }
+                Ok(ValueType {
+                    pg_type: "integer".to_string(),
+                    nullable: false,
+                })
+            }
+            "percent_rank" | "cume_dist" => Ok(ValueType {
+                pg_type: "double precision".to_string(),
+                nullable: false,
+            }),
+            "lag" | "lead" => {
+                let first = match call.args.first() {
+                    Some(a) => self.infer_expr(a, module_path, scope, false)?,
+                    None => ValueType {
+                        pg_type: "unknown".to_string(),
+                        nullable: true,
+                    },
+                };
+                if let Some(offset_arg) = call.args.get(1) {
+                    self.infer_expr(offset_arg, module_path, scope, false)?;
+                }
+                let nullable = if let Some(default_arg) = call.args.get(2) {
+                    let dt = self.infer_expr(default_arg, module_path, scope, false)?;
+                    first.nullable || dt.nullable
+                } else {
+                    true
+                };
+                Ok(ValueType {
+                    pg_type: first.pg_type,
+                    nullable,
+                })
+            }
+            "first_value" | "last_value" => {
+                let first = match call.args.first() {
+                    Some(a) => self.infer_expr(a, module_path, scope, false)?,
+                    None => ValueType {
+                        pg_type: "unknown".to_string(),
+                        nullable: true,
+                    },
+                };
+                Ok(ValueType {
+                    pg_type: first.pg_type,
+                    nullable: first.nullable || has_frame,
+                })
+            }
+            "nth_value" => {
+                let first = match call.args.first() {
+                    Some(a) => self.infer_expr(a, module_path, scope, false)?,
+                    None => ValueType {
+                        pg_type: "unknown".to_string(),
+                        nullable: true,
+                    },
+                };
+                if let Some(n_arg) = call.args.get(1) {
+                    self.infer_expr(n_arg, module_path, scope, false)?;
+                }
+                Ok(ValueType {
+                    pg_type: first.pg_type,
+                    nullable: true,
+                })
+            }
+            "count" => {
+                for a in &call.args {
+                    if !matches!(a, Expr::Star { .. }) {
+                        self.infer_expr(a, module_path, scope, false)?;
+                    }
+                }
+                Ok(ValueType {
+                    pg_type: "bigint".to_string(),
+                    nullable: false,
+                })
+            }
+            "sum" | "avg" | "min" | "max" => {
+                let inner = match call.args.first() {
+                    Some(a) => self.infer_expr(a, module_path, scope, false)?,
+                    None => ValueType {
+                        pg_type: "unknown".to_string(),
+                        nullable: true,
+                    },
+                };
+                let nullable = inner.nullable || has_filter || has_frame;
+                let pg_type = match lower.as_str() {
+                    "sum" => match inner.pg_type.as_str() {
+                        "smallint" | "integer" => "bigint".to_string(),
+                        "bigint" => "numeric".to_string(),
+                        _ => inner.pg_type,
+                    },
+                    "avg" => match inner.pg_type.as_str() {
+                        "smallint" | "integer" | "bigint" | "numeric" => "numeric".to_string(),
+                        _ => "double precision".to_string(),
+                    },
+                    _ => inner.pg_type,
+                };
+                Ok(ValueType { pg_type, nullable })
+            }
+            _ => self.infer_call_expr(call, module_path, scope, false, has_filter),
+        }
+    }
 }
 
 fn default_output_name(expr: &Expr) -> String {
     match expr {
         Expr::Column { name, .. } => name.clone(),
         Expr::Call(c) => c.name.to_ascii_lowercase(),
+        Expr::Over { expr, .. } => default_output_name(expr),
+        Expr::Extract { .. } => "extract".to_string(),
         Expr::Paren { inner, .. } => default_output_name(inner),
         _ => "?column?".to_string(),
     }

@@ -86,6 +86,22 @@ pub enum SyntaxKind {
     CAST_KW,
     FILTER_KW,
     INTERVAL_KW,
+    OVER_KW,
+    PARTITION_KW,
+    ROWS_KW,
+    RANGE_KW,
+    GROUPS_KW,
+    BETWEEN_KW,
+    UNBOUNDED_KW,
+    PRECEDING_KW,
+    FOLLOWING_KW,
+    CURRENT_KW,
+    ROW_KW,
+    EXISTS_KW,
+    EXTRACT_KW,
+    UNION_KW,
+    INTERSECT_KW,
+    EXCEPT_KW,
     ASC_KW,
     DESC_KW,
     NULLS_KW,
@@ -123,7 +139,9 @@ pub enum SyntaxKind {
     WITH_CLAUSE,
     CTE,
     SELECT_STMT,
+    SET_OP_STMT,
     SELECT_CLAUSE,
+    DISTINCT_ON_CLAUSE,
     SELECT_ITEM,
     FROM_CLAUSE,
     JOIN_CLAUSE,
@@ -155,9 +173,15 @@ pub enum SyntaxKind {
     BINARY_EXPR,
     IS_NULL_EXPR,
     IN_EXPR,
+    BETWEEN_EXPR,
+    EXISTS_EXPR,
+    EXTRACT_EXPR,
     CAST_EXPR,
     CALL_EXPR,
     FILTER_EXPR,
+    OVER_EXPR,
+    PARTITION_BY_CLAUSE,
+    WINDOW_FRAME,
     CASE_EXPR,
     WHEN_CLAUSE,
     INTERVAL_EXPR,
@@ -222,6 +246,22 @@ impl SyntaxKind {
             "IN" => SyntaxKind::IN_KW,
             "LIKE" => SyntaxKind::LIKE_KW,
             "ILIKE" => SyntaxKind::ILIKE_KW,
+            "OVER" => SyntaxKind::OVER_KW,
+            "PARTITION" => SyntaxKind::PARTITION_KW,
+            "ROWS" => SyntaxKind::ROWS_KW,
+            "RANGE" => SyntaxKind::RANGE_KW,
+            "GROUPS" => SyntaxKind::GROUPS_KW,
+            "BETWEEN" => SyntaxKind::BETWEEN_KW,
+            "UNBOUNDED" => SyntaxKind::UNBOUNDED_KW,
+            "PRECEDING" => SyntaxKind::PRECEDING_KW,
+            "FOLLOWING" => SyntaxKind::FOLLOWING_KW,
+            "CURRENT" => SyntaxKind::CURRENT_KW,
+            "ROW" => SyntaxKind::ROW_KW,
+            "EXISTS" => SyntaxKind::EXISTS_KW,
+            "EXTRACT" => SyntaxKind::EXTRACT_KW,
+            "UNION" => SyntaxKind::UNION_KW,
+            "INTERSECT" => SyntaxKind::INTERSECT_KW,
+            "EXCEPT" => SyntaxKind::EXCEPT_KW,
             "CASE" => SyntaxKind::CASE_KW,
             "WHEN" => SyntaxKind::WHEN_KW,
             "THEN" => SyntaxKind::THEN_KW,
@@ -277,6 +317,16 @@ impl SyntaxKind {
                 | SyntaxKind::FILTER_KW
                 | SyntaxKind::TABLE_KW
                 | SyntaxKind::SET_KW
+                | SyntaxKind::PARTITION_KW
+                | SyntaxKind::ROWS_KW
+                | SyntaxKind::RANGE_KW
+                | SyntaxKind::GROUPS_KW
+                | SyntaxKind::ROW_KW
+                | SyntaxKind::CURRENT_KW
+                | SyntaxKind::EXTRACT_KW
+                | SyntaxKind::UNBOUNDED_KW
+                | SyntaxKind::PRECEDING_KW
+                | SyntaxKind::FOLLOWING_KW
         )
     }
 }

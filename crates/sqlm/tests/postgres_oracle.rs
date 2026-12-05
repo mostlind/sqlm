@@ -665,6 +665,130 @@ fn test_oracle_explain_materialization_plans() {
 }
 
 #[test]
+fn test_oracle_analytics_syntax() {
+    let Some(pg) = PgHarness::start("analytics") else {
+        return;
+    };
+
+    let schema_sql = std::fs::read_to_string(fixtures_dir().join("schema.sql")).unwrap();
+    pg.reset_with_schema(&schema_sql);
+    pg.run_sql(
+        r#"
+        INSERT INTO users (id, email, plan, last_seen_at, deleted_at) VALUES
+          (1, 'alice@example.com', 'pro',  '2026-11-25T10:00:00Z', NULL),
+          (2, 'bob@example.com',   'free', '2026-11-20T10:00:00Z', NULL),
+          (3, 'carol@example.com', 'pro',  '2026-11-10T10:00:00Z', '2026-11-15T00:00:00Z');
+
+        INSERT INTO orders (id, user_id, status, total, placed_at) VALUES
+          (101, 1, 'paid', 100.00, '2026-10-10T12:00:00Z'),
+          (102, 1, 'paid', 150.00, '2026-11-05T12:00:00Z'),
+          (103, 1, 'paid',  50.00, '2026-11-20T12:00:00Z'),
+          (104, 2, 'paid', 200.00, '2026-11-12T12:00:00Z');
+        "#,
+    );
+
+    let dir = std::env::temp_dir().join(format!("sqlm_analytics_files_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let orders_lib = fixtures_dir().join("lib/orders.sqlm").canonicalize().unwrap();
+    let analytics_file = dir.join("analytics.sqlm");
+    std::fs::write(
+        &analytics_file,
+        format!(
+            r#"
+            from '{}' import paid_orders;
+
+            query order_windows() as (
+              from orders
+              select id,
+                     user_id,
+                     row_number() over (partition by user_id order by placed_at) as rn,
+                     rank() over (order by total desc) as rnk,
+                     lag(total) over (partition by user_id order by placed_at) as prev_total,
+                     lag(total, 1, 0) over (partition by user_id order by placed_at) as prev_total_safe,
+                     sum(total) over (partition by user_id order by placed_at rows between unbounded preceding and current row) as running_total,
+                     date_trunc('month', placed_at) as order_month,
+                     extract(month from placed_at) as month_num
+              order by id
+            );
+
+            query latest_order_per_user() as (
+              select distinct on (user_id) user_id, id, total
+              from orders
+              order by user_id, placed_at desc
+            );
+
+            query combined_windows() as (
+              from paid_orders('2026-10-01', '2026-11-01')
+              select 'oct' as bucket, user_id, total
+              union all
+              from paid_orders('2026-11-01', '2026-12-01')
+              select 'nov' as bucket, user_id, total
+              order by bucket, user_id
+            );
+
+            query between_and_exists() as (
+              from users u
+              where exists (
+                from orders o
+                where o.user_id = u.id
+                  and o.total between 100 and 200
+                select 1
+              )
+              select u.id, u.email
+              order by u.id
+            );
+            "#,
+            orders_lib.display()
+        ),
+    )
+    .unwrap();
+
+    let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();
+    let project = resolve_project(&[analytics_file.clone()], schema).unwrap();
+    let compiled = Compiler::new(&project).compile_all().unwrap();
+
+    for entry in &compiled {
+        // 1. Verify Postgres column names, order, and types match sqlm's inference
+        let pg_cols = pg_describe_query_columns(&pg, &entry.sql);
+        let inferred = entry.signature.returns.as_ref().unwrap();
+        assert_row_types_match_pg(&entry.name, inferred, &pg_cols);
+
+        // 2. Execute against Postgres and verify non-nullability soundness
+        let rows = pg.query_rows(&format!("{};", entry.sql));
+        assert_non_null_soundness(&entry.name, inferred, &rows);
+        assert!(!rows.is_empty(), "Expected rows for '{}'", entry.name);
+    }
+
+    let by_name = |n: &str| compiled.iter().find(|c| c.name == n).unwrap();
+
+    // Check window function signatures specifically
+    assert_eq!(
+        by_name("order_windows").signature.format(),
+        "order_windows() → {id bigint!, user_id bigint!, rn bigint!, rnk bigint!, prev_total numeric?, prev_total_safe numeric!, running_total numeric?, order_month timestamptz!, month_num numeric!}"
+    );
+
+    // Check DISTINCT ON returned 1 row per user (users 1 and 2)
+    let latest_rows = pg.query_rows(&format!("{};", by_name("latest_order_per_user").sql));
+    assert_eq!(latest_rows.len(), 2);
+    assert_eq!(latest_rows[0][1].as_deref(), Some("103")); // Alice's latest order
+    assert_eq!(latest_rows[1][1].as_deref(), Some("104")); // Bob's latest order
+
+    // Check UNION ALL returned all 4 orders (1 in oct + 3 in nov)
+    let union_rows = pg.query_rows(&format!("{};", by_name("combined_windows").sql));
+    assert_eq!(union_rows.len(), 4);
+
+    // Check BETWEEN + EXISTS returned Alice and Bob (excludes Carol who has no orders)
+    let be_rows = pg.query_rows(&format!("{};", by_name("between_and_exists").sql));
+    assert_eq!(be_rows.len(), 2);
+    assert_eq!(be_rows[0][1].as_deref(), Some("alice@example.com"));
+    assert_eq!(be_rows[1][1].as_deref(), Some("bob@example.com"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_oracle_unused_type_checker_smoke() {
     // Keep TypeChecker imported for future differential oracle checks
     let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();

@@ -4,9 +4,10 @@ Post-v0.1.0 backlog and design topics to revisit after dogfooding `sqlm` on real
 
 ## Grammar & schema coverage
 
-- [ ] **Set operations:** `UNION [ALL]`, `INTERSECT`, `EXCEPT` (and unified row-type/nullability inference across branches).
-- [ ] **Window functions:** `OVER (PARTITION BY ... ORDER BY ... ROWS/RANGE ...)` and window-specific return types (`row_number()`, `rank()`, `lag()`, `lead()`, etc.).
-- [ ] **Postgres query features:** `DISTINCT ON (...)`, `EXISTS (...)`, `BETWEEN`, `AT TIME ZONE`, `EXTRACT(...)`, `ARRAY[...]`, JSON operators (`->`, `->>`, `#>`, `#>>`, `@>`), and `ON CONFLICT (...) DO NOTHING / DO UPDATE` upserts.
+- [x] **Set operations:** `UNION [ALL]`, `INTERSECT`, `EXCEPT` (and unified row-type/nullability inference across branches).
+- [x] **Window functions:** `OVER (PARTITION BY ... ORDER BY ... ROWS/RANGE ...)` and window-specific return types (`row_number()`, `rank()`, `dense_rank()`, `ntile()`, `percent_rank()`, `cume_dist()`, `lag()`, `lead()`, `first_value()`, `last_value()`, `nth_value()`, and window aggregates).
+- [x] **Core analytics expressions:** `DISTINCT ON (...)`, `EXISTS (...)`, `BETWEEN` / `NOT BETWEEN`, `EXTRACT(...)`, and `date_trunc(...)`.
+- [ ] **More Postgres query features:** `AT TIME ZONE`, `ARRAY[...]`, JSON operators (`->`, `->>`, `#>`, `#>>`, `@>`), and `ON CONFLICT (...) DO NOTHING / DO UPDATE` upserts.
 - [ ] **Nested deduplication:** Catch identical `fn` calls that appear across _different_ functions within the same compiled statement (iterative dedupe or origin-tagged subqueries).
 - [ ] **Schema DDL:** `CREATE TYPE ... AS ENUM`, `CREATE VIEW`, composite types, `ALTER TABLE`, and optional multi-file / migrations-folder or live-DB introspection.
 - [ ] **Outer-scope arguments:** Decide whether `active_users(o.placed_at)` should compile to `JOIN LATERAL` (never lifted into a CTE).

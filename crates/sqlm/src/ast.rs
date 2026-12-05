@@ -75,9 +75,39 @@ pub struct Definition {
     pub range: TextRange,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpKind {
+    Union,
+    Intersect,
+    Except,
+}
+
+impl SetOpKind {
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            SetOpKind::Union => "UNION",
+            SetOpKind::Intersect => "INTERSECT",
+            SetOpKind::Except => "EXCEPT",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SetOpStmt {
+    pub op: SetOpKind,
+    pub all: bool,
+    pub left: Box<Stmt>,
+    pub right: Box<Stmt>,
+    pub order_by: Vec<OrderItem>,
+    pub limit: Option<Expr>,
+    pub offset: Option<Expr>,
+    pub range: TextRange,
+}
+
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Select(SelectStmt),
+    SetOp(SetOpStmt),
     Update(UpdateStmt),
     Delete(DeleteStmt),
     Insert(InsertStmt),
@@ -108,6 +138,7 @@ pub enum CteBody {
 pub struct SelectStmt {
     pub with: Option<WithClause>,
     pub distinct: bool,
+    pub distinct_on: Vec<Expr>,
     pub projection: Vec<SelectItem>,
     pub from: Vec<TableFactor>,
     pub joins: Vec<JoinClause>,
@@ -292,6 +323,22 @@ pub enum Expr {
         list: Vec<Expr>,
         range: TextRange,
     },
+    Between {
+        expr: Box<Expr>,
+        negated: bool,
+        low: Box<Expr>,
+        high: Box<Expr>,
+        range: TextRange,
+    },
+    Exists {
+        stmt: Box<Stmt>,
+        range: TextRange,
+    },
+    Extract {
+        field: String,
+        expr: Box<Expr>,
+        range: TextRange,
+    },
     Cast {
         expr: Box<Expr>,
         type_sql: String,
@@ -301,6 +348,13 @@ pub enum Expr {
     Filter {
         agg: Box<Expr>,
         where_expr: Box<Expr>,
+        range: TextRange,
+    },
+    Over {
+        expr: Box<Expr>,
+        partition_by: Vec<Expr>,
+        order_by: Vec<OrderItem>,
+        frame: Option<String>,
         range: TextRange,
     },
     Case {
@@ -330,8 +384,12 @@ impl Expr {
             | Expr::Binary { range, .. }
             | Expr::IsNull { range, .. }
             | Expr::InList { range, .. }
+            | Expr::Between { range, .. }
+            | Expr::Exists { range, .. }
+            | Expr::Extract { range, .. }
             | Expr::Cast { range, .. }
             | Expr::Filter { range, .. }
+            | Expr::Over { range, .. }
             | Expr::Case { range, .. }
             | Expr::Subquery { range, .. } => *range,
             Expr::Call(c) => c.range,
@@ -468,6 +526,7 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
                 }
             }
             SyntaxKind::SELECT_STMT
+            | SyntaxKind::SET_OP_STMT
             | SyntaxKind::UPDATE_STMT
             | SyntaxKind::DELETE_STMT
             | SyntaxKind::INSERT_STMT => {
@@ -486,7 +545,7 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
                     node.text_range(),
                 ));
             }
-            (DefKind::Mut, Stmt::Select(_)) => {
+            (DefKind::Mut, Stmt::Select(_) | Stmt::SetOp(_)) => {
                 errors.push(Diagnostic::error(
                     format!("mut '{}' must be an INSERT, UPDATE, or DELETE statement", name),
                     node.text_range(),
@@ -591,11 +650,71 @@ fn lower_param(node: &SyntaxNode) -> Option<Param> {
 pub fn lower_stmt(node: &SyntaxNode) -> Option<Stmt> {
     match node.kind() {
         SyntaxKind::SELECT_STMT => Some(Stmt::Select(lower_select(node))),
+        SyntaxKind::SET_OP_STMT => Some(Stmt::SetOp(lower_set_op(node)?)),
         SyntaxKind::UPDATE_STMT => Some(Stmt::Update(lower_update(node)?)),
         SyntaxKind::DELETE_STMT => Some(Stmt::Delete(lower_delete(node)?)),
         SyntaxKind::INSERT_STMT => Some(Stmt::Insert(lower_insert(node)?)),
         _ => None,
     }
+}
+
+fn lower_set_op(node: &SyntaxNode) -> Option<SetOpStmt> {
+    let toks = non_trivia_tokens(node);
+    let op = if toks.iter().any(|t| t.kind() == SyntaxKind::INTERSECT_KW) {
+        SetOpKind::Intersect
+    } else if toks.iter().any(|t| t.kind() == SyntaxKind::EXCEPT_KW) {
+        SetOpKind::Except
+    } else {
+        SetOpKind::Union
+    };
+    let all = toks.iter().any(|t| t.kind() == SyntaxKind::ALL_KW);
+
+    let mut stmts = Vec::new();
+    let mut order_by = Vec::new();
+    let mut limit = None;
+    let mut offset = None;
+
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::SELECT_STMT | SyntaxKind::SET_OP_STMT => {
+                if let Some(s) = lower_stmt(&child) {
+                    stmts.push(s);
+                }
+            }
+            SyntaxKind::ORDER_BY_CLAUSE => {
+                for item in child.children() {
+                    if item.kind() == SyntaxKind::ORDER_ITEM {
+                        if let Some(oi) = lower_order_item(&item) {
+                            order_by.push(oi);
+                        }
+                    }
+                }
+            }
+            SyntaxKind::LIMIT_CLAUSE => {
+                limit = child.children().find_map(|c| lower_expr(&c));
+            }
+            SyntaxKind::OFFSET_CLAUSE => {
+                offset = child.children().find_map(|c| lower_expr(&c));
+            }
+            _ => {}
+        }
+    }
+
+    if stmts.len() < 2 {
+        return None;
+    }
+    let right = stmts.pop().unwrap();
+    let left = stmts.pop().unwrap();
+    Some(SetOpStmt {
+        op,
+        all,
+        left: Box::new(left),
+        right: Box::new(right),
+        order_by,
+        limit,
+        offset,
+        range: node.text_range(),
+    })
 }
 
 fn lower_with(node: &SyntaxNode) -> WithClause {
@@ -643,6 +762,7 @@ fn lower_cte(node: &SyntaxNode) -> Option<Cte> {
 fn lower_select(node: &SyntaxNode) -> SelectStmt {
     let mut with = None;
     let mut distinct = false;
+    let mut distinct_on = Vec::new();
     let mut projection = Vec::new();
     let mut from = Vec::new();
     let mut joins = Vec::new();
@@ -661,7 +781,11 @@ fn lower_select(node: &SyntaxNode) -> SelectStmt {
                     .iter()
                     .any(|t| t.kind() == SyntaxKind::DISTINCT_KW);
                 for item in child.children() {
-                    if item.kind() == SyntaxKind::SELECT_ITEM {
+                    if item.kind() == SyntaxKind::DISTINCT_ON_CLAUSE {
+                        for e in item.children().filter_map(|c| lower_expr(&c)) {
+                            distinct_on.push(e);
+                        }
+                    } else if item.kind() == SyntaxKind::SELECT_ITEM {
                         if let Some(si) = lower_select_item(&item) {
                             projection.push(si);
                         }
@@ -722,6 +846,7 @@ fn lower_select(node: &SyntaxNode) -> SelectStmt {
     SelectStmt {
         with,
         distinct,
+        distinct_on,
         projection,
         from,
         joins,
@@ -999,7 +1124,7 @@ fn lower_insert(node: &SyntaxNode) -> Option<InsertStmt> {
                     target = lower_table_factor(&child);
                 }
             }
-            SyntaxKind::SELECT_STMT => {
+            SyntaxKind::SELECT_STMT | SyntaxKind::SET_OP_STMT => {
                 query = lower_stmt(&child).map(Box::new);
             }
             SyntaxKind::RETURNING_CLAUSE => {
@@ -1166,6 +1291,44 @@ pub fn lower_expr(node: &SyntaxNode) -> Option<Expr> {
                 range,
             })
         }
+        SyntaxKind::BETWEEN_EXPR => {
+            let mut exprs = node.children().filter_map(|c| lower_expr(&c));
+            let expr = exprs.next()?;
+            let low = exprs.next()?;
+            let high = exprs.next()?;
+            let negated = non_trivia_tokens(node)
+                .iter()
+                .any(|t| t.kind() == SyntaxKind::NOT_KW);
+            Some(Expr::Between {
+                expr: Box::new(expr),
+                negated,
+                low: Box::new(low),
+                high: Box::new(high),
+                range,
+            })
+        }
+        SyntaxKind::EXISTS_EXPR => {
+            let stmt = node.children().find_map(|c| lower_stmt(&c))?;
+            Some(Expr::Exists {
+                stmt: Box::new(stmt),
+                range,
+            })
+        }
+        SyntaxKind::EXTRACT_EXPR => {
+            let toks = non_trivia_tokens(node);
+            // EXTRACT ( <field> FROM <expr> )
+            let field = toks
+                .iter()
+                .skip(2)
+                .find(|t| t.kind().is_soft_ident())
+                .map(ident_text)?;
+            let expr = node.children().find_map(|c| lower_expr(&c))?;
+            Some(Expr::Extract {
+                field,
+                expr: Box::new(expr),
+                range,
+            })
+        }
         SyntaxKind::CAST_EXPR => {
             let expr = node.children().find_map(|c| lower_expr(&c))?;
             let type_sql = node
@@ -1187,6 +1350,45 @@ pub fn lower_expr(node: &SyntaxNode) -> Option<Expr> {
             Some(Expr::Filter {
                 agg: Box::new(agg),
                 where_expr: Box::new(where_expr),
+                range,
+            })
+        }
+        SyntaxKind::OVER_EXPR => {
+            let mut base_expr = None;
+            let mut partition_by = Vec::new();
+            let mut order_by = Vec::new();
+            let mut frame = None;
+            for child in node.children() {
+                match child.kind() {
+                    SyntaxKind::PARTITION_BY_CLAUSE => {
+                        for e in child.children().filter_map(|c| lower_expr(&c)) {
+                            partition_by.push(e);
+                        }
+                    }
+                    SyntaxKind::ORDER_BY_CLAUSE => {
+                        for item in child.children() {
+                            if item.kind() == SyntaxKind::ORDER_ITEM {
+                                if let Some(oi) = lower_order_item(&item) {
+                                    order_by.push(oi);
+                                }
+                            }
+                        }
+                    }
+                    SyntaxKind::WINDOW_FRAME => {
+                        frame = Some(child.text().to_string().trim().to_string());
+                    }
+                    _ => {
+                        if base_expr.is_none() {
+                            base_expr = lower_expr(&child);
+                        }
+                    }
+                }
+            }
+            Some(Expr::Over {
+                expr: Box::new(base_expr?),
+                partition_by,
+                order_by,
+                frame,
                 range,
             })
         }

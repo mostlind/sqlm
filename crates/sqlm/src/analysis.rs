@@ -1071,6 +1071,7 @@ impl Analysis {
         // Collect WITH CTEs from enclosing statement(s)
         let with_opt = match &stmt {
             Stmt::Select(s) => s.with.as_ref(),
+            Stmt::SetOp(_) => None,
             Stmt::Update(u) => u.with.as_ref(),
             Stmt::Delete(d) => d.with.as_ref(),
             Stmt::Insert(i) => i.with.as_ref(),
@@ -1166,6 +1167,7 @@ impl Analysis {
             Stmt::Insert(i) => {
                 push_tf(&i.target, false);
             }
+            Stmt::SetOp(_) => {}
         }
 
         relations
@@ -1533,11 +1535,17 @@ fn materialized_cte_names(def: &Definition) -> Vec<String> {
 }
 
 fn collect_materialized_names(stmt: &Stmt, out: &mut Vec<String>) {
+    if let Stmt::SetOp(so) = stmt {
+        collect_materialized_names(&so.left, out);
+        collect_materialized_names(&so.right, out);
+        return;
+    }
     let with_opt = match stmt {
         Stmt::Select(s) => &s.with,
         Stmt::Update(u) => &u.with,
         Stmt::Delete(d) => &d.with,
         Stmt::Insert(i) => &i.with,
+        Stmt::SetOp(_) => unreachable!(),
     };
     if let Some(w) = with_opt {
         for cte in &w.ctes {

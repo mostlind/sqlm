@@ -379,6 +379,35 @@ impl<'a> Parser<'a> {
         match self.current() {
             Some(SyntaxKind::SELECT_KW | SyntaxKind::FROM_KW) => {
                 self.parse_select_stmt_with_checkpoint(checkpoint);
+                while matches!(
+                    self.current(),
+                    Some(SyntaxKind::UNION_KW | SyntaxKind::INTERSECT_KW | SyntaxKind::EXCEPT_KW)
+                ) {
+                    self.builder
+                        .start_node_at(checkpoint, SyntaxKind::SET_OP_STMT.into());
+                    self.bump(); // union / intersect / except
+                    self.eat(SyntaxKind::ALL_KW);
+                    self.eat(SyntaxKind::DISTINCT_KW);
+                    let rhs_cp = self.builder.checkpoint();
+                    if matches!(
+                        self.current(),
+                        Some(SyntaxKind::SELECT_KW | SyntaxKind::FROM_KW)
+                    ) {
+                        self.parse_select_stmt_with_checkpoint(rhs_cp);
+                    } else {
+                        self.error("Expected SELECT or FROM after set operator");
+                    }
+                    if self.at(SyntaxKind::ORDER_KW) {
+                        self.parse_order_by_clause();
+                    }
+                    if self.at(SyntaxKind::LIMIT_KW) {
+                        self.parse_limit_clause();
+                    }
+                    if self.at(SyntaxKind::OFFSET_KW) {
+                        self.parse_offset_clause();
+                    }
+                    self.builder.finish_node();
+                }
             }
             Some(SyntaxKind::UPDATE_KW) => {
                 self.parse_update_stmt_with_checkpoint(checkpoint);
@@ -521,8 +550,26 @@ impl<'a> Parser<'a> {
         self.skip_trivia();
         self.builder.start_node(SyntaxKind::SELECT_CLAUSE.into());
         self.bump(); // select
-        self.eat(SyntaxKind::DISTINCT_KW);
-        self.eat(SyntaxKind::ALL_KW);
+        if self.eat(SyntaxKind::DISTINCT_KW) {
+            if self.at(SyntaxKind::ON_KW) {
+                self.skip_trivia();
+                self.builder
+                    .start_node(SyntaxKind::DISTINCT_ON_CLAUSE.into());
+                self.bump(); // on
+                if self.expect(SyntaxKind::L_PAREN, "'('") {
+                    loop {
+                        self.parse_expr();
+                        if !self.eat(SyntaxKind::COMMA) {
+                            break;
+                        }
+                    }
+                    self.expect(SyntaxKind::R_PAREN, "')'");
+                }
+                self.builder.finish_node();
+            }
+        } else {
+            self.eat(SyntaxKind::ALL_KW);
+        }
 
         if self.at_clause_boundary() || self.at(SyntaxKind::R_PAREN) || self.at(SyntaxKind::SEMI) || self.at_eof() {
             self.error("Expected projection expression after SELECT");
@@ -674,9 +721,9 @@ impl<'a> Parser<'a> {
         matches!(
             self.current(),
             Some(
-                SyntaxKind::FROM_KW
-                    | SyntaxKind::WHERE_KW
-                    | SyntaxKind::GROUP_KW
+                | SyntaxKind::UNION_KW
+                | SyntaxKind::INTERSECT_KW
+                | SyntaxKind::EXCEPT_KW               | SyntaxKind::GROUP_KW
                     | SyntaxKind::HAVING_KW
                     | SyntaxKind::SELECT_KW
                     | SyntaxKind::ORDER_KW
@@ -987,16 +1034,39 @@ impl<'a> Parser<'a> {
                     }
                     self.builder.finish_node();
                 }
+                Some(SyntaxKind::BETWEEN_KW) => {
+                    self.builder
+                        .start_node_at(cp, SyntaxKind::BETWEEN_EXPR.into());
+                    self.bump(); // between
+                    self.parse_additive_expr();
+                    self.expect(SyntaxKind::AND_KW, "'and'");
+                    self.parse_additive_expr();
+                    self.builder.finish_node();
+                }
                 Some(SyntaxKind::NOT_KW)
                     if matches!(
                         self.peek(),
-                        Some(SyntaxKind::IN_KW | SyntaxKind::LIKE_KW | SyntaxKind::ILIKE_KW)
+                        Some(
+                            SyntaxKind::IN_KW
+                                | SyntaxKind::LIKE_KW
+                                | SyntaxKind::ILIKE_KW
+                                | SyntaxKind::BETWEEN_KW
+                        )
                     ) =>
                 {
-                    self.bump(); // not
-                    if self.at(SyntaxKind::IN_KW) {
+                    if self.peek() == Some(SyntaxKind::BETWEEN_KW) {
+                        self.builder
+                            .start_node_at(cp, SyntaxKind::BETWEEN_EXPR.into());
+                        self.bump(); // not
+                        self.bump(); // between
+                        self.parse_additive_expr();
+                        self.expect(SyntaxKind::AND_KW, "'and'");
+                        self.parse_additive_expr();
+                        self.builder.finish_node();
+                    } else if self.peek() == Some(SyntaxKind::IN_KW) {
                         self.builder.start_node_at(cp, SyntaxKind::IN_EXPR.into());
-                        self.bump();
+                        self.bump(); // not
+                        self.bump(); // in
                         if self.expect(SyntaxKind::L_PAREN, "'('") {
                             loop {
                                 self.parse_expr();
@@ -1010,7 +1080,8 @@ impl<'a> Parser<'a> {
                     } else {
                         self.builder
                             .start_node_at(cp, SyntaxKind::BINARY_EXPR.into());
-                        self.bump();
+                        self.bump(); // not
+                        self.bump(); // like / ilike
                         self.parse_additive_expr();
                         self.builder.finish_node();
                     }
@@ -1082,6 +1153,41 @@ impl<'a> Parser<'a> {
                     self.expect(SyntaxKind::R_PAREN, "')'");
                 }
                 self.builder.finish_node();
+            } else if self.at(SyntaxKind::OVER_KW) {
+                self.builder.start_node_at(cp, SyntaxKind::OVER_EXPR.into());
+                self.bump(); // over
+                if self.expect(SyntaxKind::L_PAREN, "'('") {
+                    if self.at(SyntaxKind::PARTITION_KW) {
+                        self.skip_trivia();
+                        self.builder
+                            .start_node(SyntaxKind::PARTITION_BY_CLAUSE.into());
+                        self.bump(); // partition
+                        self.expect(SyntaxKind::BY_KW, "'by'");
+                        loop {
+                            self.parse_expr();
+                            if !self.eat(SyntaxKind::COMMA) {
+                                break;
+                            }
+                        }
+                        self.builder.finish_node();
+                    }
+                    if self.at(SyntaxKind::ORDER_KW) {
+                        self.parse_order_by_clause();
+                    }
+                    if matches!(
+                        self.current(),
+                        Some(SyntaxKind::ROWS_KW | SyntaxKind::RANGE_KW | SyntaxKind::GROUPS_KW)
+                    ) {
+                        self.skip_trivia();
+                        self.builder.start_node(SyntaxKind::WINDOW_FRAME.into());
+                        while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
+                            self.bump();
+                        }
+                        self.builder.finish_node();
+                    }
+                    self.expect(SyntaxKind::R_PAREN, "')'");
+                }
+                self.builder.finish_node();
             } else {
                 break;
             }
@@ -1120,6 +1226,26 @@ impl<'a> Parser<'a> {
             }
             Some(SyntaxKind::CASE_KW) => {
                 self.parse_case_expr();
+            }
+            Some(SyntaxKind::EXISTS_KW) => {
+                self.builder.start_node(SyntaxKind::EXISTS_EXPR.into());
+                self.bump(); // exists
+                if self.expect(SyntaxKind::L_PAREN, "'('") {
+                    self.parse_stmt();
+                    self.expect(SyntaxKind::R_PAREN, "')'");
+                }
+                self.builder.finish_node();
+            }
+            Some(SyntaxKind::EXTRACT_KW) if self.peek() == Some(SyntaxKind::L_PAREN) => {
+                self.builder.start_node(SyntaxKind::EXTRACT_EXPR.into());
+                self.bump(); // extract
+                if self.expect(SyntaxKind::L_PAREN, "'('") {
+                    self.expect_ident("date/time field");
+                    self.expect(SyntaxKind::FROM_KW, "'from'");
+                    self.parse_expr();
+                    self.expect(SyntaxKind::R_PAREN, "')'");
+                }
+                self.builder.finish_node();
             }
             Some(SyntaxKind::L_PAREN) => {
                 if matches!(
