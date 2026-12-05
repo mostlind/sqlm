@@ -19,7 +19,7 @@ class Span:
         return loc
 
 
-class SqlmodError(Exception):
+class SqlmError(Exception):
     def __init__(self, message: str, span: Span | None = None) -> None:
         self.message = message
         self.span = span
@@ -27,17 +27,17 @@ class SqlmodError(Exception):
         super().__init__(f"{prefix}{message}")
 
 
-class ParseError(SqlmodError):
+class ParseError(SqlmError):
     pass
 
 
-class ResolveError(SqlmodError):
+class ResolveError(SqlmError):
     pass
 
 
-class TypeCheckError(SqlmodError):
+class TypeCheckError(SqlmError):
     pass
 
 
-class CompileError(SqlmodError):
+class CompileError(SqlmError):
     pass

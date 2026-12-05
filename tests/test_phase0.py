@@ -6,7 +6,7 @@ import pytest
 import sqlglot
 from sqlglot import exp
 
-from sqlmod import (
+from sqlm import (
     CompileError,
     Compiler,
     ParseError,

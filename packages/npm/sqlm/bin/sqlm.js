@@ -5,28 +5,28 @@ const { spawnSync } = require("node:child_process");
 const path = require("node:path");
 
 const PLATFORMS = {
-  "darwin-arm64": "@sqlmod/darwin-arm64/bin/sqlmod",
-  "darwin-x64": "@sqlmod/darwin-x64/bin/sqlmod",
-  "linux-x64": "@sqlmod/linux-x64-gnu/bin/sqlmod",
-  "linux-arm64": "@sqlmod/linux-arm64-gnu/bin/sqlmod",
-  "win32-x64": "@sqlmod/win32-x64-msvc/bin/sqlmod.exe",
+  "darwin-arm64": "@sqlm/darwin-arm64/bin/sqlm",
+  "darwin-x64": "@sqlm/darwin-x64/bin/sqlm",
+  "linux-x64": "@sqlm/linux-x64-gnu/bin/sqlm",
+  "linux-arm64": "@sqlm/linux-arm64-gnu/bin/sqlm",
+  "win32-x64": "@sqlm/win32-x64-msvc/bin/sqlm.exe",
 };
 
 function resolveBinary() {
-  if (process.env.SQLMOD_BINARY_PATH) {
-    return process.env.SQLMOD_BINARY_PATH;
+  if (process.env.SQLM_BINARY_PATH) {
+    return process.env.SQLM_BINARY_PATH;
   }
   const key = `${process.platform}-${process.arch}`;
   const pkgPath = PLATFORMS[key];
   if (!pkgPath) {
-    console.error(`sqlmod: unsupported platform ${key}`);
+    console.error(`sqlm: unsupported platform ${key}`);
     process.exit(1);
   }
   try {
     return require.resolve(pkgPath);
   } catch {
     console.error(
-      `sqlmod: could not find platform binary package '${path.dirname(pkgPath)}'. ` +
+      `sqlm: could not find platform binary package '${path.dirname(pkgPath)}'. ` +
         `Try reinstalling with optional dependencies enabled.`,
     );
     process.exit(1);

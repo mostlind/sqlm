@@ -19,27 +19,27 @@ jobs:
             os: macos-14
             npm_pkg: darwin-arm64
             vsce_target: darwin-arm64
-            bin_name: sqlmod
+            bin_name: sqlm
           - target: x86_64-apple-darwin
             os: macos-13
             npm_pkg: darwin-x64
             vsce_target: darwin-x64
-            bin_name: sqlmod
+            bin_name: sqlm
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             npm_pkg: linux-x64-gnu
             vsce_target: linux-x64
-            bin_name: sqlmod
+            bin_name: sqlm
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             npm_pkg: linux-arm64-gnu
             vsce_target: linux-arm64
-            bin_name: sqlmod
+            bin_name: sqlm
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             npm_pkg: win32-x64-msvc
             vsce_target: win32-x64
-            bin_name: sqlmod.exe
+            bin_name: sqlm.exe
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -49,7 +49,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p sqlmod
+        run: cargo build --release --locked --target ${{ matrix.target }} -p sqlm
 
       - name: Stage binary artifact
         shell: bash
@@ -100,19 +100,19 @@ jobs:
         include:
           - npm_pkg: darwin-arm64
             vsce_target: darwin-arm64
-            bin_name: sqlmod
+            bin_name: sqlm
           - npm_pkg: darwin-x64
             vsce_target: darwin-x64
-            bin_name: sqlmod
+            bin_name: sqlm
           - npm_pkg: linux-x64-gnu
             vsce_target: linux-x64
-            bin_name: sqlmod
+            bin_name: sqlm
           - npm_pkg: linux-arm64-gnu
             vsce_target: linux-arm64
-            bin_name: sqlmod
+            bin_name: sqlm
           - npm_pkg: win32-x64-msvc
             vsce_target: win32-x64
-            bin_name: sqlmod.exe
+            bin_name: sqlm.exe
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -129,7 +129,7 @@ jobs:
           chmod +x bin/${{ matrix.bin_name }} || true
           npm ci
           npm run compile
-          npx @vscode/vsce package --target ${{ matrix.vsce_target }} -o sqlmod-${{ matrix.vsce_target }}.vsix
+          npx @vscode/vsce package --target ${{ matrix.vsce_target }} -o sqlm-${{ matrix.vsce_target }}.vsix
       - uses: actions/upload-artifact@v4
         with:
           name: vsix-${{ matrix.vsce_target }}

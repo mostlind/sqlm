@@ -57,14 +57,14 @@ fn wait_for_diagnostics(reader: &mut BufReader<impl Read>) -> Value {
 
 #[test]
 fn test_lsp_stdio_end_to_end() {
-    let bin = env!("CARGO_BIN_EXE_sqlmod");
+    let bin = env!("CARGO_BIN_EXE_sqlm");
     let mut child = Command::new(bin)
         .arg("lsp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("failed to spawn sqlmod lsp");
+        .expect("failed to spawn sqlm lsp");
 
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -80,7 +80,7 @@ fn test_lsp_stdio_end_to_end() {
         }),
     );
     let init_resp = wait_for_response(&mut stdout, 1);
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "sqlmod");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "sqlm");
     assert_eq!(init_resp["result"]["capabilities"]["hoverProvider"], true);
     assert_eq!(init_resp["result"]["capabilities"]["definitionProvider"], true);
 
@@ -151,13 +151,13 @@ fn test_lsp_stdio_end_to_end() {
     let target_uri = def_resp["result"]["uri"].as_str().unwrap();
     assert!(target_uri.ends_with("lib/reports.sqlm"), "{target_uri}");
 
-    // 5. custom request: sqlmod/compiledSql
+    // 5. custom request: sqlm/compiledSql
     send_msg(
         &mut stdin,
         &json!({
             "jsonrpc": "2.0",
             "id": 4,
-            "method": "sqlmod/compiledSql",
+            "method": "sqlm/compiledSql",
             "params": { "uri": report_uri }
         }),
     );

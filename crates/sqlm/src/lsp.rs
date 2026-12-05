@@ -10,7 +10,7 @@ use tower_lsp_server::lsp_types::*;
 use tower_lsp_server::{Client, LanguageServer, LspService, Server};
 
 use crate::analysis::{Analysis, CompletionKind, find_schema_sql};
-use crate::diagnostic::Diagnostic as SqlmodDiag;
+use crate::diagnostic::Diagnostic as SqlmDiag;
 
 #[derive(Debug, Deserialize)]
 pub struct CompiledSqlParams {
@@ -126,7 +126,7 @@ impl LanguageServer for Backend {
                 ..ServerCapabilities::default()
             },
             server_info: Some(ServerInfo {
-                name: "sqlmod".to_string(),
+                name: "sqlm".to_string(),
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
             }),
         })
@@ -134,7 +134,7 @@ impl LanguageServer for Backend {
 
     async fn initialized(&self, _: InitializedParams) {
         self.client
-            .log_message(MessageType::INFO, "sqlmod language server initialized")
+            .log_message(MessageType::INFO, "sqlm language server initialized")
             .await;
     }
 
@@ -413,7 +413,7 @@ pub async fn run_lsp_stdio() {
     let stdout = tokio::io::stdout();
 
     let (service, socket) = LspService::build(Backend::new)
-        .custom_method("sqlmod/compiledSql", Backend::compiled_sql)
+        .custom_method("sqlm/compiledSql", Backend::compiled_sql)
         .finish();
     Server::new(stdin, stdout, socket).serve(service).await;
 }
@@ -497,11 +497,11 @@ fn text_range_to_lsp(source: &str, range: TextRange) -> Range {
     )
 }
 
-fn to_lsp_diagnostic(source: &str, diag: &SqlmodDiag) -> Diagnostic {
+fn to_lsp_diagnostic(source: &str, diag: &SqlmDiag) -> Diagnostic {
     Diagnostic {
         range: text_range_to_lsp(source, diag.range),
         severity: Some(DiagnosticSeverity::ERROR),
-        source: Some("sqlmod".to_string()),
+        source: Some("sqlm".to_string()),
         message: diag.message.clone(),
         ..Diagnostic::default()
     }

@@ -8,12 +8,12 @@ from sqlglot import exp
 from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.qualify import qualify
 
-from sqlmod.ast_nodes import Definition, Param
-from sqlmod.errors import CompileError, ResolveError, TypeCheckError
-from sqlmod.resolver import POSTGRES_SRFS, ResolvedFn, ResolvedProject
+from sqlm.ast_nodes import Definition, Param
+from sqlm.errors import CompileError, ResolveError, TypeCheckError
+from sqlm.resolver import POSTGRES_SRFS, ResolvedFn, ResolvedProject
 
 if TYPE_CHECKING:
-    from sqlmod.types import Signature
+    from sqlm.types import Signature
 
 VOLATILE_FUNCTIONS: frozenset[str] = frozenset(
     {
@@ -404,7 +404,7 @@ class Compiler:
                     ) from exc
 
     def compile_definition(self, module_path: Path, name: str) -> CompiledEntryPoint:
-        from sqlmod.types import TypeChecker
+        from sqlm.types import TypeChecker
 
         resolved_path = module_path.resolve()
         mod = self.project.modules[resolved_path]

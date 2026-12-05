@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "sqlmod"
+name = "sqlm"
 version = "0.1.0"
 description = "Modular Postgres SQL compiler, type-checker, code generator, and language server"
 requires-python = ">=3.11"
@@ -11,5 +11,5 @@ license = { text = "MIT" }
 
 [tool.maturin]
 bindings = "bin"
-manifest-path = "../../crates/sqlmod/Cargo.toml"
+manifest-path = "../../crates/sqlm/Cargo.toml"
 strip = true

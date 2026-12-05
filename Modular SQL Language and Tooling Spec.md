@@ -4,7 +4,7 @@ Dec 4, 2026 · @M
 
 ## Overview
 
-This is a small superset of Postgres SQL that adds parameterized functions and file-based modules. It is type-checked against a schema file and compiles to plain, readable SQL. The core use case: put a `with` query in its own file, give it parameters, import it anywhere, and get editor-grade type checking across files. The working name in this spec is `sqlmod` (still open); source files use the `.sqlm` extension.
+This is a small superset of Postgres SQL that adds parameterized functions and file-based modules. It is type-checked against a schema file and compiles to plain, readable SQL. The core use case: put a `with` query in its own file, give it parameters, import it anywhere, and get editor-grade type checking across files. The tool and language are named `sqlm`; source files use the `.sqlm` extension.
 
 Guiding principles:
 
@@ -49,7 +49,7 @@ The language is Postgres SQL plus six additions: imports, functions (`fn`), entr
 
 ```
 project/
-  sqlmod.toml          # schema path, dialect, source dirs, codegen targets
+  sqlm.toml            # schema path, dialect, source dirs, codegen targets
   schema.sql           # ground-truth DDL
   lib/users.sqlm       # modules exporting reusable functions
   lib/orders.sqlm
@@ -82,8 +82,8 @@ call      := ident '(' [expr (',' expr)*] ')'      -- anywhere a table can appea
 ```
 
 - **`fn` / `export fn`** are read-only reusable building blocks. Their body is a single read-only `select` query (which may start with `with`). They are inlined into callers and do not generate code on their own.
-- **`query`** is a read-only top-level entry point. Its body is a single `select` query (which may start with `with`). It is emitted by `sqlmod build` and generates typed code in `sqlmod gen`, and cannot be called from other SQL definitions.
-- **`mut`** is a data-modifying top-level entry point. Its body is an `insert`, `update`, or `delete` statement (with optional `returning` and optional top-level `with`, including data-modifying CTEs). It can call any read-only `fn` in its `from`, `using`, `select`, or `with` clauses. It is emitted by `sqlmod build` and generates typed code in `sqlmod gen`, and cannot be called from other SQL definitions.
+- **`query`** is a read-only top-level entry point. Its body is a single `select` query (which may start with `with`). It is emitted by `sqlm build` and generates typed code in `sqlm gen`, and cannot be called from other SQL definitions.
+- **`mut`** is a data-modifying top-level entry point. Its body is an `insert`, `update`, or `delete` statement (with optional `returning` and optional top-level `with`, including data-modifying CTEs). It can call any read-only `fn` in its `from`, `using`, `select`, or `with` clauses. It is emitted by `sqlm build` and generates typed code in `sqlm gen`, and cannot be called from other SQL definitions.
 - Parameters are referenced as `$name` inside the body. Parameters are **non-null by default** (`$since timestamptz`); append `?` to allow `null` (`$since timestamptz?`). Zero-parameter definitions are allowed: `active()`.
 - A `fn` call can appear wherever a table can: `from`, `join`, or as the source of a subquery. Its default alias is the function name.
 - A call in table position resolves to a local or imported `fn` first; if not found, known Postgres set-returning built-ins (`unnest`, `generate_series`, `jsonb_each`, etc.) pass through as standard SQL, while unknown names are a compile error. A `fn` with the same name as a schema table is a compile error.
@@ -370,12 +370,12 @@ Type-checking is shared: the language server stops after it, while `build` and `
 
 ### CLI
 
-| Command        | Does                                                                              |
-| -------------- | --------------------------------------------------------------------------------- |
-| `sqlmod check` | Type-checks the project and prints diagnostics                                    |
-| `sqlmod build` | Writes compiled `.sql` for every `query` and `mut`                                |
-| `sqlmod gen`   | Generates typed Python and TypeScript functions for `query` and `mut` definitions |
-| `sqlmod lsp`   | Runs the language server over stdio                                               |
+| Command      | Does                                                                              |
+| ------------ | --------------------------------------------------------------------------------- |
+| `sqlm check` | Type-checks the project and prints diagnostics                                    |
+| `sqlm build` | Writes compiled `.sql` for every `query` and `mut`                                |
+| `sqlm gen`   | Generates typed Python and TypeScript functions for `query` and `mut` definitions |
+| `sqlm lsp`   | Runs the language server over stdio                                               |
 
 ### Language server features, in priority order
 
@@ -439,7 +439,7 @@ Rules:
 - **Naming:** keep `snake_case` in Python; offer `camelCase` conversion in TypeScript.
 - **Which definitions:** `query` and `mut` definitions generate code; `fn` / `export fn` definitions do not.
 
-Default type mapping (users can override per type in `sqlmod.toml`, e.g. `numeric → number` if they accept losing precision):
+Default type mapping (users can override per type in `sqlm.toml`, e.g. `numeric → number` if they accept losing precision):
 
 | Postgres      | Python              | TypeScript (node-postgres defaults) |
 | ------------- | ------------------- | ----------------------------------- |
@@ -457,7 +457,7 @@ Default type mapping (users can override per type in `sqlmod.toml`, e.g. `numeri
 Correctness is defined by four contracts:
 
 1. **Postgres validity and semantic equivalence.** Every compiled `query` and `mut` must be accepted by Postgres against `schema.sql` and produce the exact same rows/side-effects as equivalent hand-written SQL. Rewrites must never lift volatile calls or correlated arguments, and the lift rule must preserve compute-once behavior for `materialized` bindings.
-2. **Type and nullability soundness.** Inferred column names, order, and types must match what Postgres reports via `PREPARE` / `RowDescription` metadata. Non-nullability is a soundness guarantee: if `sqlmod` infers `T!`, Postgres must never return `NULL` for that column under any valid database state (conservative `T?` is acceptable; a false `T!` is a bug).
+2. **Type and nullability soundness.** Inferred column names, order, and types must match what Postgres reports via `PREPARE` / `RowDescription` metadata. Non-nullability is a soundness guarantee: if `sqlm` infers `T!`, Postgres must never return `NULL` for that column under any valid database state (conservative `T?` is acceptable; a false `T!` is a bug).
 3. **Diagnostic accuracy and parser resilience.** Invalid `.sqlm` programs must produce accurate errors and spans; incomplete or malformed files must parse without panicking and preserve lossless text (`cst.text() == input`).
 4. **End-to-end codegen fidelity.** Generated Python and TypeScript code must pass strict static type-checking (`pyright`/`mypy`, `tsc --strict`) and match actual runtime values returned by Postgres drivers.
 
@@ -467,25 +467,24 @@ Test suite layers:
 - **Real Postgres oracle tests (CI):** Load `schema.sql` into a real Postgres instance and verify every compiled fixture via `PREPARE` (checking column/parameter OIDs and explicit casts), execute against adversarial datasets (empty tables, all-null rows, unmatched outer joins, `FILTER (WHERE ...)`) to assert result equivalence and the non-nullability invariant, and inspect `EXPLAIN (FORMAT JSON)` to verify `materialized` vs `not materialized` CTE plans.
 - **Differential testing (Phase 0–1 → Phase 2):** Run the same fixture corpus through both the Python prototype and the Rust compiler, asserting identical compiled SQL, inferred signatures, and diagnostics.
 - **Property / fuzz tests:** Fuzz the `rowan` parser (`cargo-fuzz` / `proptest`) for zero panics and lossless round-tripping; generate join/aggregate/expression combinations against Postgres to stress-test nullability soundness.
-- **Codegen and LSP integration tests (Phases 3–4):** Type-check and execute generated Python/TS functions against Postgres; drive `sqlmod lsp` over stdio with JSON-RPC fixtures for diagnostics, hover, go-to-definition, and "show compiled SQL".
+- **Codegen and LSP integration tests (Phases 3–4):** Type-check and execute generated Python/TS functions against Postgres; drive `sqlm lsp` over stdio with JSON-RPC fixtures for diagnostics, hover, go-to-definition, and "show compiled SQL".
 
 ## Packaging and distribution
 
 Ship one binary with several jobs; every other package wraps it. This is how Ruff, Biome and esbuild are distributed, and the main reason to write the core in Rust.
 
-- **Binary:** `sqlmod` with `check`, `build`, `gen` and `lsp` subcommands.
-- **npm:** platform-specific optional dependencies (the esbuild and Biome pattern), so TypeScript users run `npm i -D sqlmod`.
-- **PyPI:** wheels built with `maturin` (the Ruff and uv pattern), so Python users run `pip install sqlmod`.
+- **Binary:** `sqlm` with `check`, `build`, `gen` and `lsp` subcommands.
+- **npm:** platform-specific optional dependencies (the esbuild and Biome pattern), so TypeScript users run `npm i -D sqlm`.
+- **PyPI:** wheels built with `maturin` (the Ruff and uv pattern), so Python users run `pip install sqlm`.
 - **GitHub releases and Homebrew,** automated with `cargo-dist`.
-- **VS Code extension:** a small TypeScript client using `vscode-languageclient` that launches `sqlmod lsp`, plus a TextMate grammar for highlighting (VS Code doesn't use tree-sitter). Build one package per platform with the binary bundled (`vsce package --target`). Publish to the VS Code Marketplace and to Open VSX, so Cursor and VSCodium users can install it.
-- **Other editors:** Neovim, Zed and Helix point at `sqlmod lsp`. A tree-sitter grammar later gives them highlighting.
-- **Project file:** `sqlmod.toml` with the schema path, dialect, source folders, codegen targets (language, driver, output path) and type overrides.
+- **VS Code extension:** a small TypeScript client using `vscode-languageclient` that launches `sqlm lsp`, plus a TextMate grammar for highlighting (VS Code doesn't use tree-sitter). Build one package per platform with the binary bundled (`vsce package --target`). Publish to the VS Code Marketplace and to Open VSX, so Cursor and VSCodium users can install it.
+- **Other editors:** Neovim, Zed and Helix point at `sqlm lsp`. A tree-sitter grammar later gives them highlighting.
+- **Project file:** `sqlm.toml` with the schema path, dialect, source folders, codegen targets (language, driver, output path) and type overrides.
 
 ## Open questions and deferred ideas
 
 Open:
 
-- [ ] **Name.** The working name is `sqlmod` (file extension is settled as `.sqlm`).
 - [ ] **Outer-scope arguments.** Should `active_users(o.placed_at)` be allowed? It compiles to `join lateral` and can never be lifted into a CTE. v1 rejects it.
 - [ ] **Alias scoping.** Standard SQL (a `select` alias isn't visible in `where`) with a clear error, or DuckDB-style aliases everywhere, expanded by the compiler.
 - [ ] **Declared return types.** Optional `fn f(...) returns {id bigint!, ...}` for documentation and stability checks, or inference only.
@@ -511,7 +510,7 @@ Validate the semantics cheaply in Python first, then rebuild for real in Rust. E
    - Done when: the examples' outputs match the prototype's, and a half-typed file still yields diagnostics.
 4. **Phase 3: language server v1.** Diagnostics, hover, go-to-definition and "show compiled SQL" on `tower-lsp-server`; the VS Code extension.
 5. **Phase 4: codegen.** `sqlmod gen` for one Python driver (asyncpg or psycopg) and one TypeScript driver (node-postgres).
-6. **Phase 5: distribution.** npm, PyPI, Homebrew and the Marketplace / Open VSX.
+6. **Phase 5: distribution.** m, PyPI, Homebrew and the Marketplace / Open VSX.
 7. **Phase 6: language server v2.** Completion, signature help, find references, rename.
 
 ## Prior art

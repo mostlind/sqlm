@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlglot
 from sqlglot import exp
 
-from sqlmod.errors import ParseError
+from sqlm.errors import ParseError
 
 
 @dataclass(frozen=True)

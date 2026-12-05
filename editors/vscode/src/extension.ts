@@ -15,20 +15,20 @@ interface CompiledSqlResponse {
 }
 
 function resolveServerPath(context: vscode.ExtensionContext): string {
-  const config = vscode.workspace.getConfiguration("sqlmod");
-  const configured = config.get<string>("serverPath", "sqlmod");
-  if (configured && configured !== "sqlmod") {
+  const config = vscode.workspace.getConfiguration("sqlm");
+  const configured = config.get<string>("serverPath", "sqlm");
+  if (configured && configured !== "sqlm") {
     return configured;
   }
 
   // Prefer the bundled platform binary when installed from a packaged VSIX
-  const binName = process.platform === "win32" ? "sqlmod.exe" : "sqlmod";
+  const binName = process.platform === "win32" ? "sqlm.exe" : "sqlm";
   const bundled = path.join(context.extensionPath, "bin", binName);
   if (fs.existsSync(bundled)) {
     return bundled;
   }
 
-  return configured || "sqlmod";
+  return configured || "sqlm";
 }
 
 export async function activate(
@@ -46,8 +46,8 @@ export async function activate(
   };
 
   client = new LanguageClient(
-    "sqlmod",
-    "sqlmod Language Server",
+    "sqlm",
+    "sqlm Language Server",
     serverOptions,
     clientOptions,
   );
@@ -55,7 +55,7 @@ export async function activate(
   await client.start();
 
   const showCompiledCmd = vscode.commands.registerCommand(
-    "sqlmod.showCompiledSql",
+    "sqlm.showCompiledSql",
     async () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.languageId !== "sqlm") {
@@ -69,14 +69,12 @@ export async function activate(
       }
 
       const resp = await client.sendRequest<CompiledSqlResponse>(
-        "sqlmod/compiledSql",
+        "sqlm/compiledSql",
         { uri: editor.document.uri.toString() },
       );
 
       if (resp.errors.length > 0) {
-        vscode.window.showErrorMessage(
-          `sqlmod compile error: ${resp.errors[0]}`,
-        );
+        vscode.window.showErrorMessage(`sqlm compile error: ${resp.errors[0]}`);
         return;
       }
 

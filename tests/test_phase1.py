@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from sqlmod import (
+from sqlm import (
     TypeCheckError,
     TypeChecker,
     load_schema,

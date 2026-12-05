@@ -6,10 +6,10 @@ from typing import Literal
 
 from sqlglot import exp
 
-from sqlmod.ast_nodes import Definition, Param
-from sqlmod.compiler import _call_args, _call_name
-from sqlmod.errors import ResolveError, TypeCheckError
-from sqlmod.resolver import POSTGRES_SRFS, ResolvedProject
+from sqlm.ast_nodes import Definition, Param
+from sqlm.compiler import _call_args, _call_name
+from sqlm.errors import ResolveError, TypeCheckError
+from sqlm.resolver import POSTGRES_SRFS, ResolvedProject
 
 _TYPE_ALIASES: dict[str, str] = {
     "int8": "bigint",

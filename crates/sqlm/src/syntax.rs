@@ -288,9 +288,9 @@ impl From<SyntaxKind> for rowan::SyntaxKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SqlmodLanguage {}
+pub enum SqlmLanguage {}
 
-impl Language for SqlmodLanguage {
+impl Language for SqlmLanguage {
     type Kind = SyntaxKind;
 
     fn kind_from_raw(raw: rowan::SyntaxKind) -> Self::Kind {
@@ -303,6 +303,6 @@ impl Language for SqlmodLanguage {
     }
 }
 
-pub type SyntaxNode = rowan::SyntaxNode<SqlmodLanguage>;
-pub type SyntaxToken = rowan::SyntaxToken<SqlmodLanguage>;
-pub type SyntaxElement = rowan::SyntaxElement<SqlmodLanguage>;
+pub type SyntaxNode = rowan::SyntaxNode<SqlmLanguage>;
+pub type SyntaxToken = rowan::SyntaxToken<SqlmLanguage>;
+pub type SyntaxElement = rowan::SyntaxElement<SqlmLanguage>;

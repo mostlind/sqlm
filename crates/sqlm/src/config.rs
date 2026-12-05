@@ -49,7 +49,7 @@ impl ProjectConfig {
     }
 }
 
-/// Walk upward from `start` looking for `sqlmod.toml`.
+/// Walk upward from `start` looking for `sqlm.toml`.
 pub fn find_config(start: &Path) -> Option<PathBuf> {
     let mut dir = if start.is_file() {
         start.parent()?
@@ -57,7 +57,7 @@ pub fn find_config(start: &Path) -> Option<PathBuf> {
         start
     };
     loop {
-        let candidate = dir.join("sqlmod.toml");
+        let candidate = dir.join("sqlm.toml");
         if candidate.is_file() {
             return Some(candidate.canonicalize().unwrap_or(candidate));
         }
@@ -113,7 +113,7 @@ pub fn parse_config(toml: &str, root: PathBuf) -> Result<ProjectConfig, String> 
         if line == "[gen.type_overrides]" {
             if gen_targets.is_empty() {
                 return Err(format!(
-                    "sqlmod.toml:{line_no}: [gen.type_overrides] must follow a [[gen]] entry"
+                    "sqlm.toml:{line_no}: [gen.type_overrides] must follow a [[gen]] entry"
                 ));
             }
             section = Section::GenTypeOverrides;
@@ -122,13 +122,13 @@ pub fn parse_config(toml: &str, root: PathBuf) -> Result<ProjectConfig, String> 
 
         if line.starts_with('[') && line.ends_with(']') {
             return Err(format!(
-                "sqlmod.toml:{line_no}: unknown section '{line}'"
+                "sqlm.toml:{line_no}: unknown section '{line}'"
             ));
         }
 
         let Some((raw_key, raw_val)) = line.split_once('=') else {
             return Err(format!(
-                "sqlmod.toml:{line_no}: expected 'key = value', got '{line}'"
+                "sqlm.toml:{line_no}: expected 'key = value', got '{line}'"
             ));
         };
         let key = raw_key.trim().trim_matches('"').trim_matches('\'');
@@ -141,7 +141,7 @@ pub fn parse_config(toml: &str, root: PathBuf) -> Result<ProjectConfig, String> 
                     let d = parse_toml_string(val, line_no)?;
                     if !d.eq_ignore_ascii_case("postgres") {
                         return Err(format!(
-                            "sqlmod.toml:{line_no}: unsupported dialect '{d}' (only 'postgres' is supported in v1)"
+                            "sqlm.toml:{line_no}: unsupported dialect '{d}' (only 'postgres' is supported in v1)"
                         ));
                     }
                     dialect = d.to_ascii_lowercase();
@@ -155,7 +155,7 @@ pub fn parse_config(toml: &str, root: PathBuf) -> Result<ProjectConfig, String> 
                 "out_dir" => out_dir = Some(PathBuf::from(parse_toml_string(val, line_no)?)),
                 other => {
                     return Err(format!(
-                        "sqlmod.toml:{line_no}: unknown top-level key '{other}'"
+                        "sqlm.toml:{line_no}: unknown top-level key '{other}'"
                     ));
                 }
             },
@@ -167,7 +167,7 @@ pub fn parse_config(toml: &str, root: PathBuf) -> Result<ProjectConfig, String> 
                     "out" => target.out = PathBuf::from(parse_toml_string(val, line_no)?),
                     other => {
                         return Err(format!(
-                            "sqlmod.toml:{line_no}: unknown [[gen]] key '{other}'"
+                            "sqlm.toml:{line_no}: unknown [[gen]] key '{other}'"
                         ));
                     }
                 }
@@ -184,10 +184,10 @@ pub fn parse_config(toml: &str, root: PathBuf) -> Result<ProjectConfig, String> 
 
     for (i, target) in gen_targets.iter().enumerate() {
         if target.lang.is_empty() {
-            return Err(format!("sqlmod.toml: [[gen]] #{i} is missing 'lang'"));
+            return Err(format!("sqlm.toml: [[gen]] #{i} is missing 'lang'"));
         }
         if target.out.as_os_str().is_empty() {
-            return Err(format!("sqlmod.toml: [[gen]] #{i} is missing 'out'"));
+            return Err(format!("sqlm.toml: [[gen]] #{i} is missing 'out'"));
         }
         target.target_lang()?;
     }
@@ -235,7 +235,7 @@ fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, String> {
         Ok(s[1..s.len() - 1].to_string())
     } else {
         Err(format!(
-            "sqlmod.toml:{line_no}: expected quoted string, got '{s}'"
+            "sqlm.toml:{line_no}: expected quoted string, got '{s}'"
         ))
     }
 }
@@ -244,7 +244,7 @@ fn parse_toml_string_array(raw: &str, line_no: usize) -> Result<Vec<String>, Str
     let s = raw.trim();
     if !(s.starts_with('[') && s.ends_with(']')) {
         return Err(format!(
-            "sqlmod.toml:{line_no}: expected array [...], got '{s}'"
+            "sqlm.toml:{line_no}: expected array [...], got '{s}'"
         ));
     }
     let inner = s[1..s.len() - 1].trim();

@@ -1,20 +1,20 @@
-"""sqlmod: Modular Postgres SQL compiler prototype."""
+"""sqlm: Modular Postgres SQL compiler prototype."""
 
-from sqlmod.ast_nodes import Definition, ImportItem, ImportStmt, Module, Param
-from sqlmod.compiler import CompiledEntryPoint, Compiler
-from sqlmod.dialect import SqlmodDialect, parse_sql_body
-from sqlmod.errors import (
+from sqlm.ast_nodes import Definition, ImportItem, ImportStmt, Module, Param
+from sqlm.compiler import CompiledEntryPoint, Compiler
+from sqlm.dialect import SqlmDialect, parse_sql_body
+from sqlm.errors import (
     CompileError,
     ParseError,
     ResolveError,
     Span,
-    SqlmodError,
+    SqlmError,
     TypeCheckError,
 )
-from sqlmod.parser import parse_module, parse_module_file
-from sqlmod.resolver import ResolvedFn, ResolvedProject, resolve_project
-from sqlmod.schema import ColumnSchema, Schema, TableSchema, load_schema, parse_schema
-from sqlmod.types import (
+from sqlm.parser import parse_module, parse_module_file
+from sqlm.resolver import ResolvedFn, ResolvedProject, resolve_project
+from sqlm.schema import ColumnSchema, Schema, TableSchema, load_schema, parse_schema
+from sqlm.types import (
     ColumnType,
     RowType,
     Signature,
@@ -42,8 +42,8 @@ __all__ = [
     "Schema",
     "Signature",
     "Span",
-    "SqlmodDialect",
-    "SqlmodError",
+    "SqlmDialect",
+    "SqlmError",
     "TableSchema",
     "TypeCheckError",
     "TypeChecker",

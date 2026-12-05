@@ -7,9 +7,9 @@ from typing import Literal
 from sqlglot import exp
 from sqlglot.errors import ParseError as SqlglotParseError
 
-from sqlmod.ast_nodes import Definition, ImportItem, ImportStmt, Module, Param
-from sqlmod.dialect import parse_sql_body
-from sqlmod.errors import ParseError, Span
+from sqlm.ast_nodes import Definition, ImportItem, ImportStmt, Module, Param
+from sqlm.dialect import parse_sql_body
+from sqlm.errors import ParseError, Span
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 

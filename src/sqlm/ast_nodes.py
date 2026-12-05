@@ -6,7 +6,7 @@ from typing import Literal
 
 from sqlglot import exp
 
-from sqlmod.errors import Span
+from sqlm.errors import Span
 
 
 @dataclass(frozen=True)

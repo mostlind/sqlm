@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use sqlmod::ast::Stmt;
-use sqlmod::{Compiler, TypeChecker, load_schema, parse_sqlm, resolve_project};
+use sqlm::ast::Stmt;
+use sqlm::{Compiler, TypeChecker, load_schema, parse_sqlm, resolve_project};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -16,7 +16,7 @@ fn schema_path() -> PathBuf {
     fixtures_dir().join("schema.sql")
 }
 
-fn compile_fixture(rel: &str, name: &str) -> sqlmod::CompiledEntryPoint {
+fn compile_fixture(rel: &str, name: &str) -> sqlm::CompiledEntryPoint {
     let schema = load_schema(&schema_path()).expect("schema should parse");
     let entry = fixtures_dir().join(rel);
     let project = resolve_project(&[entry.clone()], schema).expect("project should resolve");
@@ -25,7 +25,7 @@ fn compile_fixture(rel: &str, name: &str) -> sqlmod::CompiledEntryPoint {
         .expect("should compile")
 }
 
-fn infer_fixture(rel: &str, name: &str) -> sqlmod::Signature {
+fn infer_fixture(rel: &str, name: &str) -> sqlm::Signature {
     let schema = load_schema(&schema_path()).expect("schema should parse");
     let entry = fixtures_dir().join(rel);
     let project = resolve_project(&[entry.clone()], schema).expect("project should resolve");
@@ -36,7 +36,7 @@ fn infer_fixture(rel: &str, name: &str) -> sqlmod::Signature {
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "sqlmod_test_{}_{}",
+        "sqlm_test_{}_{}",
         label,
         std::process::id()
     ));

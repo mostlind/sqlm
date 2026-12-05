@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use sqlmod::{CodegenOptions, Compiler, TargetLang, generate, load_schema, resolve_project};
+use sqlm::{CodegenOptions, Compiler, TargetLang, generate, load_schema, resolve_project};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -16,7 +16,7 @@ fn fixtures_dir() -> PathBuf {
     workspace_root().join("tests/fixtures")
 }
 
-fn compile_all_fixtures() -> Vec<sqlmod::CompiledEntryPoint> {
+fn compile_all_fixtures() -> Vec<sqlm::CompiledEntryPoint> {
     let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();
     let entries = vec![
         fixtures_dir().join("reports/top_pro_customers.sqlm"),
@@ -54,7 +54,7 @@ fn test_python_asyncpg_codegen_and_syntax() {
     assert!(code.contains("$3::numeric"), "{code}");
 
     // Verify generated Python compiles cleanly with Python 3
-    let out_file = std::env::temp_dir().join(format!("sqlmod_gen_{}.py", std::process::id()));
+    let out_file = std::env::temp_dir().join(format!("sqlm_gen_{}.py", std::process::id()));
     std::fs::write(&out_file, &code).unwrap();
     let py = workspace_root().join(".venv/bin/python");
     if py.exists() {
@@ -90,7 +90,7 @@ fn test_typescript_pg_codegen_and_strict_tsc() {
     // Verify generated TypeScript passes `tsc --noEmit --strict`
     let tsc = workspace_root().join("editors/vscode/node_modules/.bin/tsc");
     if tsc.exists() {
-        let out_file = std::env::temp_dir().join(format!("sqlmod_gen_{}.ts", std::process::id()));
+        let out_file = std::env::temp_dir().join(format!("sqlm_gen_{}.ts", std::process::id()));
         std::fs::write(&out_file, &code).unwrap();
         let output = Command::new(tsc)
             .args([
@@ -116,7 +116,7 @@ fn test_typescript_pg_codegen_and_strict_tsc() {
 
 #[test]
 fn test_nullable_param_void_mut_and_type_override() {
-    let dir = std::env::temp_dir().join(format!("sqlmod_gen_edge_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sqlm_gen_edge_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

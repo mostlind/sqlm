@@ -3,10 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlmod.ast_nodes import Definition, Module
-from sqlmod.errors import ResolveError
-from sqlmod.parser import parse_module_file
-from sqlmod.schema import Schema
+from sqlm.ast_nodes import Definition, Module
+from sqlm.errors import ResolveError
+from sqlm.parser import parse_module_file
+from sqlm.schema import Schema
 
 POSTGRES_SRFS: frozenset[str] = frozenset(
     {

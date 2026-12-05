@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
-use sqlmod::{Analysis, TargetLang, parse_config};
+use sqlm::{Analysis, TargetLang, parse_config};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -32,9 +32,9 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
 }
 
 #[test]
-fn test_parse_sqlmod_toml() {
+fn test_parse_sqlm_toml() {
     let toml = r#"
-# Example sqlmod project configuration
+# Example sqlm project configuration
 schema = "db/schema.sql"
 dialect = "postgres"
 sources = ["lib", "reports", "ops"]
@@ -81,17 +81,17 @@ bigint = "bigint"
 }
 
 #[test]
-fn test_zero_arg_cli_with_sqlmod_toml_and_npm_launcher() {
-    let dir = std::env::temp_dir().join(format!("sqlmod_phase5_{}", std::process::id()));
+fn test_zero_arg_cli_with_sqlm_toml_and_npm_launcher() {
+    let dir = std::env::temp_dir().join(format!("sqlm_phase5_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     copy_dir_all(&fixtures_dir(), &dir);
 
-    // Move schema.sql into a nested folder to prove sqlmod.toml schema discovery works
+    // Move schema.sql into a nested folder to prove sqlm.toml schema discovery works
     std::fs::create_dir_all(dir.join("db")).unwrap();
     std::fs::rename(dir.join("schema.sql"), dir.join("db/schema.sql")).unwrap();
 
     std::fs::write(
-        dir.join("sqlmod.toml"),
+        dir.join("sqlm.toml"),
         r#"
 schema = "db/schema.sql"
 dialect = "postgres"
@@ -114,7 +114,7 @@ numeric = "number"
     )
     .unwrap();
 
-    // 1. LSP Analysis finds db/schema.sql via sqlmod.toml
+    // 1. LSP Analysis finds db/schema.sql via sqlm.toml
     let report = dir.join("reports/top_pro_customers.sqlm");
     let analysis = Analysis::for_file(&report, None, &HashMap::new());
     assert!(
@@ -123,9 +123,9 @@ numeric = "number"
         analysis.diagnostics_for(&report)
     );
 
-    let bin = env!("CARGO_BIN_EXE_sqlmod");
+    let bin = env!("CARGO_BIN_EXE_sqlm");
 
-    // 2. Zero-arg `sqlmod check`
+    // 2. Zero-arg `sqlm check`
     let check_out = Command::new(bin)
         .arg("check")
         .current_dir(&dir)
@@ -139,7 +139,7 @@ numeric = "number"
     let check_stdout = String::from_utf8_lossy(&check_out.stdout);
     assert!(check_stdout.contains("top_pro_customers()"), "{check_stdout}");
 
-    // 3. Zero-arg `sqlmod build` writes compiled SQL into dist/
+    // 3. Zero-arg `sqlm build` writes compiled SQL into dist/
     let build_out = Command::new(bin)
         .arg("build")
         .current_dir(&dir)
@@ -153,7 +153,7 @@ numeric = "number"
     assert!(dir.join("dist/top_pro_customers.sql").is_file());
     assert!(dir.join("dist/upgrade_top_spenders.sql").is_file());
 
-    // 4. Zero-arg `sqlmod gen` generates both Python and TypeScript targets with overrides
+    // 4. Zero-arg `sqlm gen` generates both Python and TypeScript targets with overrides
     let gen_out = Command::new(bin)
         .arg("gen")
         .current_dir(&dir)
@@ -170,12 +170,12 @@ numeric = "number"
     assert!(ts_code.contains("export async function topProCustomers("), "{ts_code}");
     assert!(ts_code.contains("spend: number;"), "expected numeric->number override:\n{ts_code}");
 
-    // 5. `sqlmod --version` via npm bin wrapper
-    let npm_bin = workspace_root().join("packages/npm/sqlmod/bin/sqlmod.js");
+    // 5. `sqlm --version` via npm bin wrapper
+    let npm_bin = workspace_root().join("packages/npm/sqlm/bin/sqlm.js");
     let node_out = Command::new("node")
         .arg(&npm_bin)
         .arg("--version")
-        .env("SQLMOD_BINARY_PATH", bin)
+        .env("SQLM_BINARY_PATH", bin)
         .output()
         .unwrap();
     assert!(
@@ -184,7 +184,7 @@ numeric = "number"
         String::from_utf8_lossy(&node_out.stderr)
     );
     let ver = String::from_utf8_lossy(&node_out.stdout);
-    assert!(ver.trim().starts_with("sqlmod "), "{ver}");
+    assert!(ver.trim().starts_with("sqlm "), "{ver}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

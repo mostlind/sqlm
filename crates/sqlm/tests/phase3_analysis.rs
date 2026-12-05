@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use rowan::TextSize;
 
-use sqlmod::Analysis;
+use sqlm::Analysis;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -111,7 +111,7 @@ fn test_unsaved_buffer_diagnostics_and_compiled_sql() {
 
 #[test]
 fn test_doc_comments_in_hover() {
-    let dir = std::env::temp_dir().join(format!("sqlmod_doc_test_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sqlm_doc_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

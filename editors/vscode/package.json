@@ -1,9 +1,9 @@
 {
-  "name": "sqlmod",
-  "displayName": "sqlmod (Modular SQL)",
+  "name": "sqlm",
+  "displayName": "sqlm (Modular SQL)",
   "description": "Syntax highlighting and language server for .sqlm modular SQL files",
   "version": "0.1.0",
-  "publisher": "sqlmod",
+  "publisher": "sqlm",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -32,9 +32,8 @@
       {
         "id": "sqlm",
         "aliases": [
-          "sqlmod",
-          "Modular SQL",
-          "sqlm"
+          "sqlm",
+          "Modular SQL"
         ],
         "extensions": [
           ".sqlm"
@@ -51,17 +50,17 @@
     ],
     "commands": [
       {
-        "command": "sqlmod.showCompiledSql",
-        "title": "sqlmod: Show Compiled SQL"
+        "command": "sqlm.showCompiledSql",
+        "title": "sqlm: Show Compiled SQL"
       }
     ],
     "configuration": {
-      "title": "sqlmod",
+      "title": "sqlm",
       "properties": {
-        "sqlmod.serverPath": {
+        "sqlm.serverPath": {
           "type": "string",
-          "default": "sqlmod",
-          "description": "Path to the sqlmod binary (defaults to 'sqlmod' on PATH)."
+          "default": "sqlm",
+          "description": "Path to the sqlm binary (defaults to 'sqlm' on PATH)."
         }
       }
     }

@@ -2,18 +2,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use sqlmod::{
+use sqlm::{
     CodegenOptions, Compiler, Diagnostic, ProjectConfig, TargetLang, TypeChecker, find_config,
     generate, load_config, load_schema, resolve_project,
 };
 
 fn usage() {
     eprintln!("Usage:");
-    eprintln!("  sqlmod check [--config <sqlmod.toml>] [--schema <schema.sql>] [<file.sqlm>...]");
-    eprintln!("  sqlmod build [--config <sqlmod.toml>] [--schema <schema.sql>] [--out-dir <dir>] [<file.sqlm>...]");
-    eprintln!("  sqlmod gen [--config <sqlmod.toml>] [--schema <schema.sql>] [--lang <python|typescript>] [--driver <asyncpg|pg>] [--out <file>] [<file.sqlm>...]");
-    eprintln!("  sqlmod lsp");
-    eprintln!("  sqlmod --version");
+    eprintln!("  sqlm check [--config <sqlm.toml>] [--schema <schema.sql>] [<file.sqlm>...]");
+    eprintln!("  sqlm build [--config <sqlm.toml>] [--schema <schema.sql>] [--out-dir <dir>] [<file.sqlm>...]");
+    eprintln!("  sqlm gen [--config <sqlm.toml>] [--schema <schema.sql>] [--lang <python|typescript>] [--driver <asyncpg|pg>] [--out <file>] [<file.sqlm>...]");
+    eprintln!("  sqlm lsp");
+    eprintln!("  sqlm --version");
 }
 
 fn load_optional_config(explicit: Option<&PathBuf>) -> Result<Option<ProjectConfig>, String> {
@@ -102,7 +102,7 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>, Vec<PathBuf>
         }
     }
     if inputs.is_empty() {
-        return Err("No .sqlm input files specified (and no sqlmod.toml found)".to_string());
+        return Err("No .sqlm input files specified (and no sqlm.toml found)".to_string());
     }
     Ok((schema, out_dir, inputs))
 }
@@ -314,7 +314,7 @@ fn run_gen(args: &[String]) -> ExitCode {
         }
     }
     if raw_inputs.is_empty() {
-        eprintln!("error: no .sqlm input files specified (and no sqlmod.toml found)");
+        eprintln!("error: no .sqlm input files specified (and no sqlm.toml found)");
         usage();
         return ExitCode::FAILURE;
     }
@@ -348,15 +348,15 @@ fn run_gen(args: &[String]) -> ExitCode {
         }
     };
 
-    // If --lang is omitted, run all [[gen]] targets from sqlmod.toml
+    // If --lang is omitted, run all [[gen]] targets from sqlm.toml
     if lang.is_none() {
         let Some(c) = &cfg else {
-            eprintln!("error: --lang <python|typescript> is required when no sqlmod.toml is present");
+            eprintln!("error: --lang <python|typescript> is required when no sqlm.toml is present");
             usage();
             return ExitCode::FAILURE;
         };
         if c.gen_targets.is_empty() {
-            eprintln!("error: no [[gen]] targets configured in sqlmod.toml");
+            eprintln!("error: no [[gen]] targets configured in sqlm.toml");
             return ExitCode::FAILURE;
         }
         for target_cfg in &c.gen_targets {
@@ -435,11 +435,11 @@ fn main() -> ExitCode {
         "gen" => run_gen(&args[1..]),
         "lsp" => {
             let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
-            rt.block_on(sqlmod::lsp::run_lsp_stdio());
+            rt.block_on(sqlm::lsp::run_lsp_stdio());
             ExitCode::SUCCESS
         }
         "-V" | "--version" | "version" => {
-            println!("sqlmod {}", env!("CARGO_PKG_VERSION"));
+            println!("sqlm {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         "-h" | "--help" | "help" => {

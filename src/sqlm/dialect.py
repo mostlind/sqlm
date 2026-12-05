@@ -6,8 +6,8 @@ from sqlglot.dialects.postgres import Postgres
 from sqlglot.tokens import TokenType
 
 
-class SqlmodDialect(Postgres):
-    """Postgres dialect extended with sqlmod's SQL body syntax:
+class SqlmDialect(Postgres):
+    """Postgres dialect extended with sqlm's SQL body syntax:
 
     1. From-first clause ordering in true evaluation order:
        FROM ... [JOINs] [WHERE ...] [GROUP BY ...] [HAVING ...] SELECT ... [ORDER BY ...] [LIMIT/OFFSET]
@@ -213,4 +213,4 @@ class SqlmodDialect(Postgres):
 
 
 def parse_sql_body(sql: str) -> exp.Expr:
-    return sqlglot.parse_one(sql, read=SqlmodDialect)
+    return sqlglot.parse_one(sql, read=SqlmDialect)

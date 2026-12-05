@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use rowan::TextSize;
 use serde_json::{Value, json};
 
-use sqlmod::{Analysis, CompletionKind};
+use sqlm::{Analysis, CompletionKind};
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -270,14 +270,14 @@ fn wait_for_response(reader: &mut BufReader<impl Read>, id: u64) -> Value {
 
 #[test]
 fn test_lsp_v2_stdio_end_to_end() {
-    let bin = env!("CARGO_BIN_EXE_sqlmod");
+    let bin = env!("CARGO_BIN_EXE_sqlm");
     let mut child = Command::new(bin)
         .arg("lsp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("failed to spawn sqlmod lsp");
+        .expect("failed to spawn sqlm lsp");
 
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
