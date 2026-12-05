@@ -1,0 +1,22 @@
+{
+  "name": "sqlmod",
+  "version": "0.1.0",
+  "description": "Modular Postgres SQL compiler, type-checker, code generator, and language server",
+  "license": "MIT",
+  "bin": {
+    "sqlmod": "bin/sqlmod.js"
+  },
+  "files": [
+    "bin/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@sqlmod/darwin-arm64": "0.1.0",
+    "@sqlmod/darwin-x64": "0.1.0",
+    "@sqlmod/linux-x64-gnu": "0.1.0",
+    "@sqlmod/linux-arm64-gnu": "0.1.0",
+    "@sqlmod/win32-x64-msvc": "0.1.0"
+  }
+}

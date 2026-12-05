@@ -56,8 +56,18 @@ pub struct TextEditInfo {
     pub new_text: String,
 }
 
-/// Walk upward from `start` looking for `schema.sql`.
+/// Walk upward from `start` looking for `sqlmod.toml` (using its `schema` path)
+/// or falling back to `schema.sql`.
 pub fn find_schema_sql(start: &Path) -> Option<PathBuf> {
+    if let Some(cfg_path) = crate::config::find_config(start) {
+        if let Ok(cfg) = crate::config::load_config(&cfg_path) {
+            let sp = cfg.schema_path();
+            if sp.is_file() {
+                return Some(sp.canonicalize().unwrap_or(sp));
+            }
+        }
+    }
+
     let mut dir = if start.is_file() {
         start.parent()?
     } else {

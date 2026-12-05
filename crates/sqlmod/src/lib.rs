@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod ast;
 pub mod codegen;
 pub mod compiler;
+pub mod config;
 pub mod diagnostic;
 pub mod lexer;
 pub mod lsp;
@@ -17,6 +18,7 @@ pub use analysis::{
 };
 pub use codegen::{CodegenOptions, TargetLang, generate};
 pub use compiler::{CompiledEntryPoint, Compiler};
+pub use config::{GenTargetConfig, ProjectConfig, find_config, load_config, parse_config};
 pub use diagnostic::{Diagnostic, Severity};
 pub use parser::{ParseResult, parse_schema_sql, parse_sqlm};
 pub use resolver::{ResolvedProject, resolve_project, resolve_project_with_overrides};

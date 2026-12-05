@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            npm_pkg: darwin-arm64
+            vsce_target: darwin-arm64
+            bin_name: sqlmod
+          - target: x86_64-apple-darwin
+            os: macos-13
+            npm_pkg: darwin-x64
+            vsce_target: darwin-x64
+            bin_name: sqlmod
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            npm_pkg: linux-x64-gnu
+            vsce_target: linux-x64
+            bin_name: sqlmod
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            npm_pkg: linux-arm64-gnu
+            vsce_target: linux-arm64
+            bin_name: sqlmod
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            npm_pkg: win32-x64-msvc
+            vsce_target: win32-x64
+            bin_name: sqlmod.exe
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p sqlmod
+
+      - name: Stage binary artifact
+        shell: bash
+        run: |
+          mkdir -p artifacts/${{ matrix.npm_pkg }}
+          cp target/${{ matrix.target }}/release/${{ matrix.bin_name }} artifacts/${{ matrix.npm_pkg }}/${{ matrix.bin_name }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.npm_pkg }}
+          path: artifacts/${{ matrix.npm_pkg }}
+
+  publish-pypi:
+    needs: build-binaries
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: macos-13
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: packages/pypi
+          target: ${{ matrix.target }}
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: packages/pypi/dist
+
+  publish-vscode:
+    needs: build-binaries
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - npm_pkg: darwin-arm64
+            vsce_target: darwin-arm64
+            bin_name: sqlmod
+          - npm_pkg: darwin-x64
+            vsce_target: darwin-x64
+            bin_name: sqlmod
+          - npm_pkg: linux-x64-gnu
+            vsce_target: linux-x64
+            bin_name: sqlmod
+          - npm_pkg: linux-arm64-gnu
+            vsce_target: linux-arm64
+            bin_name: sqlmod
+          - npm_pkg: win32-x64-msvc
+            vsce_target: win32-x64
+            bin_name: sqlmod.exe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-${{ matrix.npm_pkg }}
+          path: editors/vscode/bin
+      - name: Package platform VSIX
+        working-directory: editors/vscode
+        run: |
+          chmod +x bin/${{ matrix.bin_name }} || true
+          npm ci
+          npm run compile
+          npx @vscode/vsce package --target ${{ matrix.vsce_target }} -o sqlmod-${{ matrix.vsce_target }}.vsix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vsix-${{ matrix.vsce_target }}
+          path: editors/vscode/*.vsix

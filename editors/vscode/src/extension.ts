@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import * as vscode from "vscode";
 import {
   LanguageClient,
@@ -12,11 +14,27 @@ interface CompiledSqlResponse {
   errors: string[];
 }
 
+function resolveServerPath(context: vscode.ExtensionContext): string {
+  const config = vscode.workspace.getConfiguration("sqlmod");
+  const configured = config.get<string>("serverPath", "sqlmod");
+  if (configured && configured !== "sqlmod") {
+    return configured;
+  }
+
+  // Prefer the bundled platform binary when installed from a packaged VSIX
+  const binName = process.platform === "win32" ? "sqlmod.exe" : "sqlmod";
+  const bundled = path.join(context.extensionPath, "bin", binName);
+  if (fs.existsSync(bundled)) {
+    return bundled;
+  }
+
+  return configured || "sqlmod";
+}
+
 export async function activate(
   context: vscode.ExtensionContext,
 ): Promise<void> {
-  const config = vscode.workspace.getConfiguration("sqlmod");
-  const serverPath = config.get<string>("serverPath", "sqlmod");
+  const serverPath = resolveServerPath(context);
 
   const serverOptions: ServerOptions = {
     command: serverPath,
