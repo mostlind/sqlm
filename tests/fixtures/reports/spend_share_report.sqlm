@@ -1,5 +1,6 @@
 from '../lib/reports.sqlm' import spend_share;
 
+-- Users ranked by their share of November spend.
 query spend_share_report() as (
   from users u
   join spend_share('2026-11-01', '2026-12-01') x

@@ -193,10 +193,15 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
+        let value = match info.doc {
+            Some(doc) => format!("```sqlm\n{}\n```\n\n---\n\n{doc}", info.contents),
+            None => format!("```sqlm\n{}\n```", info.contents),
+        };
+
         Ok(Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: format!("```sqlm\n{}\n```", info.contents),
+                value,
             }),
             range: Some(text_range_to_lsp(&source, info.range)),
         }))

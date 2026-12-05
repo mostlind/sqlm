@@ -1,5 +1,6 @@
 from '../lib/orders.sqlm' import spend_by_user;
 
+-- Compares November vs October spend per user, ordered by largest increase.
 query month_over_month() as (
   from spend_by_user('2026-11-01', '2026-12-01') cur
   left join spend_by_user('2026-10-01', '2026-11-01') prev

@@ -1,6 +1,7 @@
 from '../lib/users.sqlm' import active_users;
 from '../lib/orders.sqlm' import spend_by_user;
 
+-- Top 20 recently active `pro` customers by November spend.
 query top_pro_customers() as (
   from spend_by_user('2026-11-01', '2026-12-01') s
   join active_users(now() - interval '30 days') u

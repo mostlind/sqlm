@@ -16,6 +16,7 @@ use crate::types::{ColumnType, RowType, TypeChecker, normalize_pg_type};
 pub struct HoverInfo {
     pub range: TextRange,
     pub contents: String,
+    pub doc: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,11 +224,12 @@ impl Analysis {
                 return Some(HoverInfo {
                     range: token.text_range(),
                     contents: format_def_hover(&sig.format(), def),
+                    doc: def.doc.clone(),
                 });
             }
         }
 
-        // 2. Import item: `import active_users from ...`
+        // 2. Import item: `from ... import active_users`
         if parent.kind() == SyntaxKind::IMPORT_ITEM {
             if let Some((target_path, target_def)) = self.project.get_fn(&canonical, name) {
                 let sig = checker
@@ -236,6 +238,7 @@ impl Analysis {
                 return Some(HoverInfo {
                     range: token.text_range(),
                     contents: format_def_hover(&sig.format(), target_def),
+                    doc: target_def.doc.clone(),
                 });
             }
         }
@@ -249,6 +252,7 @@ impl Analysis {
                 return Some(HoverInfo {
                     range: token.text_range(),
                     contents: format_def_hover(&sig.format(), target_def),
+                    doc: target_def.doc.clone(),
                 });
             }
         }
@@ -270,6 +274,7 @@ impl Analysis {
                 return Some(HoverInfo {
                     range: token.text_range(),
                     contents: format!("table {} → {}", tbl.name, row.format()),
+                    doc: None,
                 });
             }
         }

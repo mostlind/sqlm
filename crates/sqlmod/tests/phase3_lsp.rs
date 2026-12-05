@@ -115,7 +115,7 @@ fn test_lsp_stdio_end_to_end() {
     let open_diags = wait_for_diagnostics(&mut stdout);
     assert_eq!(open_diags["params"]["diagnostics"].as_array().unwrap().len(), 0);
 
-    // 3. hover on `spend_share` call (line 4, col 7: `  join spend_share(...)`)
+    // 3. hover on `spend_share` call (line 5, col 8: `  join spend_share(...)`)
     send_msg(
         &mut stdin,
         &json!({
@@ -124,7 +124,7 @@ fn test_lsp_stdio_end_to_end() {
             "method": "textDocument/hover",
             "params": {
                 "textDocument": { "uri": report_uri },
-                "position": { "line": 4, "character": 8 }
+                "position": { "line": 5, "character": 8 }
             }
         }),
     );
@@ -132,6 +132,7 @@ fn test_lsp_stdio_end_to_end() {
     let hover_text = hover_resp["result"]["contents"]["value"].as_str().unwrap();
     assert!(hover_text.contains("spend_share($start date, $stop date)"), "{hover_text}");
     assert!(hover_text.contains("materializes: s"), "{hover_text}");
+    assert!(hover_text.contains("Each user's share of total paid spend"), "{hover_text}");
 
     // 4. goto_definition on `spend_share` call -> lib/reports.sqlm
     send_msg(
@@ -142,7 +143,7 @@ fn test_lsp_stdio_end_to_end() {
             "method": "textDocument/definition",
             "params": {
                 "textDocument": { "uri": report_uri },
-                "position": { "line": 4, "character": 8 }
+                "position": { "line": 5, "character": 8 }
             }
         }),
     );

@@ -108,3 +108,72 @@ fn test_unsaved_buffer_diagnostics_and_compiled_sql() {
         "expected diagnostic for misspelled column, got: {diags:?}"
     );
 }
+
+#[test]
+fn test_doc_comments_in_hover() {
+    let dir = std::env::temp_dir().join(format!("sqlmod_doc_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Copy schema.sql so Analysis finds it
+    std::fs::copy(fixtures_dir().join("schema.sql"), dir.join("schema.sql")).unwrap();
+
+    let lib = dir.join("lib.sqlm");
+    let lib_src = "\
+-- Detached file header comment (separated by blank line, should not attach)
+
+-- Returns non-deleted users active since `$since`.
+-- Excludes soft-deleted accounts.
+export fn active_users($since timestamptz) as (
+  from users
+  where deleted_at is null and last_seen_at >= $since
+  select id, email
+);
+
+/*
+ * Counts all orders for a given status.
+ */
+export fn count_orders($status text) as (
+  from orders
+  where status = $status
+  select count(*) as n
+);
+";
+    std::fs::write(&lib, lib_src).unwrap();
+
+    let report = dir.join("report.sqlm");
+    let report_src = "\
+from './lib.sqlm' import active_users, count_orders;
+
+-- Top-level query doc
+query recent() as (
+  from active_users(now()) u
+  select u.id, u.email
+);
+";
+    std::fs::write(&report, report_src).unwrap();
+
+    let analysis = Analysis::for_file(&report, None, &HashMap::new());
+    assert!(analysis.diagnostics_for(&report).is_empty());
+
+    // Hover on call `active_users` -> shows multi-line `--` doc (without detached header)
+    let call_off = report_src.find("active_users(now").unwrap() as u32;
+    let call_hover = analysis.hover(&report, TextSize::from(call_off)).unwrap();
+    assert_eq!(
+        call_hover.doc.as_deref(),
+        Some("Returns non-deleted users active since `$since`.\nExcludes soft-deleted accounts.")
+    );
+
+    // Hover on import item `count_orders` -> shows `/* ... */` block doc
+    let imp_off = report_src.find("count_orders").unwrap() as u32;
+    let imp_hover = analysis.hover(&report, TextSize::from(imp_off)).unwrap();
+    assert_eq!(
+        imp_hover.doc.as_deref(),
+        Some("Counts all orders for a given status.")
+    );
+
+    // Hover on query definition `recent` -> shows its doc
+    let q_off = report_src.find("recent").unwrap() as u32;
+    let q_hover = analysis.hover(&report, TextSize::from(q_off)).unwrap();
+    assert_eq!(q_hover.doc.as_deref(), Some("Top-level query doc"));
+}

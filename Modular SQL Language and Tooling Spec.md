@@ -88,6 +88,7 @@ call      := ident '(' [expr (',' expr)*] ')'      -- anywhere a table can appea
 - A `fn` call can appear wherever a table can: `from`, `join`, or as the source of a subquery. Its default alias is the function name.
 - A call in table position resolves to a local or imported `fn` first; if not found, known Postgres set-returning built-ins (`unnest`, `generate_series`, `jsonb_each`, etc.) pass through as standard SQL, while unknown names are a compile error. A `fn` with the same name as a schema table is a compile error.
 - Arguments are scalar expressions. Whether they may reference columns of the enclosing query (which compiles to `join lateral`) is an open question; v1 rejects it.
+- **Doc comments:** contiguous `--` line comments or a `/* ... */` block comment immediately above a `fn`, `query`, or `mut` (with no blank line in between) attach as Markdown documentation for that item and appear in editor hover across files.
 
 ### From-first ordering
 
@@ -378,10 +379,10 @@ Type-checking is shared: the language server stops after it, while `build` and `
 
 ### Language server features, in priority order
 
-1. **Diagnostics:** unknown columns, wrong argument types, missing imports, ambiguous names.
-2. **Hover:** the inferred row type, e.g. `active_users($since timestamptz) → {id bigint!, email text!, plan text!}`; for a function using a materialized binding, also "materializes: s".
-3. **Go to definition:** from a call into the function's file, and from a table name into `schema.sql`.
-4. **Show compiled SQL:** a custom command that opens the expanded output beside the source.
+1. **Diagnostics:** unknown columns, wrong argument types, missing imports, ambiguous names., plus any doc comment above the definition (and "materializes: s" for a function using a materialized binding).
+2. **Go to definition:** from a call into the function's file, and from a table name into `schema.sql`.
+3. **Show compiled SQL:** a custom command that opens the expanded output beside the source.
+4. **Completion and signature help:** columns after `u.`, `$params`, module paths and exported functions in `from '...' import ...`, keywords, and expanded output beside the source.
 5. **Completion and signature help:** columns after `u.`, functions with their parameter lists.
 6. **Find references and rename.**
 

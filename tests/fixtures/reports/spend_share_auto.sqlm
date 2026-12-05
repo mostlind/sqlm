@@ -1,5 +1,6 @@
 from '../lib/orders.sqlm' import spend_by_user;
 
+-- Each user's share of November spend (compiler lifts duplicate call into a CTE).
 query spend_share_auto() as (
   from spend_by_user('2026-11-01', '2026-12-01') s
   cross join (

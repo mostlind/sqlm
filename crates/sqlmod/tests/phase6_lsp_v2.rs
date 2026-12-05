@@ -56,7 +56,7 @@ fn test_completion_qualified_columns_params_and_tables() {
         .canonicalize()
         .unwrap();
     let orders_src = std::fs::read_to_string(&orders_file).unwrap();
-    let param_offset = orders_src.find("$start").unwrap() + 1; // right after `$`
+    let param_offset = orders_src.find("$start date").unwrap() + 1; // right after `$`
     let orders_analysis = Analysis::for_file(&orders_file, None, &HashMap::new());
     let param_items = orders_analysis.complete(&orders_file, TextSize::from(param_offset as u32));
     let param_labels: Vec<&str> = param_items.iter().map(|i| i.label.as_str()).collect();
@@ -220,7 +220,7 @@ fn test_find_references_and_rename_across_workspace() {
     }
 
     // Rename parameter `$start` -> `$from_date` inside `paid_orders`
-    let param_offset = orders_src.find("$start").unwrap() as u32;
+    let param_offset = orders_src.find("$start date").unwrap() as u32;
     let param_edits = analysis
         .rename(&orders_file, TextSize::from(param_offset), "from_date")
         .unwrap();
@@ -329,7 +329,7 @@ fn test_lsp_v2_stdio_end_to_end() {
         }),
     );
 
-    // 3. signatureHelp on 2nd arg of spend_by_user('2026-11-01', '2026-12-01') (line 4)
+    // 3. signatureHelp on 2nd arg of spend_by_user('2026-11-01', '2026-12-01') (line 5)
     send_msg(
         &mut stdin,
         &json!({
@@ -338,14 +338,14 @@ fn test_lsp_v2_stdio_end_to_end() {
             "method": "textDocument/signatureHelp",
             "params": {
                 "textDocument": { "uri": report_uri },
-                "position": { "line": 4, "character": 36 }
+                "position": { "line": 5, "character": 36 }
             }
         }),
     );
     let sig_resp = wait_for_response(&mut stdout, 2);
     assert_eq!(sig_resp["result"]["activeParameter"], 1, "{sig_resp}");
 
-    // 4. references on spend_by_user call (line 4, col 10)
+    // 4. references on spend_by_user call (line 5, col 10)
     send_msg(
         &mut stdin,
         &json!({
@@ -354,7 +354,7 @@ fn test_lsp_v2_stdio_end_to_end() {
             "method": "textDocument/references",
             "params": {
                 "textDocument": { "uri": report_uri },
-                "position": { "line": 4, "character": 10 },
+                "position": { "line": 5, "character": 10 },
                 "context": { "includeDeclaration": true }
             }
         }),
@@ -372,7 +372,7 @@ fn test_lsp_v2_stdio_end_to_end() {
             "method": "textDocument/rename",
             "params": {
                 "textDocument": { "uri": report_uri },
-                "position": { "line": 4, "character": 10 },
+                "position": { "line": 5, "character": 10 },
                 "newName": "user_spend"
             }
         }),
@@ -402,7 +402,7 @@ fn test_lsp_v2_stdio_end_to_end() {
             "method": "textDocument/completion",
             "params": {
                 "textDocument": { "uri": report_uri },
-                "position": { "line": 8, "character": 11 }
+                "position": { "line": 9, "character": 11 }
             }
         }),
     );

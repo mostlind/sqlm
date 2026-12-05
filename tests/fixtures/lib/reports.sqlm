@@ -1,5 +1,7 @@
 from './orders.sqlm' import spend_by_user;
 
+-- Each user's share of total paid spend in `[$start, $stop)`.
+-- Materializes `spend_by_user` once so the total scan reuses the aggregate.
 export fn spend_share($start date, $stop date) as (
   with s as materialized spend_by_user($start, $stop)
   from s

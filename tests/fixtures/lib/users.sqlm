@@ -1,3 +1,4 @@
+-- Non-deleted users who have been active since `$since`.
 export fn active_users($since timestamptz) as (
   from users
   where deleted_at is null

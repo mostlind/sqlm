@@ -1,3 +1,4 @@
+-- Paid orders placed in the half-open window `[$start, $stop)`.
 export fn paid_orders($start date, $stop date) as (
   from orders
   where status = 'paid'
@@ -6,6 +7,7 @@ export fn paid_orders($start date, $stop date) as (
   select id, user_id, total
 );
 
+-- Total paid spend and order count per user in `[$start, $stop)`.
 export fn spend_by_user($start date, $stop date) as (
   from paid_orders($start, $stop) o
   group by o.user_id

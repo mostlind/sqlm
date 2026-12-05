@@ -71,6 +71,7 @@ pub struct Definition {
     pub name: String,
     pub params: Vec<Param>,
     pub body: Option<Stmt>,
+    pub doc: Option<String>,
     pub range: TextRange,
 }
 
@@ -517,8 +518,55 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
         name,
         params,
         body,
+        doc: extract_leading_doc(node),
         range: node.text_range(),
     })
+}
+
+fn extract_leading_doc(node: &SyntaxNode) -> Option<String> {
+    let mut comment_chunks: Vec<String> = Vec::new();
+    let mut prev = node.prev_sibling_or_token();
+
+    while let Some(el) = prev {
+        match el {
+            NodeOrToken::Token(ref tok) if tok.kind() == SyntaxKind::WHITESPACE => {
+                // A blank line (2+ newlines) separates detached comments from the definition
+                let newlines = tok.text().bytes().filter(|&b| b == b'\n').count();
+                if newlines >= 2 {
+                    break;
+                }
+            }
+            NodeOrToken::Token(ref tok) if tok.kind() == SyntaxKind::COMMENT => {
+                let text = tok.text();
+                if let Some(rest) = text.strip_prefix("--") {
+                    let line = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+                    comment_chunks.push(line.to_string());
+                } else if let Some(rest) = text.strip_prefix("/*").and_then(|s| s.strip_suffix("*/")) {
+                    let cleaned: Vec<String> = rest
+                        .lines()
+                        .map(|l| {
+                            let t = l.trim();
+                            let t = t.strip_prefix('*').unwrap_or(t);
+                            t.strip_prefix(' ').unwrap_or(t).trim_end().to_string()
+                        })
+                        .collect();
+                    let joined = cleaned.join("\n").trim().to_string();
+                    if !joined.is_empty() {
+                        comment_chunks.push(joined);
+                    }
+                }
+            }
+            _ => break,
+        }
+        prev = el.prev_sibling_or_token();
+    }
+
+    if comment_chunks.is_empty() {
+        return None;
+    }
+    comment_chunks.reverse();
+    let doc = comment_chunks.join("\n").trim().to_string();
+    if doc.is_empty() { None } else { Some(doc) }
 }
 
 fn lower_param(node: &SyntaxNode) -> Option<Param> {

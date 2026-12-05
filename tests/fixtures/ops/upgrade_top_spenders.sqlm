@@ -1,5 +1,6 @@
 from '../lib/orders.sqlm' import spend_by_user;
 
+-- Upgrades non-pro users whose spend in `[$start, $stop)` meets `$min_spend` to `pro`.
 mut upgrade_top_spenders($start date, $stop date, $min_spend numeric) as (
   update users u
   set plan = 'pro'
