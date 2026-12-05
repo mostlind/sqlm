@@ -1,0 +1,36 @@
+{
+  "name": "sqlmod",
+  "displayName": "sqlmod (Modular SQL)",
+  "description": "Syntax highlighting and language support for .sqlm modular SQL files",
+  "version": "0.1.0",
+  "publisher": "sqlmod",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "sqlm",
+        "aliases": [
+          "sqlmod",
+          "Modular SQL",
+          "sqlm"
+        ],
+        "extensions": [
+          ".sqlm"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "sqlm",
+        "scopeName": "source.sqlm",
+        "path": "./syntaxes/sqlm.tmLanguage.json"
+      }
+    ]
+  }
+}

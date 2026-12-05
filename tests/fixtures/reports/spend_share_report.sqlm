@@ -1,0 +1,9 @@
+import spend_share from '../lib/reports.sqlm';
+
+query spend_share_report() as (
+  from users u
+  join spend_share('2026-11-01', '2026-12-01') x
+    on x.user_id = u.id
+  select u.email, x.share
+  order by x.share desc
+);

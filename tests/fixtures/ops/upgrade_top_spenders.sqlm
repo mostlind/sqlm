@@ -1,0 +1,11 @@
+import spend_by_user from '../lib/orders.sqlm';
+
+mut upgrade_top_spenders($start date, $stop date, $min_spend numeric) as (
+  update users u
+  set plan = 'pro'
+  from spend_by_user($start, $stop) s
+  where u.id = s.user_id
+    and u.plan <> 'pro'
+    and s.spend >= $min_spend
+  returning u.id, u.email
+);

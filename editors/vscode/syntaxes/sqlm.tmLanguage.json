@@ -1,0 +1,186 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "sqlmod",
+  "scopeName": "source.sqlm",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#imports" },
+    { "include": "#definitions" },
+    { "include": "#strings" },
+    { "include": "#parameters" },
+    { "include": "#types" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#function-calls" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-dash.sqlm",
+          "match": "--.*$"
+        },
+        {
+          "name": "comment.block.sqlm",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "imports": {
+      "match": "(?i)^\\s*(import)\\b([^;]*?)\\b(from)\\s+('(?:''|[^'])*'|\"(?:\"\"|[^\"])*\")\\s*(;)",
+      "captures": {
+        "1": { "name": "keyword.control.import.sqlm" },
+        "2": {
+          "patterns": [
+            {
+              "name": "keyword.operator.as.sqlm",
+              "match": "(?i)\\bas\\b"
+            },
+            {
+              "name": "entity.name.function.sqlm",
+              "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+            },
+            {
+              "name": "punctuation.separator.comma.sqlm",
+              "match": ","
+            }
+          ]
+        },
+        "3": { "name": "keyword.control.from.sqlm" },
+        "4": { "name": "string.quoted.single.sqlm" },
+        "5": { "name": "punctuation.terminator.statement.sqlm" }
+      }
+    },
+    "definitions": {
+      "begin": "(?i)\\b(?:(export)\\s+)?(fn|query|mut)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+      "beginCaptures": {
+        "1": { "name": "keyword.control.export.sqlm" },
+        "2": { "name": "storage.type.function.sqlm" },
+        "3": { "name": "entity.name.function.sqlm" },
+        "4": { "name": "punctuation.section.parameters.begin.sqlm" }
+      },
+      "end": "(\\))\\s*(?i)(as)\\b",
+      "endCaptures": {
+        "1": { "name": "punctuation.section.parameters.end.sqlm" },
+        "2": { "name": "keyword.other.as.sqlm" }
+      },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#parameters" },
+        { "include": "#types" },
+        {
+          "name": "keyword.operator.nullable.sqlm",
+          "match": "\\?"
+        },
+        {
+          "name": "punctuation.separator.comma.sqlm",
+          "match": ","
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.sqlm",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.sqlm",
+              "match": "''"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.sqlm",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.sqlm",
+              "match": "\"\""
+            }
+          ]
+        }
+      ]
+    },
+    "parameters": {
+      "name": "variable.parameter.sqlm",
+      "match": "\\$[A-Za-z_][A-Za-z0-9_]*"
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.sqlm",
+          "match": "(?i)\\b(bigint|int8|integer|int4|int|smallint|int2|numeric|decimal|real|float4|double\\s+precision|float8|text|varchar|character\\s+varying|char|boolean|bool|date|timestamptz|timestamp(\\s+with(out)?\\s+time\\s+zone)?|timetz|time(\\s+with(out)?\\s+time\\s+zone)?|interval|uuid|jsonb|json|bytea|inet|cidr)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.other.materialized.sqlm",
+          "match": "(?i)\\b(not\\s+materialized|materialized)\\b"
+        },
+        {
+          "name": "keyword.other.dml.sqlm",
+          "match": "(?i)\\b(select|from|where|group\\s+by|having|order\\s+by|limit|offset|fetch|with|recursive|as|distinct|on|all|union|intersect|except|insert|into|values|update|set|delete|using|returning|on\\s+conflict|do\\s+nothing|do\\s+update)\\b"
+        },
+        {
+          "name": "keyword.other.join.sqlm",
+          "match": "(?i)\\b((?:left|right|full)(?:\\s+outer)?|inner|cross|natural)?\\s*join\\b"
+        },
+        {
+          "name": "keyword.other.clause.sqlm",
+          "match": "(?i)\\b(case|when|then|else|end|filter|over|partition\\s+by|window|rows|range|groups|between|unbounded|preceding|following|current\\s+row|asc|desc|nulls\\s+first|nulls\\s+last|lateral|exists|cast|extract|at\\s+time\\s+zone)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.sqlm",
+          "match": "(?i)\\b(and|or|not|is|in|like|ilike|similar\\s+to|any|some)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.sqlm",
+          "match": "(?i)\\b(true|false|null|current_timestamp|current_date|current_time)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "name": "constant.numeric.sqlm",
+      "match": "\\b\\d+(?:\\.\\d+)?\\b"
+    },
+    "function-calls": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": { "name": "entity.name.function.sqlm" }
+      }
+    },
+    "operators": {
+      "name": "keyword.operator.sqlm",
+      "match": "(::|<>|!=|<=|>=|\\|\\||->|->>|#>|#>>|[=+\\-*/%<>])"
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.terminator.statement.sqlm",
+          "match": ";"
+        },
+        {
+          "name": "punctuation.separator.comma.sqlm",
+          "match": ","
+        },
+        {
+          "name": "punctuation.accessor.sqlm",
+          "match": "\\."
+        }
+      ]
+    }
+  }
+}

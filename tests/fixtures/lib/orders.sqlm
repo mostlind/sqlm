@@ -1,0 +1,15 @@
+export fn paid_orders($start date, $stop date) as (
+  from orders
+  where status = 'paid'
+    and placed_at >= $start
+    and placed_at < $stop
+  select id, user_id, total
+);
+
+export fn spend_by_user($start date, $stop date) as (
+  from paid_orders($start, $stop) o
+  group by o.user_id
+  select o.user_id,
+         sum(o.total) as spend,
+         count(*) as order_count
+);

@@ -1,0 +1,11 @@
+import spend_by_user from '../lib/orders.sqlm';
+
+query spend_share_auto() as (
+  from spend_by_user('2026-11-01', '2026-12-01') s
+  cross join (
+    from spend_by_user('2026-11-01', '2026-12-01')
+    select sum(spend) as total
+  ) t
+  select s.user_id, s.spend / t.total as share
+  order by share desc
+);

@@ -1,0 +1,12 @@
+import active_users from '../lib/users.sqlm';
+import spend_by_user from '../lib/orders.sqlm';
+
+query top_pro_customers() as (
+  from spend_by_user('2026-11-01', '2026-12-01') s
+  join active_users(now() - interval '30 days') u
+    on u.id = s.user_id
+  where u.plan = 'pro'
+  select u.email, s.spend, s.order_count
+  order by s.spend desc
+  limit 20
+);

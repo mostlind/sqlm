@@ -1,0 +1,12 @@
+import spend_by_user from '../lib/orders.sqlm';
+
+query month_over_month() as (
+  from spend_by_user('2026-11-01', '2026-12-01') cur
+  left join spend_by_user('2026-10-01', '2026-11-01') prev
+    on prev.user_id = cur.user_id
+  select cur.user_id,
+         cur.spend,
+         coalesce(prev.spend, 0) as prev_spend,
+         cur.spend - coalesce(prev.spend, 0) as delta
+  order by delta desc
+);

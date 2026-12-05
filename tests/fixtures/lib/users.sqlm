@@ -1,0 +1,6 @@
+export fn active_users($since timestamptz) as (
+  from users
+  where deleted_at is null
+    and last_seen_at >= $since
+  select id, email, plan
+);
