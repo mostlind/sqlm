@@ -1,0 +1,677 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+use sqlm::ast::DefKind;
+use sqlm::{Compiler, RowType, TypeChecker, load_schema, normalize_pg_type, resolve_project};
+
+const NULL_SENTINEL: &str = "__SQLM_NULL__";
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn fixtures_dir() -> PathBuf {
+    workspace_root().join("tests/fixtures")
+}
+
+fn find_pg_bin(name: &str) -> Option<PathBuf> {
+    if let Ok(out) = Command::new("which").arg(name).output() {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    for dir in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/lib/postgresql/16/bin",
+        "/usr/lib/postgresql/15/bin",
+        "/usr/lib/postgresql/14/bin",
+    ] {
+        let cand = Path::new(dir).join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+enum PgConnection {
+    Url {
+        psql: PathBuf,
+        url: String,
+    },
+    Ephemeral {
+        psql: PathBuf,
+        pg_ctl: PathBuf,
+        root_dir: PathBuf,
+        data_dir: PathBuf,
+        sock_dir: PathBuf,
+    },
+}
+
+struct PgHarness {
+    conn: PgConnection,
+}
+
+impl PgHarness {
+    fn start(label: &str) -> Option<Self> {
+        let require_pg = std::env::var("SQLM_REQUIRE_POSTGRES").ok().as_deref() == Some("1");
+        let psql = match find_pg_bin("psql") {
+            Some(p) => p,
+            None => {
+                if require_pg {
+                    panic!("SQLM_REQUIRE_POSTGRES=1 but 'psql' was not found");
+                }
+                eprintln!("skipping postgres oracle test: 'psql' not found");
+                return None;
+            }
+        };
+
+        if let Ok(url) = std::env::var("DATABASE_URL") {
+            if !url.trim().is_empty() {
+                return Some(Self {
+                    conn: PgConnection::Url { psql, url },
+                });
+            }
+        }
+
+        let (Some(initdb), Some(pg_ctl)) = (find_pg_bin("initdb"), find_pg_bin("pg_ctl")) else {
+            if require_pg {
+                panic!("SQLM_REQUIRE_POSTGRES=1 but neither DATABASE_URL nor initdb/pg_ctl found");
+            }
+            eprintln!("skipping postgres oracle test: neither DATABASE_URL nor local Postgres found");
+            return None;
+        };
+
+        let root_dir = std::env::temp_dir().join(format!(
+            "sqlm_pg_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let data_dir = root_dir.join("data");
+        let sock_dir = root_dir.join("sock");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&sock_dir).unwrap();
+
+        let init = Command::new(&initdb)
+            .args([
+                "-D",
+                data_dir.to_str().unwrap(),
+                "-A",
+                "trust",
+                "-U",
+                "postgres",
+                "--no-locale",
+                "--encoding=UTF8",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("failed to run initdb");
+        assert!(
+            init.status.success(),
+            "initdb failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        let log_file = root_dir.join("pg.log");
+        let start = Command::new(&pg_ctl)
+            .args([
+                "-D",
+                data_dir.to_str().unwrap(),
+                "-l",
+                log_file.to_str().unwrap(),
+                "-o",
+                &format!("-k {} -h ''", sock_dir.display()),
+                "start",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("failed to run pg_ctl start");
+        assert!(
+            start.status.success(),
+            "pg_ctl start failed: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+
+        Some(Self {
+            conn: PgConnection::Ephemeral {
+                psql,
+                pg_ctl,
+                root_dir,
+                data_dir,
+                sock_dir,
+            },
+        })
+    }
+
+    fn run_sql(&self, sql: &str) -> String {
+        let mut cmd = match &self.conn {
+            PgConnection::Url { psql, url } => {
+                let mut c = Command::new(psql);
+                c.arg(url);
+                c
+            }
+            PgConnection::Ephemeral { psql, sock_dir, .. } => {
+                let mut c = Command::new(psql);
+                c.args(["-h", sock_dir.to_str().unwrap(), "-U", "postgres", "-d", "postgres"]);
+                c
+            }
+        };
+
+        cmd.args([
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-X",
+            "-q",
+            "-t",
+            "-A",
+            "-F",
+            "\t",
+            "-P",
+            &format!("null={NULL_SENTINEL}"),
+        ]);
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn psql");
+
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(sql.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "psql failed:\n--- SQL ---\n{sql}\n--- STDERR ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn reset_with_schema(&self, schema_sql: &str) {
+        let setup = format!(
+            "DROP SCHEMA IF EXISTS public CASCADE;\n\
+             CREATE SCHEMA public;\n\
+             {schema_sql}\n"
+        );
+        self.run_sql(&setup);
+    }
+
+    /// Query rows as tab-separated cells with `None` for SQL NULL.
+    fn query_rows(&self, sql: &str) -> Vec<Vec<Option<String>>> {
+        let out = self.run_sql(sql);
+        out.lines()
+            .filter(|l| !l.is_empty())
+            .map(|line| {
+                line.split('\t')
+                    .map(|cell| {
+                        if cell == NULL_SENTINEL {
+                            None
+                        } else {
+                            Some(cell.to_string())
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+impl Drop for PgHarness {
+    fn drop(&mut self) {
+        if let PgConnection::Ephemeral {
+            pg_ctl,
+            root_dir,
+            data_dir,
+            ..
+        } = &self.conn
+        {
+            let _ = Command::new(pg_ctl)
+                .args(["-D", data_dir.to_str().unwrap(), "-m", "fast", "stop"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = std::fs::remove_dir_all(root_dir);
+        }
+    }
+}
+
+fn pg_describe_query_columns(pg: &PgHarness, sql: &str) -> Vec<(String, String)> {
+    let inspect = format!(
+        "BEGIN;\n\
+         CREATE TEMP VIEW _sqlm_inspect AS\n\
+         {sql};\n\
+         SELECT attname, format_type(atttypid, -1)\n\
+         FROM pg_attribute\n\
+         WHERE attrelid = '_sqlm_inspect'::regclass AND attnum > 0 AND NOT attisdropped\n\
+         ORDER BY attnum;\n\
+         ROLLBACK;\n"
+    );
+    pg.query_rows(&inspect)
+        .into_iter()
+        .map(|row| {
+            let name = row[0].clone().unwrap();
+            let pg_ty = normalize_pg_type(row[1].as_deref().unwrap());
+            (name, pg_ty)
+        })
+        .collect()
+}
+
+fn assert_row_types_match_pg(label: &str, inferred: &RowType, pg_cols: &[(String, String)]) {
+    let inferred_pairs: Vec<(String, String)> = inferred
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), normalize_pg_type(&c.pg_type)))
+        .collect();
+    assert_eq!(
+        inferred_pairs, pg_cols,
+        "Column names/types mismatch between sqlm and Postgres for '{label}'"
+    );
+}
+
+fn assert_non_null_soundness(label: &str, inferred: &RowType, rows: &[Vec<Option<String>>]) {
+    for (row_idx, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.len(),
+            inferred.columns.len(),
+            "Row {row_idx} column count mismatch for '{label}'"
+        );
+        for (col_idx, (cell, col)) in row.iter().zip(inferred.columns.iter()).enumerate() {
+            if !col.nullable && cell.is_none() {
+                panic!(
+                    "SOUNDNESS BUG in '{label}': column '{}' (index {col_idx}) was inferred as non-null ({}!) but Postgres returned NULL on row {row_idx}",
+                    col.name, col.pg_type
+                );
+            }
+        }
+    }
+}
+
+fn collect_plan_cte_scans(node: &Value, out: &mut Vec<String>) {
+    if let Some(obj) = node.as_object() {
+        if obj.get("Node Type").and_then(Value::as_str) == Some("CTE Scan") {
+            let name = obj
+                .get("CTE Name")
+                .and_then(Value::as_str)
+                .unwrap_or("<unnamed>")
+                .to_string();
+            out.push(name);
+        }
+        if let Some(plans) = obj.get("Plans").and_then(Value::as_array) {
+            for child in plans {
+                collect_plan_cte_scans(child, out);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_oracle_prepare_and_column_types() {
+    let Some(pg) = PgHarness::start("prepare_types") else {
+        return;
+    };
+
+    let schema_sql = std::fs::read_to_string(fixtures_dir().join("schema.sql")).unwrap();
+    pg.reset_with_schema(&schema_sql);
+
+    let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();
+    let entries = vec![
+        fixtures_dir().join("reports/top_pro_customers.sqlm"),
+        fixtures_dir().join("reports/month_over_month.sqlm"),
+        fixtures_dir().join("reports/spend_share_auto.sqlm"),
+        fixtures_dir().join("reports/spend_share_report.sqlm"),
+        fixtures_dir().join("ops/upgrade_top_spenders.sqlm"),
+    ];
+    let project = resolve_project(&entries, schema).unwrap();
+    let compiled = Compiler::new(&project).compile_all().unwrap();
+
+    for entry in &compiled {
+        // 1. Postgres PREPARE must accept every compiled query/mut + all explicit $n::type casts
+        let prep_sql = format!(
+            "BEGIN;\n\
+             PREPARE _sqlm_stmt AS\n\
+             {};\n\
+             SELECT parameter_types::text FROM pg_prepared_statements WHERE name = '_sqlm_stmt';\n\
+             DEALLOCATE _sqlm_stmt;\n\
+             ROLLBACK;\n",
+            entry.sql
+        );
+        let rows = pg.query_rows(&prep_sql);
+        assert_eq!(rows.len(), 1, "PREPARE failed for {}", entry.name);
+
+        let expected_params: Vec<String> = entry
+            .signature
+            .params
+            .iter()
+            .map(|p| normalize_pg_type(&p.type_sql))
+            .collect();
+        let raw_pg_params = rows[0][0].as_deref().unwrap_or("{}");
+        let trimmed = raw_pg_params.trim_matches(|c| c == '{' || c == '}');
+        let pg_params: Vec<String> = if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            trimmed
+                .split(',')
+                .map(|s| normalize_pg_type(s.trim_matches('"')))
+                .collect()
+        };
+        assert_eq!(
+            pg_params, expected_params,
+            "PREPARE parameter_types mismatch for '{}'",
+            entry.name
+        );
+
+        // 2. For parameterless SELECT queries, verify exact column names, order, and Postgres types
+        if entry.kind == DefKind::Query && entry.signature.params.is_empty() {
+            let pg_cols = pg_describe_query_columns(&pg, &entry.sql);
+            let inferred = entry.signature.returns.as_ref().unwrap();
+            assert_row_types_match_pg(&entry.name, inferred, &pg_cols);
+        }
+    }
+}
+
+#[test]
+fn test_oracle_execution_equivalence_and_nullability_soundness() {
+    let Some(pg) = PgHarness::start("exec_soundness") else {
+        return;
+    };
+
+    let schema_sql = std::fs::read_to_string(fixtures_dir().join("schema.sql")).unwrap();
+    pg.reset_with_schema(&schema_sql);
+
+    let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();
+    let entries = vec![
+        fixtures_dir().join("reports/top_pro_customers.sqlm"),
+        fixtures_dir().join("reports/month_over_month.sqlm"),
+        fixtures_dir().join("reports/spend_share_auto.sqlm"),
+        fixtures_dir().join("reports/spend_share_report.sqlm"),
+        fixtures_dir().join("ops/upgrade_top_spenders.sqlm"),
+    ];
+    let project = resolve_project(&entries, schema.clone()).unwrap();
+    let compiled = Compiler::new(&project).compile_all().unwrap();
+
+    // Also compile adversarial nullability queries (ungrouped aggs, FILTER, outer joins, CASE)
+    let edge_dir = std::env::temp_dir().join(format!("sqlm_pg_edge_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&edge_dir);
+    std::fs::create_dir_all(&edge_dir).unwrap();
+    let edge_file = edge_dir.join("edge.sqlm");
+    std::fs::write(
+        &edge_file,
+        r#"
+        query ungrouped_aggs() as (
+          from orders
+          select sum(total) as s, avg(total) as a, min(total) as mn, max(total) as mx, count(*) as c
+        );
+
+        query filtered_aggs() as (
+          from orders
+          group by user_id
+          select user_id,
+                 sum(total) as all_spend,
+                 sum(total) filter (where status = 'refunded') as refunded_spend,
+                 count(*) filter (where status = 'refunded') as refunded_count
+        );
+
+        query outer_joins() as (
+          from users u
+          full outer join orders o on o.user_id = u.id
+          select u.email, o.total, coalesce(o.total, 0) as safe_total
+        );
+
+        query case_exprs() as (
+          from users
+          select id,
+                 case when plan = 'pro' then 1 end as no_else,
+                 case when plan = 'pro' then 1 else 0 end as with_else
+        );
+        "#,
+    )
+    .unwrap();
+    let edge_proj = resolve_project(&[edge_file], schema).unwrap();
+    let edge_compiled = Compiler::new(&edge_proj).compile_all().unwrap();
+
+    // --- Phase A: Empty tables ---
+    for entry in compiled.iter().chain(edge_compiled.iter()) {
+        if entry.kind == DefKind::Query && entry.signature.params.is_empty() {
+            let rows = pg.query_rows(&format!("{};", entry.sql));
+            let inferred = entry.signature.returns.as_ref().unwrap();
+            assert_non_null_soundness(&format!("empty:{}", entry.name), inferred, &rows);
+            if entry.name == "ungrouped_aggs" {
+                assert_eq!(rows.len(), 1);
+                // sum/avg/min/max are NULL on empty table, count(*) is 0
+                assert_eq!(rows[0][0], None);
+                assert_eq!(rows[0][1], None);
+                assert_eq!(rows[0][2], None);
+                assert_eq!(rows[0][3], None);
+                assert_eq!(rows[0][4].as_deref(), Some("0"));
+            }
+        }
+    }
+
+    // --- Phase B: Adversarial populated dataset ---
+    pg.run_sql(
+        r#"
+        INSERT INTO users (id, email, plan, last_seen_at, deleted_at) VALUES
+          (1, 'alice@example.com',   'pro',  now() - interval '2 days',  NULL),
+          (2, 'bob@example.com',     'pro',  now() - interval '5 days',  NULL),
+          (3, 'carol@example.com',   'free', now() - interval '1 day',   NULL),
+          (4, 'deleted@example.com', 'pro',  now() - interval '1 day',   now() - interval '1 hour'),
+          (5, 'stale@example.com',   'pro',  now() - interval '90 days', NULL),
+          (6, 'noorders@example.com','free', now() - interval '3 days',  NULL);
+
+        INSERT INTO orders (id, user_id, status, total, placed_at) VALUES
+          (101, 1, 'paid',    100.00, '2026-11-10T12:00:00Z'),
+          (102, 1, 'paid',     50.00, '2026-11-20T12:00:00Z'),
+          (103, 1, 'paid',     40.00, '2026-10-15T12:00:00Z'),
+          (104, 2, 'paid',    200.00, '2026-11-05T12:00:00Z'),
+          (105, 2, 'pending', 999.00, '2026-11-12T12:00:00Z'),
+          (106, 3, 'paid',    300.00, '2026-11-15T12:00:00Z'),
+          (107, 4, 'paid',    500.00, '2026-11-18T12:00:00Z'),
+          (108, 5, 'paid',    400.00, '2026-11-19T12:00:00Z');
+        "#,
+    );
+
+    // Verify non-nullability soundness + Postgres column types on all edge queries
+    for entry in &edge_compiled {
+        let pg_cols = pg_describe_query_columns(&pg, &entry.sql);
+        let inferred = entry.signature.returns.as_ref().unwrap();
+        assert_row_types_match_pg(&entry.name, inferred, &pg_cols);
+        let rows = pg.query_rows(&format!("{};", entry.sql));
+        assert_non_null_soundness(&format!("populated:{}", entry.name), inferred, &rows);
+    }
+
+    // Verify exact row equivalence for each worked example
+    let by_name = |n: &str| compiled.iter().find(|c| c.name == n).unwrap();
+
+    // Example 1: top_pro_customers -> only Bob (200) and Alice (150); excludes Carol (free),
+    // deleted (deleted_at not null), stale (last_seen_at > 30d), and pending order 105.
+    let top_rows = pg.query_rows(&format!("{};", by_name("top_pro_customers").sql));
+    assert_non_null_soundness(
+        "top_pro_customers",
+        by_name("top_pro_customers").signature.returns.as_ref().unwrap(),
+        &top_rows,
+    );
+    assert_eq!(
+        top_rows,
+        vec![
+            vec![
+                Some("bob@example.com".to_string()),
+                Some("200.00".to_string()),
+                Some("1".to_string()),
+            ],
+            vec![
+                Some("alice@example.com".to_string()),
+                Some("150.00".to_string()),
+                Some("2".to_string()),
+            ],
+        ]
+    );
+
+    // Example 2: month_over_month -> Alice has Oct 40 & Nov 150 (delta 110); others have prev_spend 0
+    let mom_rows = pg.query_rows(&format!("{};", by_name("month_over_month").sql));
+    assert_non_null_soundness(
+        "month_over_month",
+        by_name("month_over_month").signature.returns.as_ref().unwrap(),
+        &mom_rows,
+    );
+    let alice_mom = mom_rows
+        .iter()
+        .find(|r| r[0].as_deref() == Some("1"))
+        .expect("Alice row");
+    assert_eq!(alice_mom[1].as_deref(), Some("150.00"));
+    assert_eq!(alice_mom[2].as_deref(), Some("40.00"));
+    assert_eq!(alice_mom[3].as_deref(), Some("110.00"));
+
+    // Example 3 & Example 4: spend_share_auto vs hand-written reference SQL
+    let share_auto_rows = pg.query_rows(&format!("{};", by_name("spend_share_auto").sql));
+    let share_ref_rows = pg.query_rows(
+        r#"
+        WITH s AS (
+          SELECT user_id, sum(total) AS spend
+          FROM orders
+          WHERE status = 'paid' AND placed_at >= DATE '2026-11-01' AND placed_at < DATE '2026-12-01'
+          GROUP BY user_id
+        )
+        SELECT s.user_id, s.spend / t.total AS share
+        FROM s
+        CROSS JOIN (SELECT sum(spend) AS total FROM s) t
+        ORDER BY share DESC;
+        "#,
+    );
+    assert_eq!(share_auto_rows, share_ref_rows);
+
+    // Example 5: upgrade_top_spenders (mut with RETURNING) inside rolled-back transaction
+    let mut_entry = by_name("upgrade_top_spenders");
+    let mut_exec = format!(
+        "BEGIN;\n\
+         PREPARE _upd AS\n\
+         {};\n\
+         EXECUTE _upd('2026-11-01', '2026-12-01', 250);\n\
+         DEALLOCATE _upd;\n\
+         ROLLBACK;\n",
+        mut_entry.sql
+    );
+    let mut_rows = pg.query_rows(&mut_exec);
+    assert_non_null_soundness(
+        "upgrade_top_spenders",
+        mut_entry.signature.returns.as_ref().unwrap(),
+        &mut_rows,
+    );
+    // Only Carol (id=3, plan='free', Nov spend=300 >= 250) should be upgraded and returned
+    assert_eq!(
+        mut_rows,
+        vec![vec![
+            Some("3".to_string()),
+            Some("carol@example.com".to_string()),
+        ]]
+    );
+
+    let _ = std::fs::remove_dir_all(&edge_dir);
+}
+
+#[test]
+fn test_oracle_explain_materialization_plans() {
+    let Some(pg) = PgHarness::start("explain_plans") else {
+        return;
+    };
+
+    let schema_sql = std::fs::read_to_string(fixtures_dir().join("schema.sql")).unwrap();
+    pg.reset_with_schema(&schema_sql);
+    let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();
+
+    // 1. Example 3 (spend_share_auto): lifted CTE is NOT MATERIALIZED -> Postgres inlines it (no CTE Scan)
+    let ex3_path = fixtures_dir().join("reports/spend_share_auto.sqlm");
+    let ex3_proj = resolve_project(&[ex3_path.clone()], schema.clone()).unwrap();
+    let ex3 = Compiler::new(&ex3_proj)
+        .compile_definition(&ex3_path, "spend_share_auto")
+        .unwrap();
+    let ex3_plan_json = pg.run_sql(&format!("EXPLAIN (FORMAT JSON) {};", ex3.sql));
+    let ex3_val: Value = serde_json::from_str(ex3_plan_json.trim()).unwrap();
+    let mut ex3_ctes = Vec::new();
+    collect_plan_cte_scans(&ex3_val[0]["Plan"], &mut ex3_ctes);
+    assert!(
+        ex3_ctes.is_empty(),
+        "Expected NOT MATERIALIZED CTE to be inlined (no CTE Scan), got: {ex3_ctes:?}"
+    );
+
+    // 2. Example 4 (spend_share_report): inner `WITH s AS MATERIALIZED` -> CTE Scan on `s`
+    let ex4_path = fixtures_dir().join("reports/spend_share_report.sqlm");
+    let ex4_proj = resolve_project(&[ex4_path.clone()], schema.clone()).unwrap();
+    let ex4 = Compiler::new(&ex4_proj)
+        .compile_definition(&ex4_path, "spend_share_report")
+        .unwrap();
+    let ex4_plan_json = pg.run_sql(&format!("EXPLAIN (FORMAT JSON) {};", ex4.sql));
+    let ex4_val: Value = serde_json::from_str(ex4_plan_json.trim()).unwrap();
+    let mut ex4_ctes = Vec::new();
+    collect_plan_cte_scans(&ex4_val[0]["Plan"], &mut ex4_ctes);
+    assert!(
+        ex4_ctes.iter().any(|c| c == "s"),
+        "Expected MATERIALIZED CTE Scan on 's', got: {ex4_ctes:?}"
+    );
+
+    // 3. Lift rule: calling spend_share twice lifts `spend_share_1 AS MATERIALIZED` -> CTE Scan on `spend_share_1`
+    let dir = std::env::temp_dir().join(format!("sqlm_pg_lift_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let reports = fixtures_dir().join("lib/reports.sqlm").canonicalize().unwrap();
+    let qfile = dir.join("double_share.sqlm");
+    std::fs::write(
+        &qfile,
+        format!(
+            "from '{}' import spend_share;\n\
+             query double_share() as (\n\
+               from spend_share('2026-11-01', '2026-12-01') a\n\
+               join spend_share('2026-11-01', '2026-12-01') b on b.user_id = a.user_id\n\
+               select a.user_id, a.share, b.share as share_b\n\
+             );\n",
+            reports.display()
+        ),
+    )
+    .unwrap();
+    let lift_proj = resolve_project(&[qfile.clone()], schema).unwrap();
+    let lift = Compiler::new(&lift_proj)
+        .compile_definition(&qfile, "double_share")
+        .unwrap();
+    let lift_plan_json = pg.run_sql(&format!("EXPLAIN (FORMAT JSON) {};", lift.sql));
+    let lift_val: Value = serde_json::from_str(lift_plan_json.trim()).unwrap();
+    let mut lift_ctes = Vec::new();
+    collect_plan_cte_scans(&lift_val[0]["Plan"], &mut lift_ctes);
+    let cte_set: HashSet<&str> = lift_ctes.iter().map(String::as_str).collect();
+    assert!(
+        cte_set.contains("spend_share_1"),
+        "Expected lift-rule MATERIALIZED CTE Scan on 'spend_share_1', got: {lift_ctes:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_oracle_unused_type_checker_smoke() {
+    // Keep TypeChecker imported for future differential oracle checks
+    let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();
+    let entry = fixtures_dir().join("lib/orders.sqlm");
+    let project = resolve_project(&[entry.clone()], schema).unwrap();
+    let sig = TypeChecker::new(&project)
+        .infer_definition(&entry, "spend_by_user")
+        .unwrap();
+    assert_eq!(sig.name, "spend_by_user");
+}
