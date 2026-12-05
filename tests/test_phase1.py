@@ -71,7 +71,7 @@ def test_left_join_makes_right_side_nullable(tmp_path: Path):
     sig = _infer_inline(
         tmp_path,
         f"""
-        import spend_by_user from '{rel_orders}';
+        from '{rel_orders}' import spend_by_user;
 
         query mom_raw() as (
           from spend_by_user('2026-11-01', '2026-12-01') cur
@@ -225,11 +225,13 @@ def test_duplicate_output_column_name_errors(tmp_path: Path):
 
 def test_nullable_arg_to_non_null_param_errors(tmp_path: Path):
     rel_users = (FIXTURES / "lib/users.sqlm").resolve()
-    with pytest.raises(TypeCheckError, match="Nullable argument passed to non-null parameter"):
+    with pytest.raises(
+        TypeCheckError, match="Nullable argument passed to non-null parameter"
+    ):
         _infer_inline(
             tmp_path,
             f"""
-            import active_users from '{rel_users}';
+            from '{rel_users}' import active_users;
 
             query bad_null($since timestamptz?) as (
               from active_users($since)
@@ -246,7 +248,7 @@ def test_wrong_arg_type_errors(tmp_path: Path):
         _infer_inline(
             tmp_path,
             f"""
-            import paid_orders from '{rel_orders}';
+            from '{rel_orders}' import paid_orders;
 
             query bad_type() as (
               from paid_orders(123, '2026-12-01')

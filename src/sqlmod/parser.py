@@ -166,7 +166,9 @@ class _ModuleScanner:
                 if depth == 0:
                     inner_end = self.pos
                     self.pos += 1
-                    return self.source[inner_start:inner_end], self.span(start, self.pos)
+                    return self.source[inner_start:inner_end], self.span(
+                        start, self.pos
+                    )
                 self.pos += 1
             else:
                 self.pos += 1
@@ -175,6 +177,8 @@ class _ModuleScanner:
     def parse_import(self) -> ImportStmt:
         self.skip_ws_and_comments()
         start = self.pos
+        self.expect_keyword("from")
+        source_path, _ = self.read_string()
         self.expect_keyword("import")
         items: list[ImportItem] = []
         while True:
@@ -187,8 +191,6 @@ class _ModuleScanner:
                 self.pos += 1
             else:
                 break
-        self.expect_keyword("from")
-        source_path, _ = self.read_string()
         self.expect_char(";")
         return ImportStmt(
             items=tuple(items),
@@ -257,7 +259,9 @@ class _ModuleScanner:
             raise self.error("Expected 'fn', 'query', or 'mut'")
         kw_lower = kw.lower()
         if kw_lower not in ("fn", "query", "mut"):
-            raise self.error(f"Unexpected token '{kw}'; expected 'fn', 'query', or 'mut'")
+            raise self.error(
+                f"Unexpected token '{kw}'; expected 'fn', 'query', or 'mut'"
+            )
         if exported and kw_lower != "fn":
             raise self.error(f"'export' is only valid on 'fn', not '{kw_lower}'", start)
         self.pos += len(kw)
@@ -287,7 +291,9 @@ class _ModuleScanner:
         if kind == "fn":
             # Also forbid data-modifying CTEs inside fn
             for cte in body_ast.find_all(exp.CTE):
-                if isinstance(cte.this, (exp.Insert, exp.Update, exp.Delete, exp.Merge)):
+                if isinstance(
+                    cte.this, (exp.Insert, exp.Update, exp.Delete, exp.Merge)
+                ):
                     raise ParseError(
                         f"fn '{name}' cannot contain data-modifying CTE '{cte.alias}'",
                         body_span,
@@ -319,9 +325,11 @@ def parse_module(source: str, path: Path) -> Module:
 
     while not scanner.eof():
         word = scanner.peek_word()
-        if word is not None and word.lower() == "import":
+        if word is not None and word.lower() == "from":
             if seen_def:
-                raise scanner.error("import statements must appear before definitions")
+                raise scanner.error(
+                    "from ... import statements must appear before definitions"
+                )
             imports.append(scanner.parse_import())
         else:
             seen_def = True
@@ -330,9 +338,7 @@ def parse_module(source: str, path: Path) -> Module:
     by_name: dict[str, Definition] = {}
     for defn in definitions:
         if defn.name in by_name:
-            raise ParseError(
-                f"Duplicate definition '{defn.name}' in {path}", defn.span
-            )
+            raise ParseError(f"Duplicate definition '{defn.name}' in {path}", defn.span)
         by_name[defn.name] = defn
 
     return Module(

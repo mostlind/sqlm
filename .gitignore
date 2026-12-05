@@ -5,3 +5,6 @@ __pycache__/
 .pytest_cache/
 dist/
 *.egg-info/
+/target/
+node_modules/
+editors/vscode/out/

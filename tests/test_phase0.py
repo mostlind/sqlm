@@ -108,7 +108,7 @@ def test_example4_lift_rule_when_spend_share_called_twice(tmp_path: Path):
     rel_reports = (FIXTURES / "lib/reports.sqlm").resolve()
     qfile.write_text(
         f"""
-        import spend_share from '{rel_reports}';
+        from '{rel_reports}' import spend_share;
 
         query double_share() as (
           from spend_share('2026-11-01', '2026-12-01') a
@@ -165,11 +165,11 @@ def test_import_cycle_errors(tmp_path: Path):
     a = tmp_path / "a.sqlm"
     b = tmp_path / "b.sqlm"
     a.write_text(
-        "import fb from './b.sqlm';\nexport fn fa() as (from users select id);\n",
+        "from './b.sqlm' import fb;\nexport fn fa() as (from users select id);\n",
         encoding="utf-8",
     )
     b.write_text(
-        "import fa from './a.sqlm';\nexport fn fb() as (from users select id);\n",
+        "from './a.sqlm' import fa;\nexport fn fb() as (from users select id);\n",
         encoding="utf-8",
     )
     with pytest.raises(ResolveError, match="Import cycle"):
@@ -217,7 +217,7 @@ def test_outer_scope_column_arg_rejected(tmp_path: Path):
     f = tmp_path / "lateral.sqlm"
     f.write_text(
         f"""
-        import active_users from '{rel_users}';
+        from '{rel_users}' import active_users;
 
         query bad_lateral() as (
           from orders o

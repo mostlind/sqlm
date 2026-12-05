@@ -147,9 +147,7 @@ def _substitute_params(
         if isinstance(node, exp.Parameter) and isinstance(node.this, exp.Var):
             pname = node.this.name
             if pname not in declared:
-                raise ResolveError(
-                    f"Undeclared parameter '${pname}' in '{owner_name}'"
-                )
+                raise ResolveError(f"Undeclared parameter '${pname}' in '{owner_name}'")
             return replacements[pname].copy()
         return node
 
@@ -212,9 +210,7 @@ class Compiler:
     def __init__(self, project: ResolvedProject) -> None:
         self.project = project
 
-    def _resolve_call(
-        self, fn_expr: exp.Expr, module_path: Path
-    ) -> ResolvedFn | None:
+    def _resolve_call(self, fn_expr: exp.Expr, module_path: Path) -> ResolvedFn | None:
         name = _call_name(fn_expr)
         if name is None:
             return None
@@ -241,9 +237,7 @@ class Compiler:
                 )
         return args
 
-    def _expand_fn_body(
-        self, resolved: ResolvedFn, args: list[exp.Expr]
-    ) -> exp.Expr:
+    def _expand_fn_body(self, resolved: ResolvedFn, args: list[exp.Expr]) -> exp.Expr:
         """Substitute arguments into a fn's body and recursively expand its inner calls."""
         fn_def = resolved.definition
         replacements = {
@@ -409,9 +403,7 @@ class Compiler:
                         f"In mut '{defn.name}': {exc}", defn.span
                     ) from exc
 
-    def compile_definition(
-        self, module_path: Path, name: str
-    ) -> CompiledEntryPoint:
+    def compile_definition(self, module_path: Path, name: str) -> CompiledEntryPoint:
         from sqlmod.types import TypeChecker
 
         resolved_path = module_path.resolve()

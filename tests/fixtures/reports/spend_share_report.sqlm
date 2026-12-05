@@ -1,4 +1,4 @@
-import spend_share from '../lib/reports.sqlm';
+from '../lib/reports.sqlm' import spend_share;
 
 query spend_share_report() as (
   from users u

@@ -1,5 +1,5 @@
-import active_users from '../lib/users.sqlm';
-import spend_by_user from '../lib/orders.sqlm';
+from '../lib/users.sqlm' import active_users;
+from '../lib/orders.sqlm' import spend_by_user;
 
 query top_pro_customers() as (
   from spend_by_user('2026-11-01', '2026-12-01') s

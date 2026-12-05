@@ -184,7 +184,9 @@ def _promote_numeric(a: str, b: str) -> str:
 
 
 def _common_type(types: list[str]) -> str:
-    concrete = [normalize_pg_type(t) for t in types if normalize_pg_type(t) != "unknown"]
+    concrete = [
+        normalize_pg_type(t) for t in types if normalize_pg_type(t) != "unknown"
+    ]
     if not concrete:
         return "unknown"
     acc = concrete[0]
@@ -244,9 +246,7 @@ class _Scope:
                 raise TypeCheckError(f"Unknown table or alias '{tbl_name}'")
             found = row.get(col_name)
             if found is None:
-                raise TypeCheckError(
-                    f"Unknown column '{col_name}' on '{tbl_name}'"
-                )
+                raise TypeCheckError(f"Unknown column '{col_name}' on '{tbl_name}'")
             return found.value_type
 
         matches: list[tuple[str, ColumnType]] = []
@@ -370,9 +370,7 @@ class TypeChecker:
             )
 
         for arg, param in zip(args, sig.params):
-            arg_type = self._infer_expr(
-                arg, module_path, scope, has_group_by=False
-            )
+            arg_type = self._infer_expr(arg, module_path, scope, has_group_by=False)
             is_str_lit = isinstance(arg, exp.Literal) and arg.is_string
             if not _types_compatible(
                 arg_type.pg_type, param.type_sql, is_string_literal=is_str_lit
@@ -397,9 +395,7 @@ class TypeChecker:
             if isinstance(inner, exp.Select):
                 row = self._infer_select(inner, module_path, scope)
             else:
-                raise TypeCheckError(
-                    f"Unsupported subquery expression '{inner.key}'"
-                )
+                raise TypeCheckError(f"Unsupported subquery expression '{inner.key}'")
             alias = source.alias or ""
             return alias, row
 
@@ -415,12 +411,16 @@ class TypeChecker:
                     renamed = tuple(
                         ColumnType(
                             name=col_id.name,
-                            pg_type=row.columns[i].pg_type
-                            if i < len(row.columns)
-                            else "unknown",
-                            nullable=row.columns[i].nullable
-                            if i < len(row.columns)
-                            else True,
+                            pg_type=(
+                                row.columns[i].pg_type
+                                if i < len(row.columns)
+                                else "unknown"
+                            ),
+                            nullable=(
+                                row.columns[i].nullable
+                                if i < len(row.columns)
+                                else True
+                            ),
                         )
                         for i, col_id in enumerate(tbl_alias.columns)
                     )
@@ -441,9 +441,7 @@ class TypeChecker:
     ) -> _Scope:
         if with_clause is None:
             return scope
-        child = _Scope(
-            params=scope.params, ctes=scope.ctes, relations=(), parent=scope
-        )
+        child = _Scope(params=scope.params, ctes=scope.ctes, relations=(), parent=scope)
         for cte in with_clause.expressions:
             cte_name = cte.alias
             if isinstance(cte.this, (exp.Anonymous, exp.Func)):
@@ -526,9 +524,7 @@ class TypeChecker:
 
         def _add_col(col_type: ColumnType) -> None:
             if col_type.name in seen_names:
-                raise TypeCheckError(
-                    f"Duplicate output column name '{col_type.name}'"
-                )
+                raise TypeCheckError(f"Duplicate output column name '{col_type.name}'")
             seen_names.add(col_type.name)
             out_cols.append(col_type)
 
@@ -662,9 +658,7 @@ class TypeChecker:
                     proj.this, module_path, block_scope, has_group_by=False
                 )
                 if proj.alias in seen_names:
-                    raise TypeCheckError(
-                        f"Duplicate output column name '{proj.alias}'"
-                    )
+                    raise TypeCheckError(f"Duplicate output column name '{proj.alias}'")
                 seen_names.add(proj.alias)
                 out_cols.append(ColumnType(proj.alias, vt.pg_type, vt.nullable))
             else:
@@ -748,9 +742,7 @@ class TypeChecker:
             return ValueType(pg_type="boolean", nullable=inner.nullable)
 
         if isinstance(expr, exp.Is):
-            self._infer_expr(
-                expr.this, module_path, scope, has_group_by=has_group_by
-            )
+            self._infer_expr(expr.this, module_path, scope, has_group_by=has_group_by)
             return ValueType(pg_type="boolean", nullable=False)
 
         if isinstance(expr, (exp.And, exp.Or)):
@@ -794,7 +786,10 @@ class TypeChecker:
                 expr.expression, module_path, scope, has_group_by=has_group_by
             )
             nullable = lt.nullable or rt.nullable
-            if lt.pg_type in ("timestamptz", "timestamp", "date") and rt.pg_type == "interval":
+            if (
+                lt.pg_type in ("timestamptz", "timestamp", "date")
+                and rt.pg_type == "interval"
+            ):
                 res_type = "timestamptz" if lt.pg_type == "timestamptz" else "timestamp"
             elif lt.pg_type in ("timestamptz", "timestamp") and rt.pg_type in (
                 "timestamptz",
@@ -866,9 +861,7 @@ class TypeChecker:
             agg_expr = expr.this
             where = expr.expression
             if isinstance(where, exp.Where):
-                self._infer_expr(
-                    where.this, module_path, scope, has_group_by=False
-                )
+                self._infer_expr(where.this, module_path, scope, has_group_by=False)
             elif where is not None:
                 self._infer_expr(where, module_path, scope, has_group_by=False)
             return self._infer_aggregate(
@@ -913,9 +906,23 @@ class TypeChecker:
                 self._infer_expr(a, module_path, scope, has_group_by=has_group_by)
                 for a in args
             ]
-            if fname in ("now", "clock_timestamp", "statement_timestamp", "transaction_timestamp"):
+            if fname in (
+                "now",
+                "clock_timestamp",
+                "statement_timestamp",
+                "transaction_timestamp",
+            ):
                 return ValueType(pg_type="timestamptz", nullable=False)
-            if fname in ("lower", "upper", "trim", "btrim", "ltrim", "rtrim", "concat", "substring"):
+            if fname in (
+                "lower",
+                "upper",
+                "trim",
+                "btrim",
+                "ltrim",
+                "rtrim",
+                "concat",
+                "substring",
+            ):
                 return ValueType(
                     pg_type="text", nullable=any(t.nullable for t in arg_types)
                 )
@@ -940,15 +947,11 @@ class TypeChecker:
     ) -> ValueType:
         if isinstance(expr, exp.Count):
             if expr.this is not None and not isinstance(expr.this, exp.Star):
-                self._infer_expr(
-                    expr.this, module_path, scope, has_group_by=False
-                )
+                self._infer_expr(expr.this, module_path, scope, has_group_by=False)
             # COUNT(...) is always non-null (even with FILTER or empty input)
             return ValueType(pg_type="bigint", nullable=False)
 
-        inner = self._infer_expr(
-            expr.this, module_path, scope, has_group_by=False
-        )
+        inner = self._infer_expr(expr.this, module_path, scope, has_group_by=False)
         # SUM / AVG / MIN / MAX:
         # Non-null only when input is non-null AND query has GROUP BY AND no FILTER (WHERE ...).
         nullable = inner.nullable or (not has_group_by) or has_filter

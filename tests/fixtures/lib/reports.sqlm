@@ -1,0 +1,8 @@
+from './orders.sqlm' import spend_by_user;
+
+export fn spend_share($start date, $stop date) as (
+  with s as materialized spend_by_user($start, $stop)
+  from s
+  cross join (from s select sum(spend) as total) t
+  select s.user_id, s.spend / t.total as share
+);

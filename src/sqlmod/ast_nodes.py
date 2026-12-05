@@ -55,6 +55,4 @@ class Module:
 
     def __post_init__(self) -> None:
         if not self.by_name and self.definitions:
-            object.__setattr__(
-                self, "by_name", {d.name: d for d in self.definitions}
-            )
+            object.__setattr__(self, "by_name", {d.name: d for d in self.definitions})

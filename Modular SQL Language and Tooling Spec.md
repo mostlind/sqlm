@@ -25,8 +25,8 @@ These are settled unless revisited. Open items are listed under Open questions.
 | File extension      | `.sqlm` for source modules; `.sql` stays plain SQL (`schema.sql` and compiled output)                                                                  | Keeps existing SQL formatters, linters, migration tools and IDE plugins from choking on `import` / `fn`   |
 | Types               | `schema.sql` (DDL) is the ground truth for all types                                                                                                   | One source of truth; no hand-written type declarations                                                    |
 | Syntax base         | Standard `select` and `with`; no pipe syntax                                                                                                           | Pipes were judged ugly; stay close to SQL                                                                 |
-| Clause order        | `from`-first is optional; `select` goes after `having` (true evaluation order)                                                                         | Lets the editor complete columns, since tables are in scope first                                         |
-| Modules             | One file = one module; `import name from 'path'`; `export fn` for reusable SQL functions                                                               | Main goal: put a `with` query in another file                                                             |
+| Clause order        | `from`-first is optional; `select` may appear right after `from` / `join`s or after `having`                                                           | Lets the editor complete columns, since tables are in scope first                                         |
+| Modules             | One file = one module; `from 'path' import name`; `export fn` for reusable SQL functions                                                               | Main goal: put a `with` query in another file; source-first lets editors autocomplete exported names      |
 | Entry points        | `query` (read-only) and `mut` (data-modifying) are top-level entry points for `build` and `gen`; `fn` is read-only and composable                      | Cleanly separates SQL reuse from app-level codegen, and keeps `fn` safe to inline and deduplicate         |
 | Functions           | `fn name($p type, ...) as ( query )`; parameters use a `$` sigil, non-null by default (`$p type?` for nullable)                                        | The sigil prevents parameters from colliding with column names; explicit nullability keeps types accurate |
 | Compilation         | Deduplicate identical calls into `not materialized` CTEs, then inline calls as subqueries                                                              | Less duplicated SQL and no optimizer fences                                                               |
@@ -65,8 +65,8 @@ project/
 ### Files and modules
 
 - Every `.sqlm` source file is a module.
-- A file holds `import` lines first, then any number of `fn` / `export fn`, `query`, and `mut` definitions.
-- `import a, b from './lib/x.sqlm';` brings in exported functions. `import a as b from ...` renames one to avoid a clash. Paths are relative to the importing file.
+- A file holds `from ... import ...;` lines first, then any number of `fn` / `export fn`, `query`, and `mut` definitions.
+- `from './lib/x.sqlm' import a, b;` brings in exported functions. `from './lib/x.sqlm' import a as b;` renames one to avoid a clash. Paths are relative to the importing file.
 - A function without `export` is private to its file.
 - `fn`, `query`, and `mut` share a single namespace per file (duplicate names in one file are a compile error). Across a codegen target, `query` and `mut` names must be unique (or namespaced by module path) so generated function names don't collide.
 - Import cycles are a compile error.
@@ -91,8 +91,8 @@ call      := ident '(' [expr (',' expr)*] ')'      -- anywhere a table can appea
 
 ### From-first ordering
 
-- Both orders are accepted. A statement or subquery that starts with `from` is from-first.
-- From-first clause order: `from` and `join`s, `where`, `group by`, `having`, `select`, `order by`, `limit` / `offset`. This matches SQL's evaluation order.
+- Both standard (`select ... from ...`) and from-first (`from ...`) orders are accepted.
+- In a from-first statement or subquery, `select` may appear either right after `from` / `join`s (`from users u select u.email where u.id = 1`) or after `where` / `group by` / `having` (evaluation order).
 - Subqueries can be from-first: `(from nov select sum(spend) as total)`.
 - Alias scoping follows standard SQL for now: a `select` alias is usable in `order by` but not in `where` or `having`. A DuckDB-style extension is an open question.
 - A formatter may later enforce one order per project.
@@ -215,8 +215,8 @@ Inferred: `spend_by_user($start date, $stop date) → {user_id bigint!, spend nu
 ### Example 1: nested inlining (reports/top_pro_customers.sqlm)
 
 ```sql
-import active_users from '../lib/users.sqlm';
-import spend_by_user from '../lib/orders.sqlm';
+from '../lib/users.sqlm' import active_users;
+from '../lib/orders.sqlm' import spend_by_user;
 
 query top_pro_customers() as (
   from spend_by_user('2026-11-01', '2026-12-01') s
@@ -260,7 +260,7 @@ limit 20;
 ### Example 2: same function, different arguments, no CTE (reports/month_over_month.sqlm)
 
 ```sql
-import spend_by_user from '../lib/orders.sqlm';
+from '../lib/orders.sqlm' import spend_by_user;
 
 query month_over_month() as (
   from spend_by_user('2026-11-01', '2026-12-01') cur
@@ -279,7 +279,7 @@ The two calls compile to two separate inline subqueries. Hover types: `prev.spen
 ### Example 3: same call twice, lifted to a CTE (reports/spend_share_auto.sqlm)
 
 ```sql
-import spend_by_user from '../lib/orders.sqlm';
+from '../lib/orders.sqlm' import spend_by_user;
 
 query spend_share_auto() as (
   from spend_by_user('2026-11-01', '2026-12-01') s
@@ -314,7 +314,7 @@ order by share desc;
 ### Example 4: explicit materialization inside a function (lib/reports.sqlm)
 
 ```sql
-import spend_by_user from './orders.sqlm';
+from './orders.sqlm' import spend_by_user;
 
 export fn spend_share($start date, $stop date) as (
   with s as materialized spend_by_user($start, $stop)
@@ -344,7 +344,7 @@ The aggregate is computed once and scanned twice. If that same `spend_share(...)
 ### Example 5: data modification calling a function (ops/upgrade_top_spenders.sqlm)
 
 ```sql
-import spend_by_user from '../lib/orders.sqlm';
+from '../lib/orders.sqlm' import spend_by_user;
 
 mut upgrade_top_spenders($start date, $stop date, $min_spend numeric) as (
   update users u

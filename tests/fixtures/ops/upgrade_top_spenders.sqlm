@@ -1,4 +1,4 @@
-import spend_by_user from '../lib/orders.sqlm';
+from '../lib/orders.sqlm' import spend_by_user;
 
 mut upgrade_top_spenders($start date, $stop date, $min_spend numeric) as (
   update users u

@@ -1,7 +1,7 @@
 {
   "name": "sqlmod",
   "displayName": "sqlmod (Modular SQL)",
-  "description": "Syntax highlighting and language support for .sqlm modular SQL files",
+  "description": "Syntax highlighting and language server for .sqlm modular SQL files",
   "version": "0.1.0",
   "publisher": "sqlmod",
   "engines": {
@@ -10,6 +10,22 @@
   "categories": [
     "Programming Languages"
   ],
+  "activationEvents": [
+    "onLanguage:sqlm"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.0"
+  },
   "contributes": {
     "languages": [
       {
@@ -31,6 +47,22 @@
         "scopeName": "source.sqlm",
         "path": "./syntaxes/sqlm.tmLanguage.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "sqlmod.showCompiledSql",
+        "title": "sqlmod: Show Compiled SQL"
+      }
+    ],
+    "configuration": {
+      "title": "sqlmod",
+      "properties": {
+        "sqlmod.serverPath": {
+          "type": "string",
+          "default": "sqlmod",
+          "description": "Path to the sqlmod binary (defaults to 'sqlmod' on PATH)."
+        }
+      }
+    }
   }
 }

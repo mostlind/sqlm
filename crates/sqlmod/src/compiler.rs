@@ -1,0 +1,1313 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use rowan::TextRange;
+
+use crate::ast::{
+    CallExpr, Cte, CteBody, DefKind, Definition, DeleteStmt, Expr, InsertStmt, JoinClause,
+    JoinKind, Literal, OrderItem, Param, SelectItem, SelectStmt, Stmt, TableAlias, TableFactor,
+    UpdateStmt, WithClause,
+};
+use crate::diagnostic::Diagnostic;
+use crate::resolver::{ResolvedProject, is_postgres_srf};
+use crate::types::{Signature, TypeChecker, normalize_pg_type};
+
+const VOLATILE_FUNCTIONS: &[&str] = &[
+    "random",
+    "setseed",
+    "nextval",
+    "currval",
+    "lastval",
+    "setval",
+    "clock_timestamp",
+    "timeofday",
+    "gen_random_uuid",
+    "txid_current",
+    "pg_current_xact_id",
+];
+
+fn is_volatile_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(c) => {
+            let lower = c.name.to_ascii_lowercase();
+            if VOLATILE_FUNCTIONS.contains(&lower.as_str()) {
+                return true;
+            }
+            c.args.iter().any(is_volatile_expr)
+        }
+        Expr::Paren { inner, .. } | Expr::Unary { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
+            is_volatile_expr(inner)
+        }
+        Expr::Binary { left, right, .. } => is_volatile_expr(left) || is_volatile_expr(right),
+        Expr::IsNull { expr, .. } => is_volatile_expr(expr),
+        Expr::InList { expr, list, .. } => {
+            is_volatile_expr(expr) || list.iter().any(is_volatile_expr)
+        }
+        Expr::Filter { agg, where_expr, .. } => {
+            is_volatile_expr(agg) || is_volatile_expr(where_expr)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_some_and(is_volatile_expr)
+                || whens
+                    .iter()
+                    .any(|(c, t)| is_volatile_expr(c) || is_volatile_expr(t))
+                || else_expr.as_deref().is_some_and(is_volatile_expr)
+        }
+        _ => false,
+    }
+}
+
+fn has_column_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { .. } => true,
+        Expr::Call(c) => c.args.iter().any(has_column_ref),
+        Expr::Paren { inner, .. } | Expr::Unary { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
+            has_column_ref(inner)
+        }
+        Expr::Binary { left, right, .. } => has_column_ref(left) || has_column_ref(right),
+        Expr::IsNull { expr, .. } => has_column_ref(expr),
+        Expr::InList { expr, list, .. } => has_column_ref(expr) || list.iter().any(has_column_ref),
+        Expr::Filter { agg, where_expr, .. } => {
+            has_column_ref(agg) || has_column_ref(where_expr)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_some_and(has_column_ref)
+                || whens
+                    .iter()
+                    .any(|(c, t)| has_column_ref(c) || has_column_ref(t))
+                || else_expr.as_deref().is_some_and(has_column_ref)
+        }
+        _ => false,
+    }
+}
+
+fn coerce_arg(arg: &Expr, param: &Param) -> Expr {
+    if let Expr::Literal {
+        value: Literal::String(s),
+        range,
+    } = arg
+    {
+        let norm = normalize_pg_type(&param.type_sql);
+        if matches!(
+            norm.as_str(),
+            "date"
+                | "time"
+                | "timetz"
+                | "timestamp"
+                | "timestamptz"
+                | "interval"
+                | "uuid"
+                | "json"
+                | "jsonb"
+                | "numeric"
+                | "bigint"
+                | "integer"
+                | "smallint"
+                | "boolean"
+                | "bytea"
+        ) {
+            return Expr::TypedLiteral {
+                type_sql: norm,
+                value: s.clone(),
+                range: *range,
+            };
+        }
+    }
+    arg.clone()
+}
+
+fn normalize_ctes_stmt(stmt: &mut Stmt) {
+    let with_opt = match stmt {
+        Stmt::Select(s) => &mut s.with,
+        Stmt::Update(u) => &mut u.with,
+        Stmt::Delete(d) => &mut d.with,
+        Stmt::Insert(i) => &mut i.with,
+    };
+    if let Some(w) = with_opt {
+        for cte in &mut w.ctes {
+            if cte.materialized.is_none() {
+                cte.materialized = Some(false);
+            }
+            if let CteBody::Stmt(s) = &mut cte.body {
+                normalize_ctes_stmt(s);
+            }
+        }
+    }
+    match stmt {
+        Stmt::Select(s) => {
+            for tf in &mut s.from {
+                normalize_ctes_tf(tf);
+            }
+            for j in &mut s.joins {
+                normalize_ctes_tf(&mut j.table);
+            }
+        }
+        Stmt::Update(u) => {
+            for tf in &mut u.from {
+                normalize_ctes_tf(tf);
+            }
+            for j in &mut u.joins {
+                normalize_ctes_tf(&mut j.table);
+            }
+        }
+        Stmt::Delete(d) => {
+            for tf in &mut d.using {
+                normalize_ctes_tf(tf);
+            }
+        }
+        Stmt::Insert(i) => {
+            if let Some(q) = &mut i.query {
+                normalize_ctes_stmt(q);
+            }
+        }
+    }
+}
+
+fn normalize_ctes_tf(tf: &mut TableFactor) {
+    if let TableFactor::Subquery { stmt, .. } = tf {
+        normalize_ctes_stmt(stmt);
+    }
+}
+
+fn contains_materialized_cte(stmt: &Stmt) -> bool {
+    let with_opt = match stmt {
+        Stmt::Select(s) => &s.with,
+        Stmt::Update(u) => &u.with,
+        Stmt::Delete(d) => &d.with,
+        Stmt::Insert(i) => &i.with,
+    };
+    if let Some(w) = with_opt {
+        for cte in &w.ctes {
+            if cte.materialized == Some(true) {
+                return true;
+            }
+            if let CteBody::Stmt(s) = &cte.body {
+                if contains_materialized_cte(s) {
+                    return true;
+                }
+            }
+        }
+    }
+    match stmt {
+        Stmt::Select(s) => {
+            s.from.iter().any(contains_materialized_tf)
+                || s.joins.iter().any(|j| contains_materialized_tf(&j.table))
+        }
+        Stmt::Update(u) => {
+            u.from.iter().any(contains_materialized_tf)
+                || u.joins.iter().any(|j| contains_materialized_tf(&j.table))
+        }
+        Stmt::Delete(d) => d.using.iter().any(contains_materialized_tf),
+        Stmt::Insert(i) => i.query.as_deref().is_some_and(contains_materialized_cte),
+    }
+}
+
+fn contains_materialized_tf(tf: &TableFactor) -> bool {
+    match tf {
+        TableFactor::Subquery { stmt, .. } => contains_materialized_cte(stmt),
+        _ => false,
+    }
+}
+
+fn substitute_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
+    match expr {
+        Expr::Param { name, .. } => map.get(name).cloned().unwrap_or_else(|| expr.clone()),
+        Expr::Paren { inner, range } => Expr::Paren {
+            inner: Box::new(substitute_expr(inner, map)),
+            range: *range,
+        },
+        Expr::Unary { op, expr, range } => Expr::Unary {
+            op: op.clone(),
+            expr: Box::new(substitute_expr(expr, map)),
+            range: *range,
+        },
+        Expr::Binary {
+            left,
+            op,
+            right,
+            range,
+        } => Expr::Binary {
+            left: Box::new(substitute_expr(left, map)),
+            op: op.clone(),
+            right: Box::new(substitute_expr(right, map)),
+            range: *range,
+        },
+        Expr::IsNull {
+            expr,
+            negated,
+            target,
+            range,
+        } => Expr::IsNull {
+            expr: Box::new(substitute_expr(expr, map)),
+            negated: *negated,
+            target: target.clone(),
+            range: *range,
+        },
+        Expr::InList {
+            expr,
+            negated,
+            list,
+            range,
+        } => Expr::InList {
+            expr: Box::new(substitute_expr(expr, map)),
+            negated: *negated,
+            list: list.iter().map(|e| substitute_expr(e, map)).collect(),
+            range: *range,
+        },
+        Expr::Cast {
+            expr,
+            type_sql,
+            range,
+        } => Expr::Cast {
+            expr: Box::new(substitute_expr(expr, map)),
+            type_sql: type_sql.clone(),
+            range: *range,
+        },
+        Expr::Call(c) => Expr::Call(CallExpr {
+            name: c.name.clone(),
+            distinct: c.distinct,
+            args: c.args.iter().map(|a| substitute_expr(a, map)).collect(),
+            range: c.range,
+        }),
+        Expr::Filter {
+            agg,
+            where_expr,
+            range,
+        } => Expr::Filter {
+            agg: Box::new(substitute_expr(agg, map)),
+            where_expr: Box::new(substitute_expr(where_expr, map)),
+            range: *range,
+        },
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            range,
+        } => Expr::Case {
+            operand: operand.as_deref().map(|e| Box::new(substitute_expr(e, map))),
+            whens: whens
+                .iter()
+                .map(|(c, t)| (substitute_expr(c, map), substitute_expr(t, map)))
+                .collect(),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(substitute_expr(e, map))),
+            range: *range,
+        },
+        Expr::Subquery { stmt, range } => Expr::Subquery {
+            stmt: Box::new(substitute_stmt(stmt, map)),
+            range: *range,
+        },
+        _ => expr.clone(),
+    }
+}
+
+fn substitute_select_item(item: &SelectItem, map: &HashMap<String, Expr>) -> SelectItem {
+    match item {
+        SelectItem::Expr { expr, alias, range } => SelectItem::Expr {
+            expr: substitute_expr(expr, map),
+            alias: alias.clone(),
+            range: *range,
+        },
+        other => other.clone(),
+    }
+}
+
+fn substitute_tf(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
+    match tf {
+        TableFactor::Table { .. } => tf.clone(),
+        TableFactor::FnCall { call, alias, range } => TableFactor::FnCall {
+            call: CallExpr {
+                name: call.name.clone(),
+                distinct: call.distinct,
+                args: call.args.iter().map(|a| substitute_expr(a, map)).collect(),
+                range: call.range,
+            },
+            alias: alias.clone(),
+            range: *range,
+        },
+        TableFactor::Subquery { stmt, alias, range } => TableFactor::Subquery {
+            stmt: Box::new(substitute_stmt(stmt, map)),
+            alias: alias.clone(),
+            range: *range,
+        },
+    }
+}
+
+fn substitute_with(w: &WithClause, map: &HashMap<String, Expr>) -> WithClause {
+    WithClause {
+        recursive: w.recursive,
+        ctes: w
+            .ctes
+            .iter()
+            .map(|c| Cte {
+                name: c.name.clone(),
+                materialized: c.materialized,
+                body: match &c.body {
+                    CteBody::Stmt(s) => CteBody::Stmt(Box::new(substitute_stmt(s, map))),
+                    CteBody::Call(call) => CteBody::Call(CallExpr {
+                        name: call.name.clone(),
+                        distinct: call.distinct,
+                        args: call.args.iter().map(|a| substitute_expr(a, map)).collect(),
+                        range: call.range,
+                    }),
+                },
+                range: c.range,
+            })
+            .collect(),
+        range: w.range,
+    }
+}
+
+fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
+    match stmt {
+        Stmt::Select(s) => Stmt::Select(SelectStmt {
+            with: s.with.as_ref().map(|w| substitute_with(w, map)),
+            distinct: s.distinct,
+            projection: s
+                .projection
+                .iter()
+                .map(|i| substitute_select_item(i, map))
+                .collect(),
+            from: s.from.iter().map(|tf| substitute_tf(tf, map)).collect(),
+            joins: s
+                .joins
+                .iter()
+                .map(|j| JoinClause {
+                    kind: j.kind,
+                    table: substitute_tf(&j.table, map),
+                    on: j.on.as_ref().map(|e| substitute_expr(e, map)),
+                    range: j.range,
+                })
+                .collect(),
+            selection: s.selection.as_ref().map(|e| substitute_expr(e, map)),
+            group_by: s.group_by.iter().map(|e| substitute_expr(e, map)).collect(),
+            having: s.having.as_ref().map(|e| substitute_expr(e, map)),
+            order_by: s
+                .order_by
+                .iter()
+                .map(|o| OrderItem {
+                    expr: substitute_expr(&o.expr, map),
+                    desc: o.desc,
+                    nulls_first: o.nulls_first,
+                })
+                .collect(),
+            limit: s.limit.as_ref().map(|e| substitute_expr(e, map)),
+            offset: s.offset.as_ref().map(|e| substitute_expr(e, map)),
+            range: s.range,
+        }),
+        Stmt::Update(u) => Stmt::Update(UpdateStmt {
+            with: u.with.as_ref().map(|w| substitute_with(w, map)),
+            target: substitute_tf(&u.target, map),
+            assignments: u
+                .assignments
+                .iter()
+                .map(|(c, e)| (c.clone(), substitute_expr(e, map)))
+                .collect(),
+            from: u.from.iter().map(|tf| substitute_tf(tf, map)).collect(),
+            joins: u
+                .joins
+                .iter()
+                .map(|j| JoinClause {
+                    kind: j.kind,
+                    table: substitute_tf(&j.table, map),
+                    on: j.on.as_ref().map(|e| substitute_expr(e, map)),
+                    range: j.range,
+                })
+                .collect(),
+            selection: u.selection.as_ref().map(|e| substitute_expr(e, map)),
+            returning: u
+                .returning
+                .iter()
+                .map(|i| substitute_select_item(i, map))
+                .collect(),
+            range: u.range,
+        }),
+        Stmt::Delete(d) => Stmt::Delete(DeleteStmt {
+            with: d.with.as_ref().map(|w| substitute_with(w, map)),
+            target: substitute_tf(&d.target, map),
+            using: d.using.iter().map(|tf| substitute_tf(tf, map)).collect(),
+            selection: d.selection.as_ref().map(|e| substitute_expr(e, map)),
+            returning: d
+                .returning
+                .iter()
+                .map(|i| substitute_select_item(i, map))
+                .collect(),
+            range: d.range,
+        }),
+        Stmt::Insert(i) => Stmt::Insert(InsertStmt {
+            with: i.with.as_ref().map(|w| substitute_with(w, map)),
+            target: substitute_tf(&i.target, map),
+            columns: i.columns.clone(),
+            values: i
+                .values
+                .iter()
+                .map(|row| row.iter().map(|e| substitute_expr(e, map)).collect())
+                .collect(),
+            query: i.query.as_deref().map(|q| Box::new(substitute_stmt(q, map))),
+            returning: i
+                .returning
+                .iter()
+                .map(|it| substitute_select_item(it, map))
+                .collect(),
+            range: i.range,
+        }),
+    }
+}
+
+fn collect_used_names(stmt: &Stmt, used: &mut HashSet<String>) {
+    let with_opt = match stmt {
+        Stmt::Select(s) => &s.with,
+        Stmt::Update(u) => &u.with,
+        Stmt::Delete(d) => &d.with,
+        Stmt::Insert(i) => &i.with,
+    };
+    if let Some(w) = with_opt {
+        for cte in &w.ctes {
+            used.insert(cte.name.clone());
+            if let CteBody::Stmt(s) = &cte.body {
+                collect_used_names(s, used);
+            }
+        }
+    }
+    match stmt {
+        Stmt::Select(s) => {
+            for tf in &s.from {
+                collect_used_names_tf(tf, used);
+            }
+            for j in &s.joins {
+                collect_used_names_tf(&j.table, used);
+            }
+        }
+        Stmt::Update(u) => {
+            collect_used_names_tf(&u.target, used);
+            for tf in &u.from {
+                collect_used_names_tf(tf, used);
+            }
+            for j in &u.joins {
+                collect_used_names_tf(&j.table, used);
+            }
+        }
+        Stmt::Delete(d) => {
+            collect_used_names_tf(&d.target, used);
+            for tf in &d.using {
+                collect_used_names_tf(tf, used);
+            }
+        }
+        Stmt::Insert(i) => {
+            collect_used_names_tf(&i.target, used);
+            if let Some(q) = &i.query {
+                collect_used_names(q, used);
+            }
+        }
+    }
+}
+
+fn collect_used_names_tf(tf: &TableFactor, used: &mut HashSet<String>) {
+    match tf {
+        TableFactor::Table { name, alias, .. } => {
+            used.insert(name.clone());
+            if let Some(a) = alias {
+                used.insert(a.name.clone());
+            }
+        }
+        TableFactor::FnCall { alias, .. } => {
+            if let Some(a) = alias {
+                used.insert(a.name.clone());
+            }
+        }
+        TableFactor::Subquery { stmt, alias, .. } => {
+            if let Some(a) = alias {
+                used.insert(a.name.clone());
+            }
+            collect_used_names(stmt, used);
+        }
+    }
+}
+
+fn fresh_cte_name(base: &str, used: &mut HashSet<String>) -> String {
+    let mut idx = 1usize;
+    loop {
+        let cand = format!("{base}_{idx}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
+type CallKey = (PathBuf, String, Vec<String>);
+
+#[derive(Debug, Clone)]
+pub struct CompiledEntryPoint {
+    pub module_path: PathBuf,
+    pub name: String,
+    pub kind: DefKind,
+    pub signature: Signature,
+    pub stmt: Stmt,
+    pub sql: String,
+}
+
+pub struct Compiler<'a> {
+    project: &'a ResolvedProject,
+}
+
+impl<'a> Compiler<'a> {
+    pub fn new(project: &'a ResolvedProject) -> Self {
+        Self { project }
+    }
+
+    pub fn compile_definition(
+        &self,
+        module_path: &Path,
+        name: &str,
+    ) -> Result<CompiledEntryPoint, Vec<Diagnostic>> {
+        let canonical = module_path
+            .canonicalize()
+            .unwrap_or_else(|_| module_path.to_path_buf());
+        let module = self.project.modules.get(&canonical).ok_or_else(|| {
+            vec![Diagnostic::error(
+                format!("Unknown module '{}'", canonical.display()),
+                TextRange::default(),
+            )]
+        })?;
+        let def = module.get_def(name).ok_or_else(|| {
+            vec![Diagnostic::error(
+                format!("Unknown definition '{name}'"),
+                TextRange::default(),
+            )]
+        })?;
+        if def.kind == DefKind::Fn {
+            return Err(vec![
+                Diagnostic::error(
+                    format!(
+                        "Cannot compile '{}' directly: only 'query' and 'mut' are entry points",
+                        def.name
+                    ),
+                    def.range,
+                )
+                .with_path(canonical),
+            ]);
+        }
+
+        // Step 2: Type-check
+        let mut checker = TypeChecker::new(self.project);
+        let signature = checker.infer_definition(&canonical, name)?;
+
+        let body = def.body.as_ref().ok_or_else(|| {
+            vec![Diagnostic::error(
+                format!("Missing body in '{}'", def.name),
+                def.range,
+            )]
+        })?;
+
+        // Bind top-level entry parameters as explicitly cast $1::type .. $n::type
+        let mut bind_map = HashMap::new();
+        for (idx, param) in def.params.iter().enumerate() {
+            bind_map.insert(
+                param.name.clone(),
+                Expr::Cast {
+                    expr: Box::new(Expr::BindParam {
+                        index: idx + 1,
+                        range: param.range,
+                    }),
+                    type_sql: normalize_pg_type(&param.type_sql),
+                    range: param.range,
+                },
+            );
+        }
+
+        let mut stmt = substitute_stmt(body, &bind_map);
+        normalize_ctes_stmt(&mut stmt);
+        self.expand_statement(&mut stmt, &canonical)?;
+
+        let sql = format_stmt(&stmt, 0);
+        Ok(CompiledEntryPoint {
+            module_path: canonical,
+            name: def.name.clone(),
+            kind: def.kind,
+            signature,
+            stmt,
+            sql,
+        })
+    }
+
+    pub fn compile_all(&self) -> Result<Vec<CompiledEntryPoint>, Vec<Diagnostic>> {
+        let mut out = Vec::new();
+        let mut errors = Vec::new();
+        for (path, module) in &self.project.modules {
+            for def in &module.definitions {
+                if matches!(def.kind, DefKind::Query | DefKind::Mut) {
+                    match self.compile_definition(path, &def.name) {
+                        Ok(compiled) => out.push(compiled),
+                        Err(mut diags) => errors.append(&mut diags),
+                    }
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(out)
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn expand_fn_body(
+        &self,
+        target_path: &Path,
+        fn_def: &Definition,
+        args: &[Expr],
+    ) -> Result<Stmt, Vec<Diagnostic>> {
+        let mut map = HashMap::new();
+        for (param, arg) in fn_def.params.iter().zip(args.iter()) {
+            map.insert(param.name.clone(), coerce_arg(arg, param));
+        }
+        let body = fn_def.body.as_ref().ok_or_else(|| {
+            vec![Diagnostic::error(
+                format!("Missing body in fn '{}'", fn_def.name),
+                fn_def.range,
+            )]
+        })?;
+        let mut substituted = substitute_stmt(body, &map);
+        normalize_ctes_stmt(&mut substituted);
+        self.expand_statement(&mut substituted, target_path)?;
+        Ok(substituted)
+    }
+
+    fn expand_statement(
+        &self,
+        stmt: &mut Stmt,
+        module_path: &Path,
+    ) -> Result<(), Vec<Diagnostic>> {
+        // 1. Count occurrences of each eligible table-position call across this statement
+        let mut counts: BTreeMap<CallKey, usize> = BTreeMap::new();
+        let mut first_args: HashMap<CallKey, Vec<Expr>> = HashMap::new();
+        self.count_calls_stmt(stmt, module_path, &mut counts, &mut first_args)?;
+
+        // 2. Lift any eligible call with count >= 2 into a CTE (applying the lift rule)
+        let mut used: HashSet<String> = self.project.schema.tables.keys().cloned().collect();
+        collect_used_names(stmt, &mut used);
+
+        let mut lifted_ctes: Vec<Cte> = Vec::new();
+        let mut lifted_map: HashMap<CallKey, String> = HashMap::new();
+
+        for (key, count) in counts {
+            if count < 2 {
+                continue;
+            }
+            let (ref target_path, ref fn_name, _) = key;
+            let fn_def = self
+                .project
+                .modules
+                .get(target_path)
+                .and_then(|m| m.get_def(fn_name))
+                .expect("resolved fn must exist");
+            let args = &first_args[&key];
+            let expanded = self.expand_fn_body(target_path, fn_def, args)?;
+            // Lift rule: if lifted body contains a materialized CTE, emit lifted CTE as materialized
+            let is_mat = contains_materialized_cte(&expanded);
+            let cte_name = fresh_cte_name(fn_name, &mut used);
+            lifted_ctes.push(Cte {
+                name: cte_name.clone(),
+                materialized: Some(is_mat),
+                body: CteBody::Stmt(Box::new(expanded)),
+                range: TextRange::default(),
+            });
+            lifted_map.insert(key, cte_name);
+        }
+
+        // 3. Rewrite bare WITH calls and table-position calls
+        self.rewrite_stmt(stmt, module_path, &lifted_map)?;
+
+        // 4. Prepend lifted CTEs to statement's WITH clause
+        if !lifted_ctes.is_empty() {
+            let with_slot = match stmt {
+                Stmt::Select(s) => &mut s.with,
+                Stmt::Update(u) => &mut u.with,
+                Stmt::Delete(d) => &mut d.with,
+                Stmt::Insert(i) => &mut i.with,
+            };
+            if let Some(existing) = with_slot {
+                lifted_ctes.append(&mut existing.ctes);
+                existing.ctes = lifted_ctes;
+            } else {
+                *with_slot = Some(WithClause {
+                    recursive: false,
+                    ctes: lifted_ctes,
+                    range: TextRange::default(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn call_key(
+        &self,
+        call: &CallExpr,
+        module_path: &Path,
+    ) -> Result<Option<(CallKey, &PathBuf, &Definition)>, Vec<Diagnostic>> {
+        let Some((target_path, fn_def)) = self.project.get_fn(module_path, &call.name) else {
+            if is_postgres_srf(&call.name) {
+                return Ok(None);
+            }
+            return Err(vec![Diagnostic::error(
+                format!("Unknown function '{}'", call.name),
+                call.range,
+            )]);
+        };
+
+        for arg in &call.args {
+            if has_column_ref(arg) {
+                return Err(vec![Diagnostic::error(
+                    format!(
+                        "Outer-scope column references in arguments to '{}' are not supported in v1",
+                        fn_def.name
+                    ),
+                    arg.range(),
+                )]);
+            }
+        }
+
+        if call.args.iter().any(is_volatile_expr) {
+            return Ok(None);
+        }
+
+        let norm_args = call
+            .args
+            .iter()
+            .zip(fn_def.params.iter())
+            .map(|(a, p)| format_expr(&coerce_arg(a, p)))
+            .collect();
+
+        Ok(Some((
+            (target_path.clone(), fn_def.name.clone(), norm_args),
+            target_path,
+            fn_def,
+        )))
+    }
+
+    fn count_calls_stmt(
+        &self,
+        stmt: &Stmt,
+        module_path: &Path,
+        counts: &mut BTreeMap<CallKey, usize>,
+        first_args: &mut HashMap<CallKey, Vec<Expr>>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        match stmt {
+            Stmt::Select(s) => {
+                if let Some(w) = &s.with {
+                    for cte in &w.ctes {
+                        if let CteBody::Stmt(inner) = &cte.body {
+                            self.count_calls_stmt(inner, module_path, counts, first_args)?;
+                        }
+                    }
+                }
+                for tf in &s.from {
+                    self.count_calls_tf(tf, module_path, counts, first_args)?;
+                }
+                for j in &s.joins {
+                    self.count_calls_tf(&j.table, module_path, counts, first_args)?;
+                }
+            }
+            Stmt::Update(u) => {
+                for tf in &u.from {
+                    self.count_calls_tf(tf, module_path, counts, first_args)?;
+                }
+                for j in &u.joins {
+                    self.count_calls_tf(&j.table, module_path, counts, first_args)?;
+                }
+            }
+            Stmt::Delete(d) => {
+                for tf in &d.using {
+                    self.count_calls_tf(tf, module_path, counts, first_args)?;
+                }
+            }
+            Stmt::Insert(i) => {
+                if let Some(q) = &i.query {
+                    self.count_calls_stmt(q, module_path, counts, first_args)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn count_calls_tf(
+        &self,
+        tf: &TableFactor,
+        module_path: &Path,
+        counts: &mut BTreeMap<CallKey, usize>,
+        first_args: &mut HashMap<CallKey, Vec<Expr>>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        match tf {
+            TableFactor::FnCall { call, .. } => {
+                if let Some((key, _, _)) = self.call_key(call, module_path)? {
+                    *counts.entry(key.clone()).or_insert(0) += 1;
+                    first_args.entry(key).or_insert_with(|| call.args.clone());
+                }
+            }
+            TableFactor::Subquery { stmt, .. } => {
+                self.count_calls_stmt(stmt, module_path, counts, first_args)?;
+            }
+            TableFactor::Table { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn rewrite_stmt(
+        &self,
+        stmt: &mut Stmt,
+        module_path: &Path,
+        lifted_map: &HashMap<CallKey, String>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let with_opt = match stmt {
+            Stmt::Select(s) => &mut s.with,
+            Stmt::Update(u) => &mut u.with,
+            Stmt::Delete(d) => &mut d.with,
+            Stmt::Insert(i) => &mut i.with,
+        };
+        if let Some(w) = with_opt {
+            for cte in &mut w.ctes {
+                match &mut cte.body {
+                    CteBody::Call(call) => {
+                        if let Some((target_path, fn_def)) =
+                            self.project.get_fn(module_path, &call.name)
+                        {
+                            let expanded = self.expand_fn_body(target_path, fn_def, &call.args)?;
+                            cte.body = CteBody::Stmt(Box::new(expanded));
+                        }
+                    }
+                    CteBody::Stmt(inner) => {
+                        self.rewrite_stmt(inner, module_path, lifted_map)?;
+                    }
+                }
+            }
+        }
+
+        match stmt {
+            Stmt::Select(s) => {
+                for tf in &mut s.from {
+                    self.rewrite_tf(tf, module_path, lifted_map)?;
+                }
+                for j in &mut s.joins {
+                    self.rewrite_tf(&mut j.table, module_path, lifted_map)?;
+                }
+            }
+            Stmt::Update(u) => {
+                for tf in &mut u.from {
+                    self.rewrite_tf(tf, module_path, lifted_map)?;
+                }
+                for j in &mut u.joins {
+                    self.rewrite_tf(&mut j.table, module_path, lifted_map)?;
+                }
+            }
+            Stmt::Delete(d) => {
+                for tf in &mut d.using {
+                    self.rewrite_tf(tf, module_path, lifted_map)?;
+                }
+            }
+            Stmt::Insert(i) => {
+                if let Some(q) = &mut i.query {
+                    self.rewrite_stmt(q, module_path, lifted_map)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrite_tf(
+        &self,
+        tf: &mut TableFactor,
+        module_path: &Path,
+        lifted_map: &HashMap<CallKey, String>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        match tf {
+            TableFactor::FnCall { call, alias, range } => {
+                let Some((target_path, fn_def)) = self.project.get_fn(module_path, &call.name)
+                else {
+                    return Ok(());
+                };
+                if let Some((key, _, _)) = self.call_key(call, module_path)? {
+                    if let Some(cte_name) = lifted_map.get(&key) {
+                        *tf = TableFactor::Table {
+                            name: cte_name.clone(),
+                            alias: alias.clone(),
+                            range: *range,
+                        };
+                        return Ok(());
+                    }
+                }
+                let expanded = self.expand_fn_body(target_path, fn_def, &call.args)?;
+                let subq_alias = alias.clone().unwrap_or(TableAlias {
+                    name: fn_def.name.clone(),
+                    columns: Vec::new(),
+                });
+                *tf = TableFactor::Subquery {
+                    stmt: Box::new(expanded),
+                    alias: Some(subq_alias),
+                    range: *range,
+                };
+            }
+            TableFactor::Subquery { stmt, .. } => {
+                self.rewrite_stmt(stmt, module_path, lifted_map)?;
+            }
+            TableFactor::Table { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+// =============================================================================
+// Postgres SQL emitter
+// =============================================================================
+
+fn indent_str(level: usize) -> String {
+    "  ".repeat(level)
+}
+
+pub fn format_stmt(stmt: &Stmt, indent: usize) -> String {
+    match stmt {
+        Stmt::Select(s) => format_select(s, indent),
+        Stmt::Update(u) => format_update(u, indent),
+        Stmt::Delete(d) => format_delete(d, indent),
+        Stmt::Insert(i) => format_insert(i, indent),
+    }
+}
+
+fn format_with(w: &WithClause, indent: usize) -> String {
+    let pad = indent_str(indent);
+    let rec = if w.recursive { "RECURSIVE " } else { "" };
+    let ctes = w
+        .ctes
+        .iter()
+        .map(|c| {
+            let mat = match c.materialized {
+                Some(true) => "MATERIALIZED ",
+                Some(false) | None => "NOT MATERIALIZED ",
+            };
+            let body = match &c.body {
+                CteBody::Stmt(s) => format_stmt(s, indent + 1),
+                CteBody::Call(call) => format_call(call),
+            };
+            format!("{} AS {}(\n{}\n{})", c.name, mat, body, pad)
+        })
+        .collect::<Vec<_>>()
+        .join(&format!(",\n{pad}"));
+    format!("{pad}WITH {rec}{ctes}\n")
+}
+
+fn format_select(s: &SelectStmt, indent: usize) -> String {
+    let pad = indent_str(indent);
+    let mut out = String::new();
+    if let Some(w) = &s.with {
+        out.push_str(&format_with(w, indent));
+    }
+    let dist = if s.distinct { "DISTINCT " } else { "" };
+    let projs = s
+        .projection
+        .iter()
+        .map(format_select_item)
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.push_str(&format!("{pad}SELECT {dist}{projs}"));
+
+    if !s.from.is_empty() {
+        let froms = s
+            .from
+            .iter()
+            .map(|tf| format_table_factor(tf, indent))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\n{pad}FROM {froms}"));
+    }
+    for j in &s.joins {
+        let jkw = match j.kind {
+            JoinKind::Inner => "JOIN",
+            JoinKind::Left => "LEFT JOIN",
+            JoinKind::Right => "RIGHT JOIN",
+            JoinKind::Full => "FULL OUTER JOIN",
+            JoinKind::Cross => "CROSS JOIN",
+        };
+        let tbl = format_table_factor(&j.table, indent);
+        out.push_str(&format!("\n{pad}{jkw} {tbl}"));
+        if let Some(on) = &j.on {
+            out.push_str(&format!(" ON {}", format_expr(on)));
+        }
+    }
+    if let Some(w) = &s.selection {
+        out.push_str(&format!("\n{pad}WHERE {}", format_expr(w)));
+    }
+    if !s.group_by.is_empty() {
+        let gs = s
+            .group_by
+            .iter()
+            .map(format_expr)
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\n{pad}GROUP BY {gs}"));
+    }
+    if let Some(h) = &s.having {
+        out.push_str(&format!("\n{pad}HAVING {}", format_expr(h)));
+    }
+    if !s.order_by.is_empty() {
+        let os = s
+            .order_by
+            .iter()
+            .map(|o| {
+                let mut part = format_expr(&o.expr);
+                if let Some(desc) = o.desc {
+                    part.push_str(if desc { " DESC" } else { " ASC" });
+                }
+                if let Some(nf) = o.nulls_first {
+                    part.push_str(if nf { " NULLS FIRST" } else { " NULLS LAST" });
+                }
+                part
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\n{pad}ORDER BY {os}"));
+    }
+    if let Some(lim) = &s.limit {
+        out.push_str(&format!("\n{pad}LIMIT {}", format_expr(lim)));
+    }
+    if let Some(off) = &s.offset {
+        out.push_str(&format!("\n{pad}OFFSET {}", format_expr(off)));
+    }
+    out
+}
+
+fn format_update(u: &UpdateStmt, indent: usize) -> String {
+    let pad = indent_str(indent);
+    let mut out = String::new();
+    if let Some(w) = &u.with {
+        out.push_str(&format_with(w, indent));
+    }
+    let target = format_table_factor(&u.target, indent);
+    let sets = u
+        .assignments
+        .iter()
+        .map(|(c, e)| format!("{c} = {}", format_expr(e)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.push_str(&format!("{pad}UPDATE {target}\n{pad}SET {sets}"));
+    if !u.from.is_empty() {
+        let froms = u
+            .from
+            .iter()
+            .map(|tf| format_table_factor(tf, indent))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\n{pad}FROM {froms}"));
+    }
+    if let Some(w) = &u.selection {
+        out.push_str(&format!("\n{pad}WHERE {}", format_expr(w)));
+    }
+    if !u.returning.is_empty() {
+        let rets = u
+            .returning
+            .iter()
+            .map(format_select_item)
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\n{pad}RETURNING {rets}"));
+    }
+    out
+}
+
+fn format_delete(d: &DeleteStmt, indent: usize) -> String {
+    let pad = indent_str(indent);
+    let mut out = String::new();
+    if let Some(w) = &d.with {
+        out.push_str(&format_with(w, indent));
+    }
+    let target = format_table_factor(&d.target, indent);
+    out.push_str(&format!("{pad}DELETE FROM {target}"));
+    if !d.using.is_empty() {
+        let usings = d
+            .using
+            .iter()
+            .map(|tf| format_table_factor(tf, indent))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\n{pad}USING {usings}"));
+    }
+    if let Some(w) = &d.selection {
+        out.push_str(&format!("\n{pad}WHERE {}", format_expr(w)));
+    }
+    if !d.returning.is_empty() {
+        let rets = d
+            .returning
+            .iter()
+            .map(format_select_item)
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\n{pad}RETURNING {rets}"));
+    }
+    out
+}
+
+fn format_insert(i: &InsertStmt, indent: usize) -> String {
+    let pad = indent_str(indent);
+    let mut out = String::new();
+    if let Some(w) = &i.with {
+        out.push_str(&format_with(w, indent));
+    }
+    let target = format_table_factor(&i.target, indent);
+    out.push_str(&format!("{pad}INSERT INTO {target}"));
+    if let Some(q) = &i.query {
+        out.push('\n');
+        out.push_str(&format_stmt(q, indent));
+    }
+    if !i.returning.is_empty() {
+        let rets = i
+            .returning
+            .iter()
+            .map(format_select_item)
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\n{pad}RETURNING {rets}"));
+    }
+    out
+}
+
+fn format_alias(alias: &Option<TableAlias>) -> String {
+    match alias {
+        Some(a) if !a.columns.is_empty() => {
+            format!(" AS {}({})", a.name, a.columns.join(", "))
+        }
+        Some(a) => format!(" AS {}", a.name),
+        None => String::new(),
+    }
+}
+
+fn format_table_factor(tf: &TableFactor, indent: usize) -> String {
+    let pad = indent_str(indent);
+    match tf {
+        TableFactor::Table { name, alias, .. } => format!("{name}{}", format_alias(alias)),
+        TableFactor::FnCall { call, alias, .. } => {
+            format!("{}{}", format_call(call), format_alias(alias))
+        }
+        TableFactor::Subquery { stmt, alias, .. } => {
+            let inner = format_stmt(stmt, indent + 1);
+            format!("(\n{inner}\n{pad}){}", format_alias(alias))
+        }
+    }
+}
+
+fn format_select_item(item: &SelectItem) -> String {
+    match item {
+        SelectItem::Star { .. } => "*".to_string(),
+        SelectItem::QualifiedStar { table, .. } => format!("{table}.*"),
+        SelectItem::Expr { expr, alias, .. } => match alias {
+            Some(a) => format!("{} AS {a}", format_expr(expr)),
+            None => format_expr(expr),
+        },
+    }
+}
+
+fn format_call(call: &CallExpr) -> String {
+    let dist = if call.distinct { "DISTINCT " } else { "" };
+    let args = call
+        .args
+        .iter()
+        .map(format_expr)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}({dist}{args})", call.name)
+}
+
+pub fn format_expr(expr: &Expr) -> String {
+    match expr {
+        Expr::Literal { value, .. } => match value {
+            Literal::Number(n) => n.clone(),
+            Literal::String(s) => format!("'{}'", s.replace('\'', "''")),
+            Literal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+            Literal::Null => "NULL".to_string(),
+        },
+        Expr::TypedLiteral {
+            type_sql, value, ..
+        } => {
+            format!(
+                "{} '{}'",
+                type_sql.to_ascii_uppercase(),
+                value.replace('\'', "''")
+            )
+        }
+        Expr::Interval { value, .. } => format!("INTERVAL '{}'", value.replace('\'', "''")),
+        Expr::Param { name, .. } => format!("${name}"),
+        Expr::BindParam { index, .. } => format!("${index}"),
+        Expr::Column { table, name, .. } => match table {
+            Some(t) => format!("{t}.{name}"),
+            None => name.clone(),
+        },
+        Expr::Star { .. } => "*".to_string(),
+        Expr::Paren { inner, .. } => format!("({})", format_expr(inner)),
+        Expr::Unary { op, expr, .. } => {
+            if op == "NOT" {
+                format!("NOT {}", format_expr(expr))
+            } else {
+                format!("{op}{}", format_expr(expr))
+            }
+        }
+        Expr::Binary {
+            left, op, right, ..
+        } => format!("{} {op} {}", format_expr(left), format_expr(right)),
+        Expr::IsNull {
+            expr,
+            negated,
+            target,
+            ..
+        } => {
+            let not = if *negated { "NOT " } else { "" };
+            format!("{} IS {not}{target}", format_expr(expr))
+        }
+        Expr::InList {
+            expr,
+            negated,
+            list,
+            ..
+        } => {
+            let not = if *negated { "NOT " } else { "" };
+            let items = list.iter().map(format_expr).collect::<Vec<_>>().join(", ");
+            format!("{} {not}IN ({items})", format_expr(expr))
+        }
+        Expr::Cast { expr, type_sql, .. } => {
+            format!("{}::{}", format_expr(expr), type_sql)
+        }
+        Expr::Call(c) => format_call(c),
+        Expr::Filter {
+            agg, where_expr, ..
+        } => format!("{} FILTER (WHERE {})", format_expr(agg), format_expr(where_expr)),
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            let mut out = String::from("CASE");
+            if let Some(op) = operand {
+                out.push(' ');
+                out.push_str(&format_expr(op));
+            }
+            for (c, t) in whens {
+                out.push_str(&format!(" WHEN {} THEN {}", format_expr(c), format_expr(t)));
+            }
+            if let Some(el) = else_expr {
+                out.push_str(&format!(" ELSE {}", format_expr(el)));
+            }
+            out.push_str(" END");
+            out
+        }
+        Expr::Subquery { stmt, .. } => format!("({})", format_stmt(stmt, 0)),
+    }
+}

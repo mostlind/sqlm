@@ -1,0 +1,1181 @@
+use std::path::PathBuf;
+
+use rowan::{NodeOrToken, TextRange};
+
+use crate::diagnostic::Diagnostic;
+use crate::syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
+
+#[derive(Debug, Clone)]
+pub struct Module {
+    pub path: PathBuf,
+    pub source: String,
+    pub imports: Vec<ImportStmt>,
+    pub definitions: Vec<Definition>,
+}
+
+impl Module {
+    pub fn get_def(&self, name: &str) -> Option<&Definition> {
+        self.definitions.iter().find(|d| d.name == name)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportStmt {
+    pub items: Vec<ImportItem>,
+    pub source: String,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportItem {
+    pub name: String,
+    pub alias: Option<String>,
+    pub range: TextRange,
+}
+
+impl ImportItem {
+    pub fn local_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefKind {
+    Fn,
+    Query,
+    Mut,
+}
+
+impl DefKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DefKind::Fn => "fn",
+            DefKind::Query => "query",
+            DefKind::Mut => "mut",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub type_sql: String,
+    pub nullable: bool,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub struct Definition {
+    pub kind: DefKind,
+    pub exported: bool,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub body: Option<Stmt>,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Select(SelectStmt),
+    Update(UpdateStmt),
+    Delete(DeleteStmt),
+    Insert(InsertStmt),
+}
+
+#[derive(Debug, Clone)]
+pub struct WithClause {
+    pub recursive: bool,
+    pub ctes: Vec<Cte>,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cte {
+    pub name: String,
+    pub materialized: Option<bool>,
+    pub body: CteBody,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub enum CteBody {
+    Stmt(Box<Stmt>),
+    Call(CallExpr),
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectStmt {
+    pub with: Option<WithClause>,
+    pub distinct: bool,
+    pub projection: Vec<SelectItem>,
+    pub from: Vec<TableFactor>,
+    pub joins: Vec<JoinClause>,
+    pub selection: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
+    pub order_by: Vec<OrderItem>,
+    pub limit: Option<Expr>,
+    pub offset: Option<Expr>,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub enum SelectItem {
+    Star {
+        range: TextRange,
+    },
+    QualifiedStar {
+        table: String,
+        range: TextRange,
+    },
+    Expr {
+        expr: Expr,
+        alias: Option<String>,
+        range: TextRange,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+#[derive(Debug, Clone)]
+pub struct JoinClause {
+    pub kind: JoinKind,
+    pub table: TableFactor,
+    pub on: Option<Expr>,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableAlias {
+    pub name: String,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TableFactor {
+    Table {
+        name: String,
+        alias: Option<TableAlias>,
+        range: TextRange,
+    },
+    FnCall {
+        call: CallExpr,
+        alias: Option<TableAlias>,
+        range: TextRange,
+    },
+    Subquery {
+        stmt: Box<Stmt>,
+        alias: Option<TableAlias>,
+        range: TextRange,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct OrderItem {
+    pub expr: Expr,
+    pub desc: Option<bool>,
+    pub nulls_first: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateStmt {
+    pub with: Option<WithClause>,
+    pub target: TableFactor,
+    pub assignments: Vec<(String, Expr)>,
+    pub from: Vec<TableFactor>,
+    pub joins: Vec<JoinClause>,
+    pub selection: Option<Expr>,
+    pub returning: Vec<SelectItem>,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteStmt {
+    pub with: Option<WithClause>,
+    pub target: TableFactor,
+    pub using: Vec<TableFactor>,
+    pub selection: Option<Expr>,
+    pub returning: Vec<SelectItem>,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub struct InsertStmt {
+    pub with: Option<WithClause>,
+    pub target: TableFactor,
+    pub columns: Vec<String>,
+    pub values: Vec<Vec<Expr>>,
+    pub query: Option<Box<Stmt>>,
+    pub returning: Vec<SelectItem>,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallExpr {
+    pub name: String,
+    pub distinct: bool,
+    pub args: Vec<Expr>,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
+pub enum Literal {
+    Number(String),
+    String(String),
+    Bool(bool),
+    Null,
+}
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Literal {
+        value: Literal,
+        range: TextRange,
+    },
+    TypedLiteral {
+        type_sql: String,
+        value: String,
+        range: TextRange,
+    },
+    Interval {
+        value: String,
+        range: TextRange,
+    },
+    Param {
+        name: String,
+        range: TextRange,
+    },
+    BindParam {
+        index: usize,
+        range: TextRange,
+    },
+    Column {
+        table: Option<String>,
+        name: String,
+        range: TextRange,
+    },
+    Star {
+        range: TextRange,
+    },
+    Paren {
+        inner: Box<Expr>,
+        range: TextRange,
+    },
+    Unary {
+        op: String,
+        expr: Box<Expr>,
+        range: TextRange,
+    },
+    Binary {
+        left: Box<Expr>,
+        op: String,
+        right: Box<Expr>,
+        range: TextRange,
+    },
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+        target: String,
+        range: TextRange,
+    },
+    InList {
+        expr: Box<Expr>,
+        negated: bool,
+        list: Vec<Expr>,
+        range: TextRange,
+    },
+    Cast {
+        expr: Box<Expr>,
+        type_sql: String,
+        range: TextRange,
+    },
+    Call(CallExpr),
+    Filter {
+        agg: Box<Expr>,
+        where_expr: Box<Expr>,
+        range: TextRange,
+    },
+    Case {
+        operand: Option<Box<Expr>>,
+        whens: Vec<(Expr, Expr)>,
+        else_expr: Option<Box<Expr>>,
+        range: TextRange,
+    },
+    Subquery {
+        stmt: Box<Stmt>,
+        range: TextRange,
+    },
+}
+
+impl Expr {
+    pub fn range(&self) -> TextRange {
+        match self {
+            Expr::Literal { range, .. }
+            | Expr::TypedLiteral { range, .. }
+            | Expr::Interval { range, .. }
+            | Expr::Param { range, .. }
+            | Expr::BindParam { range, .. }
+            | Expr::Column { range, .. }
+            | Expr::Star { range }
+            | Expr::Paren { range, .. }
+            | Expr::Unary { range, .. }
+            | Expr::Binary { range, .. }
+            | Expr::IsNull { range, .. }
+            | Expr::InList { range, .. }
+            | Expr::Cast { range, .. }
+            | Expr::Filter { range, .. }
+            | Expr::Case { range, .. }
+            | Expr::Subquery { range, .. } => *range,
+            Expr::Call(c) => c.range,
+        }
+    }
+}
+
+// =============================================================================
+// Lowering from rowan SyntaxNode -> typed AST
+// =============================================================================
+
+pub fn lower_module(
+    root: &SyntaxNode,
+    path: PathBuf,
+    source: String,
+) -> (Module, Vec<Diagnostic>) {
+    let mut errors = Vec::new();
+    let mut imports = Vec::new();
+    let mut definitions = Vec::new();
+
+    for child in root.children() {
+        match child.kind() {
+            SyntaxKind::IMPORT_STMT => {
+                if let Some(imp) = lower_import(&child) {
+                    imports.push(imp);
+                }
+            }
+            SyntaxKind::DEF_ITEM => {
+                if let Some(def) = lower_def(&child, &mut errors) {
+                    definitions.push(def);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (
+        Module {
+            path,
+            source,
+            imports,
+            definitions,
+        },
+        errors,
+    )
+}
+
+fn non_trivia_tokens(node: &SyntaxNode) -> Vec<SyntaxToken> {
+    node.children_with_tokens()
+        .filter_map(|el| match el {
+            NodeOrToken::Token(t) if !t.kind().is_trivia() => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn unquote_string(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        raw[1..raw.len() - 1].replace("''", "'")
+    } else if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        raw[1..raw.len() - 1].replace("\"\"", "\"")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn ident_text(tok: &SyntaxToken) -> String {
+    if tok.kind() == SyntaxKind::QUOTED_IDENT {
+        unquote_string(tok.text())
+    } else {
+        tok.text().to_string()
+    }
+}
+
+fn lower_import(node: &SyntaxNode) -> Option<ImportStmt> {
+    let mut items = Vec::new();
+    for child in node.children() {
+        if child.kind() == SyntaxKind::IMPORT_ITEM {
+            let toks = non_trivia_tokens(&child);
+            let name = toks.first().map(ident_text)?;
+            let alias = if toks.len() >= 3 && toks[1].kind() == SyntaxKind::AS_KW {
+                Some(ident_text(&toks[2]))
+            } else {
+                None
+            };
+            items.push(ImportItem {
+                name,
+                alias,
+                range: child.text_range(),
+            });
+        }
+    }
+    let source = non_trivia_tokens(node)
+        .into_iter()
+        .find(|t| t.kind() == SyntaxKind::STRING)
+        .map(|t| unquote_string(t.text()))?;
+
+    Some(ImportStmt {
+        items,
+        source,
+        range: node.text_range(),
+    })
+}
+
+fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definition> {
+    let toks = non_trivia_tokens(node);
+    let mut idx = 0;
+    let mut exported = false;
+    if toks.get(idx).is_some_and(|t| t.kind() == SyntaxKind::EXPORT_KW) {
+        exported = true;
+        idx += 1;
+    }
+    let kind = match toks.get(idx).map(|t| t.kind()) {
+        Some(SyntaxKind::FN_KW) => DefKind::Fn,
+        Some(SyntaxKind::QUERY_KW) => DefKind::Query,
+        Some(SyntaxKind::MUT_KW) => DefKind::Mut,
+        _ => return None,
+    };
+    idx += 1;
+    let name = toks.get(idx).map(ident_text)?;
+
+    let mut params = Vec::new();
+    let mut body = None;
+
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::PARAM_LIST => {
+                for pnode in child.children() {
+                    if pnode.kind() == SyntaxKind::PARAM_DEF {
+                        if let Some(p) = lower_param(&pnode) {
+                            params.push(p);
+                        }
+                    }
+                }
+            }
+            SyntaxKind::SELECT_STMT
+            | SyntaxKind::UPDATE_STMT
+            | SyntaxKind::DELETE_STMT
+            | SyntaxKind::INSERT_STMT => {
+                body = lower_stmt(&child);
+            }
+            _ => {}
+        }
+    }
+
+    // Enforce read-only vs DML rules
+    if let Some(ref stmt) = body {
+        match (kind, stmt) {
+            (DefKind::Fn | DefKind::Query, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Insert(_)) => {
+                errors.push(Diagnostic::error(
+                    format!("{} '{}' must be a read-only SELECT query", kind.as_str(), name),
+                    node.text_range(),
+                ));
+            }
+            (DefKind::Mut, Stmt::Select(_)) => {
+                errors.push(Diagnostic::error(
+                    format!("mut '{}' must be an INSERT, UPDATE, or DELETE statement", name),
+                    node.text_range(),
+                ));
+            }
+            (DefKind::Fn, Stmt::Select(sel)) => {
+                if let Some(ref with_c) = sel.with {
+                    for cte in &with_c.ctes {
+                        if matches!(
+                            cte.body,
+                            CteBody::Stmt(ref s)
+                                if matches!(**s, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Insert(_))
+                        ) {
+                            errors.push(Diagnostic::error(
+                                format!("fn '{}' cannot contain data-modifying CTE '{}'", name, cte.name),
+                                cte.range,
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(Definition {
+        kind,
+        exported,
+        name,
+        params,
+        body,
+        range: node.text_range(),
+    })
+}
+
+fn lower_param(node: &SyntaxNode) -> Option<Param> {
+    let toks = non_trivia_tokens(node);
+    let raw_name = toks.iter().find(|t| t.kind() == SyntaxKind::PARAM)?.text();
+    let name = raw_name.trim_start_matches('$').to_string();
+    let nullable = toks.iter().any(|t| t.kind() == SyntaxKind::QUESTION);
+    let type_sql = node
+        .children()
+        .find(|c| c.kind() == SyntaxKind::TYPE_REF)
+        .map(|c| c.text().to_string().trim().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    Some(Param {
+        name,
+        type_sql,
+        nullable,
+        range: node.text_range(),
+    })
+}
+
+pub fn lower_stmt(node: &SyntaxNode) -> Option<Stmt> {
+    match node.kind() {
+        SyntaxKind::SELECT_STMT => Some(Stmt::Select(lower_select(node))),
+        SyntaxKind::UPDATE_STMT => Some(Stmt::Update(lower_update(node)?)),
+        SyntaxKind::DELETE_STMT => Some(Stmt::Delete(lower_delete(node)?)),
+        SyntaxKind::INSERT_STMT => Some(Stmt::Insert(lower_insert(node)?)),
+        _ => None,
+    }
+}
+
+fn lower_with(node: &SyntaxNode) -> WithClause {
+    let toks = non_trivia_tokens(node);
+    let recursive = toks.iter().any(|t| t.kind() == SyntaxKind::RECURSIVE_KW);
+    let mut ctes = Vec::new();
+    for child in node.children() {
+        if child.kind() == SyntaxKind::CTE {
+            if let Some(cte) = lower_cte(&child) {
+                ctes.push(cte);
+            }
+        }
+    }
+    WithClause {
+        recursive,
+        ctes,
+        range: node.text_range(),
+    }
+}
+
+fn lower_cte(node: &SyntaxNode) -> Option<Cte> {
+    let toks = non_trivia_tokens(node);
+    let name = toks.first().map(ident_text)?;
+    let has_not = toks.iter().any(|t| t.kind() == SyntaxKind::NOT_KW);
+    let has_mat = toks.iter().any(|t| t.kind() == SyntaxKind::MATERIALIZED_KW);
+    let materialized = if has_mat { Some(!has_not) } else { None };
+
+    let body = node.children().find_map(|c| match c.kind() {
+        SyntaxKind::CALL_EXPR => lower_call(&c).map(CteBody::Call),
+        SyntaxKind::SELECT_STMT
+        | SyntaxKind::UPDATE_STMT
+        | SyntaxKind::DELETE_STMT
+        | SyntaxKind::INSERT_STMT => lower_stmt(&c).map(|s| CteBody::Stmt(Box::new(s))),
+        _ => None,
+    })?;
+
+    Some(Cte {
+        name,
+        materialized,
+        body,
+        range: node.text_range(),
+    })
+}
+
+fn lower_select(node: &SyntaxNode) -> SelectStmt {
+    let mut with = None;
+    let mut distinct = false;
+    let mut projection = Vec::new();
+    let mut from = Vec::new();
+    let mut joins = Vec::new();
+    let mut selection = None;
+    let mut group_by = Vec::new();
+    let mut having = None;
+    let mut order_by = Vec::new();
+    let mut limit = None;
+    let mut offset = None;
+
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::WITH_CLAUSE => with = Some(lower_with(&child)),
+            SyntaxKind::SELECT_CLAUSE => {
+                distinct = non_trivia_tokens(&child)
+                    .iter()
+                    .any(|t| t.kind() == SyntaxKind::DISTINCT_KW);
+                for item in child.children() {
+                    if item.kind() == SyntaxKind::SELECT_ITEM {
+                        if let Some(si) = lower_select_item(&item) {
+                            projection.push(si);
+                        }
+                    }
+                }
+            }
+            SyntaxKind::FROM_CLAUSE => {
+                for src in child.children() {
+                    if let Some(tf) = lower_table_factor(&src) {
+                        from.push(tf);
+                    }
+                }
+            }
+            SyntaxKind::JOIN_CLAUSE => {
+                if let Some(j) = lower_join(&child) {
+                    joins.push(j);
+                }
+            }
+            SyntaxKind::WHERE_CLAUSE => {
+                selection = child.children().find_map(|c| lower_expr(&c));
+            }
+            SyntaxKind::GROUP_BY_CLAUSE => {
+                for expr_node in child.children() {
+                    if let Some(e) = lower_expr(&expr_node) {
+                        group_by.push(e);
+                    }
+                }
+            }
+            SyntaxKind::HAVING_CLAUSE => {
+                having = child.children().find_map(|c| lower_expr(&c));
+            }
+            SyntaxKind::ORDER_BY_CLAUSE => {
+                for item in child.children() {
+                    if item.kind() == SyntaxKind::ORDER_ITEM {
+                        if let Some(oi) = lower_order_item(&item) {
+                            order_by.push(oi);
+                        }
+                    }
+                }
+            }
+            SyntaxKind::LIMIT_CLAUSE => {
+                limit = child.children().find_map(|c| lower_expr(&c));
+            }
+            SyntaxKind::OFFSET_CLAUSE => {
+                offset = child.children().find_map(|c| lower_expr(&c));
+            }
+            _ => {}
+        }
+    }
+
+    if projection.is_empty() && !from.is_empty() {
+        // From-first without explicit SELECT implies SELECT *
+        projection.push(SelectItem::Star {
+            range: node.text_range(),
+        });
+    }
+
+    SelectStmt {
+        with,
+        distinct,
+        projection,
+        from,
+        joins,
+        selection,
+        group_by,
+        having,
+        order_by,
+        limit,
+        offset,
+        range: node.text_range(),
+    }
+}
+
+fn lower_select_item(node: &SyntaxNode) -> Option<SelectItem> {
+    for child in node.children() {
+        if child.kind() == SyntaxKind::STAR_EXPR {
+            return Some(SelectItem::Star {
+                range: node.text_range(),
+            });
+        }
+        if child.kind() == SyntaxKind::QUALIFIED_STAR_EXPR {
+            let toks = non_trivia_tokens(&child);
+            let table = toks.first().map(ident_text)?;
+            return Some(SelectItem::QualifiedStar {
+                table,
+                range: node.text_range(),
+            });
+        }
+    }
+
+    let expr = node.children().find_map(|c| lower_expr(&c))?;
+    let toks = non_trivia_tokens(node);
+    let alias = toks
+        .iter()
+        .rev()
+        .find(|t| t.kind().is_soft_ident())
+        .map(ident_text);
+
+    Some(SelectItem::Expr {
+        expr,
+        alias,
+        range: node.text_range(),
+    })
+}
+
+fn lower_table_alias(node: &SyntaxNode) -> Option<TableAlias> {
+    let toks = non_trivia_tokens(node);
+    let mut idents = toks
+        .into_iter()
+        .filter(|t| t.kind() != SyntaxKind::AS_KW && t.kind().is_soft_ident())
+        .map(|t| ident_text(&t));
+    let name = idents.next()?;
+    let columns: Vec<String> = idents.collect();
+    Some(TableAlias { name, columns })
+}
+
+fn lower_table_factor(node: &SyntaxNode) -> Option<TableFactor> {
+    let alias = node
+        .children()
+        .find(|c| c.kind() == SyntaxKind::TABLE_ALIAS)
+        .and_then(|c| lower_table_alias(&c));
+
+    match node.kind() {
+        SyntaxKind::TABLE_REF => {
+            let name = non_trivia_tokens(node).first().map(ident_text)?;
+            Some(TableFactor::Table {
+                name,
+                alias,
+                range: node.text_range(),
+            })
+        }
+        SyntaxKind::FN_CALL_TABLE => {
+            let call = node
+                .children()
+                .find(|c| c.kind() == SyntaxKind::CALL_EXPR)
+                .and_then(|c| lower_call(&c))?;
+            Some(TableFactor::FnCall {
+                call,
+                alias,
+                range: node.text_range(),
+            })
+        }
+        SyntaxKind::SUBQUERY_TABLE => {
+            let stmt = node.children().find_map(|c| lower_stmt(&c))?;
+            Some(TableFactor::Subquery {
+                stmt: Box::new(stmt),
+                alias,
+                range: node.text_range(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn lower_join(node: &SyntaxNode) -> Option<JoinClause> {
+    let toks = non_trivia_tokens(node);
+    let kind = if toks.iter().any(|t| t.kind() == SyntaxKind::LEFT_KW) {
+        JoinKind::Left
+    } else if toks.iter().any(|t| t.kind() == SyntaxKind::RIGHT_KW) {
+        JoinKind::Right
+    } else if toks.iter().any(|t| t.kind() == SyntaxKind::FULL_KW) {
+        JoinKind::Full
+    } else if toks.iter().any(|t| t.kind() == SyntaxKind::CROSS_KW) {
+        JoinKind::Cross
+    } else {
+        JoinKind::Inner
+    };
+
+    let mut table = None;
+    let mut on = None;
+    for child in node.children() {
+        if table.is_none() {
+            if let Some(tf) = lower_table_factor(&child) {
+                table = Some(tf);
+                continue;
+            }
+        }
+        if on.is_none() {
+            if let Some(e) = lower_expr(&child) {
+                on = Some(e);
+            }
+        }
+    }
+
+    Some(JoinClause {
+        kind,
+        table: table?,
+        on,
+        range: node.text_range(),
+    })
+}
+
+fn lower_order_item(node: &SyntaxNode) -> Option<OrderItem> {
+    let expr = node.children().find_map(|c| lower_expr(&c))?;
+    let toks = non_trivia_tokens(node);
+    let desc = if toks.iter().any(|t| t.kind() == SyntaxKind::DESC_KW) {
+        Some(true)
+    } else if toks.iter().any(|t| t.kind() == SyntaxKind::ASC_KW) {
+        Some(false)
+    } else {
+        None
+    };
+    let nulls_first = if toks.iter().any(|t| t.kind() == SyntaxKind::FIRST_KW) {
+        Some(true)
+    } else if toks.iter().any(|t| t.kind() == SyntaxKind::LAST_KW) {
+        Some(false)
+    } else {
+        None
+    };
+    Some(OrderItem {
+        expr,
+        desc,
+        nulls_first,
+    })
+}
+
+fn lower_update(node: &SyntaxNode) -> Option<UpdateStmt> {
+    let mut with = None;
+    let mut target = None;
+    let mut assignments = Vec::new();
+    let mut from = Vec::new();
+    let mut joins = Vec::new();
+    let mut selection = None;
+    let mut returning = Vec::new();
+
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::WITH_CLAUSE => with = Some(lower_with(&child)),
+            SyntaxKind::TABLE_REF | SyntaxKind::FN_CALL_TABLE | SyntaxKind::SUBQUERY_TABLE => {
+                if target.is_none() {
+                    target = lower_table_factor(&child);
+                }
+            }
+            SyntaxKind::SET_ITEM => {
+                let col = non_trivia_tokens(&child).first().map(ident_text);
+                let val = child.children().find_map(|c| lower_expr(&c));
+                if let (Some(c), Some(v)) = (col, val) {
+                    assignments.push((c, v));
+                }
+            }
+            SyntaxKind::FROM_CLAUSE => {
+                for src in child.children() {
+                    if let Some(tf) = lower_table_factor(&src) {
+                        from.push(tf);
+                    }
+                }
+            }
+            SyntaxKind::JOIN_CLAUSE => {
+                if let Some(j) = lower_join(&child) {
+                    joins.push(j);
+                }
+            }
+            SyntaxKind::WHERE_CLAUSE => {
+                selection = child.children().find_map(|c| lower_expr(&c));
+            }
+            SyntaxKind::RETURNING_CLAUSE => {
+                for item in child.children() {
+                    if item.kind() == SyntaxKind::SELECT_ITEM {
+                        if let Some(si) = lower_select_item(&item) {
+                            returning.push(si);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(UpdateStmt {
+        with,
+        target: target?,
+        assignments,
+        from,
+        joins,
+        selection,
+        returning,
+        range: node.text_range(),
+    })
+}
+
+fn lower_delete(node: &SyntaxNode) -> Option<DeleteStmt> {
+    let mut with = None;
+    let mut target = None;
+    let mut using = Vec::new();
+    let mut selection = None;
+    let mut returning = Vec::new();
+
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::WITH_CLAUSE => with = Some(lower_with(&child)),
+            SyntaxKind::TABLE_REF | SyntaxKind::FN_CALL_TABLE | SyntaxKind::SUBQUERY_TABLE => {
+                if target.is_none() {
+                    target = lower_table_factor(&child);
+                } else if let Some(tf) = lower_table_factor(&child) {
+                    using.push(tf);
+                }
+            }
+            SyntaxKind::WHERE_CLAUSE => {
+                selection = child.children().find_map(|c| lower_expr(&c));
+            }
+            SyntaxKind::RETURNING_CLAUSE => {
+                for item in child.children() {
+                    if item.kind() == SyntaxKind::SELECT_ITEM {
+                        if let Some(si) = lower_select_item(&item) {
+                            returning.push(si);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(DeleteStmt {
+        with,
+        target: target?,
+        using,
+        selection,
+        returning,
+        range: node.text_range(),
+    })
+}
+
+fn lower_insert(node: &SyntaxNode) -> Option<InsertStmt> {
+    let mut with = None;
+    let mut target = None;
+    let mut query = None;
+    let mut returning = Vec::new();
+
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::WITH_CLAUSE => with = Some(lower_with(&child)),
+            SyntaxKind::TABLE_REF => {
+                if target.is_none() {
+                    target = lower_table_factor(&child);
+                }
+            }
+            SyntaxKind::SELECT_STMT => {
+                query = lower_stmt(&child).map(Box::new);
+            }
+            SyntaxKind::RETURNING_CLAUSE => {
+                for item in child.children() {
+                    if item.kind() == SyntaxKind::SELECT_ITEM {
+                        if let Some(si) = lower_select_item(&item) {
+                            returning.push(si);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(InsertStmt {
+        with,
+        target: target?,
+        columns: Vec::new(),
+        values: Vec::new(),
+        query,
+        returning,
+        range: node.text_range(),
+    })
+}
+
+fn lower_call(node: &SyntaxNode) -> Option<CallExpr> {
+    let toks = non_trivia_tokens(node);
+    let name = toks.first().map(ident_text)?;
+    let distinct = toks.iter().any(|t| t.kind() == SyntaxKind::DISTINCT_KW);
+    let args = node.children().filter_map(|c| lower_expr(&c)).collect();
+    Some(CallExpr {
+        name,
+        distinct,
+        args,
+        range: node.text_range(),
+    })
+}
+
+pub fn lower_expr(node: &SyntaxNode) -> Option<Expr> {
+    let range = node.text_range();
+    match node.kind() {
+        SyntaxKind::LITERAL_EXPR => {
+            let tok = non_trivia_tokens(node).into_iter().next()?;
+            let value = match tok.kind() {
+                SyntaxKind::NUMBER => Literal::Number(tok.text().to_string()),
+                SyntaxKind::STRING => Literal::String(unquote_string(tok.text())),
+                SyntaxKind::TRUE_KW => Literal::Bool(true),
+                SyntaxKind::FALSE_KW => Literal::Bool(false),
+                SyntaxKind::NULL_KW => Literal::Null,
+                _ => return None,
+            };
+            Some(Expr::Literal { value, range })
+        }
+        SyntaxKind::TYPED_LITERAL_EXPR => {
+            let toks = non_trivia_tokens(node);
+            let type_sql = toks.first()?.text().to_string();
+            let value = unquote_string(toks.get(1)?.text());
+            Some(Expr::TypedLiteral {
+                type_sql,
+                value,
+                range,
+            })
+        }
+        SyntaxKind::INTERVAL_EXPR => {
+            let toks = non_trivia_tokens(node);
+            let value = toks
+                .iter()
+                .find(|t| t.kind() == SyntaxKind::STRING)
+                .map(|t| unquote_string(t.text()))?;
+            Some(Expr::Interval { value, range })
+        }
+        SyntaxKind::PARAM_EXPR => {
+            let tok = non_trivia_tokens(node).into_iter().next()?;
+            let raw = tok.text().trim_start_matches('$');
+            if let Ok(index) = raw.parse::<usize>() {
+                Some(Expr::BindParam { index, range })
+            } else {
+                Some(Expr::Param {
+                    name: raw.to_string(),
+                    range,
+                })
+            }
+        }
+        SyntaxKind::COLUMN_REF => {
+            let idents: Vec<String> = non_trivia_tokens(node)
+                .into_iter()
+                .filter(|t| t.kind() != SyntaxKind::DOT)
+                .map(|t| ident_text(&t))
+                .collect();
+            match idents.as_slice() {
+                [name] => Some(Expr::Column {
+                    table: None,
+                    name: name.clone(),
+                    range,
+                }),
+                [table, name] => Some(Expr::Column {
+                    table: Some(table.clone()),
+                    name: name.clone(),
+                    range,
+                }),
+                _ => None,
+            }
+        }
+        SyntaxKind::STAR_EXPR => Some(Expr::Star { range }),
+        SyntaxKind::PAREN_EXPR => {
+            let inner = node.children().find_map(|c| lower_expr(&c))?;
+            Some(Expr::Paren {
+                inner: Box::new(inner),
+                range,
+            })
+        }
+        SyntaxKind::UNARY_EXPR => {
+            let op = non_trivia_tokens(node).first()?.text().to_ascii_uppercase();
+            let expr = node.children().find_map(|c| lower_expr(&c))?;
+            Some(Expr::Unary {
+                op,
+                expr: Box::new(expr),
+                range,
+            })
+        }
+        SyntaxKind::BINARY_EXPR => {
+            let mut exprs = node.children().filter_map(|c| lower_expr(&c));
+            let left = exprs.next()?;
+            let right = exprs.next()?;
+            let op = non_trivia_tokens(node)
+                .into_iter()
+                .map(|t| t.text().to_ascii_uppercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+                range,
+            })
+        }
+        SyntaxKind::IS_NULL_EXPR => {
+            let expr = node.children().find_map(|c| lower_expr(&c))?;
+            let toks = non_trivia_tokens(node);
+            let negated = toks.iter().any(|t| t.kind() == SyntaxKind::NOT_KW);
+            let target = toks
+                .last()
+                .map(|t| t.text().to_ascii_uppercase())
+                .unwrap_or_else(|| "NULL".to_string());
+            Some(Expr::IsNull {
+                expr: Box::new(expr),
+                negated,
+                target,
+                range,
+            })
+        }
+        SyntaxKind::IN_EXPR => {
+            let mut exprs = node.children().filter_map(|c| lower_expr(&c));
+            let expr = exprs.next()?;
+            let list: Vec<Expr> = exprs.collect();
+            let negated = non_trivia_tokens(node)
+                .iter()
+                .any(|t| t.kind() == SyntaxKind::NOT_KW);
+            Some(Expr::InList {
+                expr: Box::new(expr),
+                negated,
+                list,
+                range,
+            })
+        }
+        SyntaxKind::CAST_EXPR => {
+            let expr = node.children().find_map(|c| lower_expr(&c))?;
+            let type_sql = node
+                .children()
+                .find(|c| c.kind() == SyntaxKind::TYPE_REF)
+                .map(|c| c.text().to_string().trim().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            Some(Expr::Cast {
+                expr: Box::new(expr),
+                type_sql,
+                range,
+            })
+        }
+        SyntaxKind::CALL_EXPR => lower_call(node).map(Expr::Call),
+        SyntaxKind::FILTER_EXPR => {
+            let mut exprs = node.children().filter_map(|c| lower_expr(&c));
+            let agg = exprs.next()?;
+            let where_expr = exprs.next()?;
+            Some(Expr::Filter {
+                agg: Box::new(agg),
+                where_expr: Box::new(where_expr),
+                range,
+            })
+        }
+        SyntaxKind::CASE_EXPR => {
+            let mut operand = None;
+            let mut whens = Vec::new();
+            let mut else_expr = None;
+            let mut seen_when = false;
+            for child in node.children() {
+                if child.kind() == SyntaxKind::WHEN_CLAUSE {
+                    seen_when = true;
+                    let mut parts = child.children().filter_map(|c| lower_expr(&c));
+                    if let (Some(cond), Some(then_e)) = (parts.next(), parts.next()) {
+                        whens.push((cond, then_e));
+                    }
+                } else if let Some(e) = lower_expr(&child) {
+                    if !seen_when {
+                        operand = Some(Box::new(e));
+                    } else {
+                        else_expr = Some(Box::new(e));
+                    }
+                }
+            }
+            Some(Expr::Case {
+                operand,
+                whens,
+                else_expr,
+                range,
+            })
+        }
+        SyntaxKind::SUBQUERY_EXPR => {
+            let stmt = node.children().find_map(|c| lower_stmt(&c))?;
+            Some(Expr::Subquery {
+                stmt: Box::new(stmt),
+                range,
+            })
+        }
+        _ => None,
+    }
+}

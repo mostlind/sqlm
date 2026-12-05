@@ -134,9 +134,11 @@ class SqlmodDialect(Postgres):
                 distinct: exp.Expr | None = (
                     self.expression(
                         exp.Distinct(
-                            on=self._parse_value(values=False)
-                            if self._match(TokenType.ON)
-                            else None
+                            on=(
+                                self._parse_value(values=False)
+                                if self._match(TokenType.ON)
+                                else None
+                            )
                         )
                     )
                     if matched_distinct

@@ -31,10 +31,12 @@
       ]
     },
     "imports": {
-      "match": "(?i)^\\s*(import)\\b([^;]*?)\\b(from)\\s+('(?:''|[^'])*'|\"(?:\"\"|[^\"])*\")\\s*(;)",
+      "match": "(?i)^\\s*(from)\\s+('(?:''|[^'])*'|\"(?:\"\"|[^\"])*\")\\s+(import)\\b([^;]*?)(;)",
       "captures": {
-        "1": { "name": "keyword.control.import.sqlm" },
-        "2": {
+        "1": { "name": "keyword.control.from.sqlm" },
+        "2": { "name": "string.quoted.single.sqlm" },
+        "3": { "name": "keyword.control.import.sqlm" },
+        "4": {
           "patterns": [
             {
               "name": "keyword.operator.as.sqlm",
@@ -50,8 +52,6 @@
             }
           ]
         },
-        "3": { "name": "keyword.control.from.sqlm" },
-        "4": { "name": "string.quoted.single.sqlm" },
         "5": { "name": "punctuation.terminator.statement.sqlm" }
       }
     },
