@@ -1470,13 +1470,26 @@ impl<'a> TypeChecker<'a> {
                 partition_by,
                 order_by,
                 frame,
-                ..
+                range,
             } => {
                 for p in partition_by {
                     self.infer_expr(p, module_path, scope, has_group_by)?;
                 }
                 for o in order_by {
                     self.infer_expr(&o.expr, module_path, scope, has_group_by)?;
+                }
+                if let Some(frame_sql) = frame {
+                    for tok in crate::lexer::lex(frame_sql) {
+                        if tok.kind == crate::syntax::SyntaxKind::PARAM {
+                            let name = tok.text.trim_start_matches('$');
+                            if !scope.params.contains_key(name) {
+                                return Err(vec![Diagnostic::error(
+                                    format!("Unknown parameter '${name}'"),
+                                    *range,
+                                )]);
+                            }
+                        }
+                    }
                 }
                 self.infer_window_expr(expr, module_path, scope, frame.is_some())
             }

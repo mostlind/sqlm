@@ -1015,6 +1015,89 @@ fn test_oracle_row_polymorphic_table_params() {
 }
 
 #[test]
+fn test_oracle_window_frame_param_substitution() {
+    let Some(pg) = PgHarness::start("window_frame_param") else {
+        return;
+    };
+
+    let schema_sql = r#"
+        CREATE TABLE entries (
+            id bigint PRIMARY KEY,
+            user_id text NOT NULL,
+            created_at timestamp NOT NULL,
+            sentiment_score double precision NOT NULL
+        );
+    "#;
+    pg.reset_with_schema(schema_sql);
+    pg.run_sql(
+        r#"
+        INSERT INTO entries (id, user_id, created_at, sentiment_score) VALUES
+            (1, 'u1', '2026-11-01 00:00:00', 2.0),
+            (2, 'u1', '2026-11-05 00:00:00', 4.0),
+            (3, 'u1', '2026-11-20 00:00:00', 10.0);
+        "#,
+    );
+
+    let dir = std::env::temp_dir().join(format!("sqlm_win_param_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema_path = dir.join("schema.sql");
+    std::fs::write(&schema_path, schema_sql).unwrap();
+
+    let file = dir.join("sentiment.sqlm");
+    std::fs::write(
+        &file,
+        r#"
+        export fn entries_by_user($id text) as (
+            from entries
+            where user_id = $id
+            select *
+        );
+
+        export fn rolling_average_sentiment($interval text) as (
+            from entries_by_user('u1') entry
+            select
+                created_at,
+                sentiment_score,
+                AVG(sentiment_score) OVER (
+                    ORDER BY created_at
+                    RANGE BETWEEN interval $interval PRECEDING AND CURRENT ROW
+                ) AS rolling_7d_avg
+        );
+
+        query seven_day_rolling_average_sentiment() as (
+            from rolling_average_sentiment('7 days')
+            order by created_at
+        );
+        "#,
+    )
+    .unwrap();
+
+    let schema = load_schema(&schema_path).unwrap();
+    let project = resolve_project(&[file.clone()], schema).unwrap();
+    let compiled = Compiler::new(&project)
+        .compile_definition(&file, "seven_day_rolling_average_sentiment")
+        .unwrap();
+
+    assert!(
+        compiled
+            .sql
+            .contains("RANGE BETWEEN interval '7 days' PRECEDING AND CURRENT ROW"),
+        "expected $interval to be substituted:\n{}",
+        compiled.sql
+    );
+    assert!(!compiled.sql.contains("$interval"), "{}", compiled.sql);
+
+    let rows = pg.query_rows(&format!("{};", compiled.sql));
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0][2].as_deref(), Some("2"));
+    assert_eq!(rows[1][2].as_deref(), Some("3")); // avg(2, 4) within 7 days
+    assert_eq!(rows[2][2].as_deref(), Some("10")); // >7 days later
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_oracle_unused_type_checker_smoke() {
     // Keep TypeChecker imported for future differential oracle checks
     let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();

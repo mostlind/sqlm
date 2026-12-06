@@ -359,11 +359,27 @@ fn substitute_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
                     nulls_first: o.nulls_first,
                 })
                 .collect(),
-            frame: frame.clone(),
+            frame: frame.as_deref().map(|f| substitute_window_frame(f, map)),
             range: *range,
         },
         _ => expr.clone(),
     }
+}
+
+fn substitute_window_frame(frame: &str, map: &HashMap<String, Expr>) -> String {
+    let tokens = crate::lexer::lex(frame);
+    let mut out = String::with_capacity(frame.len());
+    for tok in tokens {
+        if tok.kind == crate::syntax::SyntaxKind::PARAM {
+            let name = tok.text.trim_start_matches('$');
+            if let Some(replacement) = map.get(name) {
+                out.push_str(&format_expr(replacement));
+                continue;
+            }
+        }
+        out.push_str(tok.text);
+    }
+    out
 }
 
 fn substitute_select_item(item: &SelectItem, map: &HashMap<String, Expr>) -> SelectItem {
