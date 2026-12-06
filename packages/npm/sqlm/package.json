@@ -1,6 +1,6 @@
 {
   "name": "sqlm",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "description": "Modular Postgres SQL compiler, type-checker, code generator, and language server",
   "license": "MIT",
   "bin": {
@@ -13,10 +13,10 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@sqlm/darwin-arm64": "0.1.1",
-    "@sqlm/darwin-x64": "0.1.1",
-    "@sqlm/linux-x64-gnu": "0.1.1",
-    "@sqlm/linux-arm64-gnu": "0.1.1",
-    "@sqlm/win32-x64-msvc": "0.1.1"
+    "@sqlm/darwin-arm64": "0.1.3",
+    "@sqlm/darwin-x64": "0.1.3",
+    "@sqlm/linux-x64-gnu": "0.1.3",
+    "@sqlm/linux-arm64-gnu": "0.1.3",
+    "@sqlm/win32-x64-msvc": "0.1.3"
   }
 }
