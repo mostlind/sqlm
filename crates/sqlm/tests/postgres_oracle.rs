@@ -1054,19 +1054,24 @@ fn test_oracle_window_frame_param_substitution() {
             select *
         );
 
-        export fn rolling_average_sentiment($interval text) as (
+        export fn rolling_average_sentiment($interval interval) as (
             from entries_by_user('u1') entry
             select
                 created_at,
                 sentiment_score,
                 AVG(sentiment_score) OVER (
                     ORDER BY created_at
-                    RANGE BETWEEN interval $interval PRECEDING AND CURRENT ROW
+                    RANGE BETWEEN $interval PRECEDING AND CURRENT ROW
                 ) AS rolling_7d_avg
         );
 
         query seven_day_rolling_average_sentiment() as (
             from rolling_average_sentiment('7 days')
+            order by created_at
+        );
+
+        query custom_rolling_average_sentiment($win interval) as (
+            from rolling_average_sentiment($win)
             order by created_at
         );
         "#,
@@ -1082,8 +1087,8 @@ fn test_oracle_window_frame_param_substitution() {
     assert!(
         compiled
             .sql
-            .contains("RANGE BETWEEN interval '7 days' PRECEDING AND CURRENT ROW"),
-        "expected $interval to be substituted:\n{}",
+            .contains("RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW"),
+        "expected $interval to be substituted as INTERVAL '7 days':\n{}",
         compiled.sql
     );
     assert!(!compiled.sql.contains("$interval"), "{}", compiled.sql);
@@ -1093,6 +1098,73 @@ fn test_oracle_window_frame_param_substitution() {
     assert_eq!(rows[0][2].as_deref(), Some("2"));
     assert_eq!(rows[1][2].as_deref(), Some("3")); // avg(2, 4) within 7 days
     assert_eq!(rows[2][2].as_deref(), Some("10")); // >7 days later
+
+    // Also verify runtime `query($win interval)` compiles to `$1::interval` and runs in Postgres
+    let compiled_param = Compiler::new(&project)
+        .compile_definition(&file, "custom_rolling_average_sentiment")
+        .unwrap();
+    assert!(
+        compiled_param
+            .sql
+            .contains("RANGE BETWEEN $1::interval PRECEDING AND CURRENT ROW"),
+        "{}",
+        compiled_param.sql
+    );
+    let param_rows = pg.query_rows(&format!(
+        "PREPARE _roll AS {};\nEXECUTE _roll('7 days'::interval);\nDEALLOCATE _roll;",
+        compiled_param.sql
+    ));
+    assert_eq!(param_rows, rows);
+
+    // Also verify `export expr rolling_avg(...)` computing 7d & 30d in a single scan
+    let expr_file = dir.join("rolling_expr.sqlm");
+    std::fs::write(
+        &expr_file,
+        r#"
+        export fn entries_by_user($id text) as (
+            from entries
+            where user_id = $id
+        );
+
+        export expr rolling_avg(
+            $val double precision?,
+            $order_by timestamp?,
+            $interval interval
+        ) as (
+            AVG($val) OVER (
+                ORDER BY $order_by
+                RANGE BETWEEN $interval PRECEDING AND CURRENT ROW
+            )
+        );
+
+        query multi_window_sentiment() as (
+            from entries_by_user('u1')
+            select
+                created_at,
+                rolling_avg(sentiment_score, created_at, '7 days') as avg_7d,
+                rolling_avg(sentiment_score, created_at, '30 days') as avg_30d
+            order by created_at
+        );
+        "#,
+    )
+    .unwrap();
+    let expr_schema = load_schema(&schema_path).unwrap();
+    let expr_proj = resolve_project(&[expr_file.clone()], expr_schema).unwrap();
+    let expr_compiled = Compiler::new(&expr_proj)
+        .compile_definition(&expr_file, "multi_window_sentiment")
+        .unwrap();
+    let pg_cols = pg_describe_query_columns(&pg, &expr_compiled.sql);
+    assert_row_types_match_pg(
+        "multi_window_sentiment",
+        expr_compiled.signature.returns.as_ref().unwrap(),
+        &pg_cols,
+    );
+    let expr_rows = pg.query_rows(&format!("{};", expr_compiled.sql));
+    assert_eq!(expr_rows.len(), 3);
+    // Row 3 (Nov 20): 7d window only sees 10.0; 30d window sees (2 + 4 + 10) / 3 = 5.333...
+    assert_eq!(expr_rows[2][1].as_deref(), Some("10"));
+    let avg_30d: f64 = expr_rows[2][2].as_deref().unwrap().parse().unwrap();
+    assert!((avg_30d - (16.0 / 3.0)).abs() < 1e-6, "got {avg_30d}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

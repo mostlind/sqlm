@@ -98,15 +98,15 @@ fn test_completion_qualified_columns_params_and_tables() {
         );
     }
 
-    // 6. After `export ` at top level -> suggests `fn`
+    // 6. After `export ` at top level -> suggests `fn` and `expr`
     let exp_sql = "export ".to_string();
     let mut exp_overrides = HashMap::new();
     exp_overrides.insert(report.clone(), exp_sql.clone());
     let exp_analysis = Analysis::for_file(&report, None, &exp_overrides);
     let exp_items = exp_analysis.complete(&report, TextSize::from(exp_sql.len() as u32));
-    assert_eq!(exp_items.len(), 1);
-    assert_eq!(exp_items[0].label, "fn");
-    assert_eq!(exp_items[0].kind, CompletionKind::Keyword);
+    let exp_labels: Vec<&str> = exp_items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(exp_labels, vec!["fn", "expr"]);
+    assert!(exp_items.iter().all(|i| i.kind == CompletionKind::Keyword));
 
     // 7. After `from '../lib/orders.sqlm' ` -> suggests `import`
     let from_path_sql = "from '../lib/orders.sqlm' ".to_string();

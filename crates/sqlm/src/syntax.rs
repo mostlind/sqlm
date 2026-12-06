@@ -47,6 +47,7 @@ pub enum SyntaxKind {
     IMPORT_KW,
     EXPORT_KW,
     FN_KW,
+    EXPR_KW,
     QUERY_KW,
     MUT_KW,
 
@@ -219,6 +220,7 @@ impl SyntaxKind {
         Some(match upper.as_str() {
             "IMPORT" => SyntaxKind::IMPORT_KW,
             "EXPORT" => SyntaxKind::EXPORT_KW,
+            "EXPR" => SyntaxKind::EXPR_KW,
             "FN" => SyntaxKind::FN_KW,
             "QUERY" => SyntaxKind::QUERY_KW,
             "MUT" => SyntaxKind::MUT_KW,
@@ -313,6 +315,7 @@ impl SyntaxKind {
             self,
             SyntaxKind::IDENT
                 | SyntaxKind::QUOTED_IDENT
+                | SyntaxKind::EXPR_KW
                 | SyntaxKind::FN_KW
                 | SyntaxKind::QUERY_KW
                 | SyntaxKind::MUT_KW
@@ -333,6 +336,7 @@ impl SyntaxKind {
                 | SyntaxKind::ROW_KW
                 | SyntaxKind::CURRENT_KW
                 | SyntaxKind::EXTRACT_KW
+                | SyntaxKind::INTERVAL_KW
                 | SyntaxKind::UNBOUNDED_KW
                 | SyntaxKind::PRECEDING_KW
                 | SyntaxKind::FOLLOWING_KW

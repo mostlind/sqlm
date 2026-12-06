@@ -56,7 +56,7 @@
       }
     },
     "definitions": {
-      "begin": "(?i)\\b(?:(export)\\s+)?(fn|query|mut)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+      "begin": "(?i)\\b(?:(export)\\s+)?(fn|expr|query|mut)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
       "beginCaptures": {
         "1": { "name": "keyword.control.export.sqlm" },
         "2": { "name": "storage.type.function.sqlm" },

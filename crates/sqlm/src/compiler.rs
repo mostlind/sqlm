@@ -771,7 +771,7 @@ impl<'a> Compiler<'a> {
                 TextRange::default(),
             )]
         })?;
-        if def.kind == DefKind::Fn {
+        if matches!(def.kind, DefKind::Fn | DefKind::Expr) {
             return Err(vec![
                 Diagnostic::error(
                     format!(
@@ -927,7 +927,9 @@ impl<'a> Compiler<'a> {
                 scalar_map.insert(param.name.clone(), tf_to_expr(&expanded_tf));
                 table_map.insert(param.name.clone(), expanded_tf);
             } else {
-                scalar_map.insert(param.name.clone(), coerce_arg(arg, param));
+                let mut coerced = coerce_arg(arg, param);
+                self.expand_expr_in_place(&mut coerced, caller_module_path)?;
+                scalar_map.insert(param.name.clone(), coerced);
             }
         }
         let body = fn_def.body.as_ref().ok_or_else(|| {
@@ -1145,6 +1147,15 @@ impl<'a> Compiler<'a> {
         if let Stmt::SetOp(so) = stmt {
             self.rewrite_stmt(&mut so.left, module_path, lifted_map)?;
             self.rewrite_stmt(&mut so.right, module_path, lifted_map)?;
+            for o in &mut so.order_by {
+                self.expand_expr_in_place(&mut o.expr, module_path)?;
+            }
+            if let Some(e) = &mut so.limit {
+                self.expand_expr_in_place(e, module_path)?;
+            }
+            if let Some(e) = &mut so.offset {
+                self.expand_expr_in_place(e, module_path)?;
+            }
             return Ok(());
         }
         let with_opt = match stmt {
@@ -1184,6 +1195,35 @@ impl<'a> Compiler<'a> {
                 }
                 for j in &mut s.joins {
                     self.rewrite_tf(&mut j.table, module_path, lifted_map)?;
+                    if let Some(on) = &mut j.on {
+                        self.expand_expr_in_place(on, module_path)?;
+                    }
+                }
+                for e in &mut s.distinct_on {
+                    self.expand_expr_in_place(e, module_path)?;
+                }
+                for item in &mut s.projection {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        self.expand_expr_in_place(expr, module_path)?;
+                    }
+                }
+                if let Some(sel) = &mut s.selection {
+                    self.expand_expr_in_place(sel, module_path)?;
+                }
+                for g in &mut s.group_by {
+                    self.expand_expr_in_place(g, module_path)?;
+                }
+                if let Some(h) = &mut s.having {
+                    self.expand_expr_in_place(h, module_path)?;
+                }
+                for o in &mut s.order_by {
+                    self.expand_expr_in_place(&mut o.expr, module_path)?;
+                }
+                if let Some(e) = &mut s.limit {
+                    self.expand_expr_in_place(e, module_path)?;
+                }
+                if let Some(e) = &mut s.offset {
+                    self.expand_expr_in_place(e, module_path)?;
                 }
             }
             Stmt::Update(u) => {
@@ -1192,19 +1232,173 @@ impl<'a> Compiler<'a> {
                 }
                 for j in &mut u.joins {
                     self.rewrite_tf(&mut j.table, module_path, lifted_map)?;
+                    if let Some(on) = &mut j.on {
+                        self.expand_expr_in_place(on, module_path)?;
+                    }
+                }
+                for (_, val) in &mut u.assignments {
+                    self.expand_expr_in_place(val, module_path)?;
+                }
+                if let Some(sel) = &mut u.selection {
+                    self.expand_expr_in_place(sel, module_path)?;
+                }
+                for item in &mut u.returning {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        self.expand_expr_in_place(expr, module_path)?;
+                    }
                 }
             }
             Stmt::Delete(d) => {
                 for tf in &mut d.using {
                     self.rewrite_tf(tf, module_path, lifted_map)?;
                 }
+                if let Some(sel) = &mut d.selection {
+                    self.expand_expr_in_place(sel, module_path)?;
+                }
+                for item in &mut d.returning {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        self.expand_expr_in_place(expr, module_path)?;
+                    }
+                }
             }
             Stmt::Insert(i) => {
+                for row in &mut i.values {
+                    for e in row {
+                        self.expand_expr_in_place(e, module_path)?;
+                    }
+                }
                 if let Some(q) = &mut i.query {
                     self.rewrite_stmt(q, module_path, lifted_map)?;
                 }
+                for item in &mut i.returning {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        self.expand_expr_in_place(expr, module_path)?;
+                    }
+                }
             }
             Stmt::SetOp(_) => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn expand_expr_in_place(
+        &self,
+        expr: &mut Expr,
+        module_path: &Path,
+    ) -> Result<(), Vec<Diagnostic>> {
+        match expr {
+            Expr::Call(call) => {
+                for arg in &mut call.args {
+                    self.expand_expr_in_place(arg, module_path)?;
+                }
+                if let Some((target_path, def)) = self.project.get_fn(module_path, &call.name) {
+                    if def.kind == DefKind::Expr {
+                        let body = def.expr_body.as_ref().ok_or_else(|| {
+                            vec![Diagnostic::error(
+                                format!("Missing body in expr '{}'", def.name),
+                                def.range,
+                            )]
+                        })?;
+                        let mut scalar_map = HashMap::new();
+                        for (param, arg) in def.params.iter().zip(call.args.iter()) {
+                            scalar_map.insert(param.name.clone(), coerce_arg(arg, param));
+                        }
+                        let mut inlined = substitute_expr(body, &scalar_map);
+                        self.expand_expr_in_place(&mut inlined, target_path)?;
+                        if matches!(
+                            inlined,
+                            Expr::Binary { .. }
+                                | Expr::Unary { .. }
+                                | Expr::IsNull { .. }
+                                | Expr::Between { .. }
+                                | Expr::InList { .. }
+                        ) {
+                            let r = inlined.range();
+                            inlined = Expr::Paren {
+                                inner: Box::new(inlined),
+                                range: r,
+                            };
+                        }
+                        *expr = inlined;
+                    }
+                }
+            }
+            Expr::Paren { inner, .. }
+            | Expr::Unary { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Extract { expr: inner, .. } => {
+                self.expand_expr_in_place(inner, module_path)?;
+            }
+            Expr::Binary { left, right, .. } => {
+                self.expand_expr_in_place(left, module_path)?;
+                self.expand_expr_in_place(right, module_path)?;
+            }
+            Expr::InList {
+                expr: inner, list, ..
+            } => {
+                self.expand_expr_in_place(inner, module_path)?;
+                for item in list {
+                    self.expand_expr_in_place(item, module_path)?;
+                }
+            }
+            Expr::Between {
+                expr: inner,
+                low,
+                high,
+                ..
+            } => {
+                self.expand_expr_in_place(inner, module_path)?;
+                self.expand_expr_in_place(low, module_path)?;
+                self.expand_expr_in_place(high, module_path)?;
+            }
+            Expr::Filter {
+                agg, where_expr, ..
+            } => {
+                self.expand_expr_in_place(agg, module_path)?;
+                self.expand_expr_in_place(where_expr, module_path)?;
+            }
+            Expr::Over {
+                expr: inner,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                self.expand_expr_in_place(inner, module_path)?;
+                for p in partition_by {
+                    self.expand_expr_in_place(p, module_path)?;
+                }
+                for o in order_by {
+                    self.expand_expr_in_place(&mut o.expr, module_path)?;
+                }
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    self.expand_expr_in_place(op, module_path)?;
+                }
+                for (c, t) in whens {
+                    self.expand_expr_in_place(c, module_path)?;
+                    self.expand_expr_in_place(t, module_path)?;
+                }
+                if let Some(el) = else_expr {
+                    self.expand_expr_in_place(el, module_path)?;
+                }
+            }
+            Expr::Subquery { stmt, .. } | Expr::Exists { stmt, .. } => {
+                self.expand_statement(stmt, module_path)?;
+            }
+            Expr::Column { .. }
+            | Expr::Literal { .. }
+            | Expr::TypedLiteral { .. }
+            | Expr::Interval { .. }
+            | Expr::Param { .. }
+            | Expr::BindParam { .. }
+            | Expr::Star { .. } => {}
         }
         Ok(())
     }

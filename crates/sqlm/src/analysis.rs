@@ -935,12 +935,12 @@ impl Analysis {
             return target_mod
                 .definitions
                 .iter()
-                .filter(|d| d.kind == DefKind::Fn && d.exported)
+                .filter(|d| matches!(d.kind, DefKind::Fn | DefKind::Expr) && d.exported)
                 .map(|d| {
                     let detail = checker
                         .infer_definition(&canonical, &d.name)
                         .map(|s| s.format())
-                        .unwrap_or_else(|_| "export fn".to_string());
+                        .unwrap_or_else(|_| format!("export {}", d.kind.as_str()));
                     CompletionEntry {
                         label: d.name.clone(),
                         detail,
@@ -965,12 +965,12 @@ impl Analysis {
         target_mod
             .definitions
             .iter()
-            .filter(|d| d.kind == DefKind::Fn && d.exported)
+            .filter(|d| matches!(d.kind, DefKind::Fn | DefKind::Expr) && d.exported)
             .map(|d| {
                 let detail = checker
                     .infer_definition(&canonical, &d.name)
                     .map(|s| s.format())
-                    .unwrap_or_else(|_| "export fn".to_string());
+                    .unwrap_or_else(|_| format!("export {}", d.kind.as_str()));
                 CompletionEntry {
                     label: d.name.clone(),
                     detail,
@@ -1006,7 +1006,7 @@ impl Analysis {
 
         if parent.kind() == SyntaxKind::DEF_ITEM {
             if let Some(def) = module.get_def(name) {
-                if def.kind == DefKind::Fn {
+                if matches!(def.kind, DefKind::Fn | DefKind::Expr) {
                     return Some(SymbolKind::Fn {
                         target_path: canonical.to_path_buf(),
                         fn_name: def.name.clone(),
@@ -1287,10 +1287,12 @@ fn def_item_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
     if toks.get(idx).is_some_and(|t| t.kind() == SyntaxKind::EXPORT_KW) {
         idx += 1;
     }
-    if toks
-        .get(idx)
-        .is_some_and(|t| matches!(t.kind(), SyntaxKind::FN_KW | SyntaxKind::QUERY_KW | SyntaxKind::MUT_KW))
-    {
+    if toks.get(idx).is_some_and(|t| {
+        matches!(
+            t.kind(),
+            SyntaxKind::FN_KW | SyntaxKind::EXPR_KW | SyntaxKind::QUERY_KW | SyntaxKind::MUT_KW
+        )
+    }) {
         toks.get(idx + 1).cloned()
     } else {
         None
@@ -1403,18 +1405,27 @@ fn top_level_keyword_completions(prefix: &str) -> Vec<CompletionEntry> {
     let prev_word = trimmed[word_start..].to_ascii_lowercase();
 
     if prev_word == "export" {
-        return vec![CompletionEntry {
-            label: "fn".to_string(),
-            detail: "exported reusable SQL function".to_string(),
-            kind: CompletionKind::Keyword,
-        }];
+        return vec![
+            CompletionEntry {
+                label: "fn".to_string(),
+                detail: "exported reusable SQL table function".to_string(),
+                kind: CompletionKind::Keyword,
+            },
+            CompletionEntry {
+                label: "expr".to_string(),
+                detail: "exported reusable SQL scalar/window expression".to_string(),
+                kind: CompletionKind::Keyword,
+            },
+        ];
     }
 
     let keywords = [
-        ("from", "from '<path>' import ... — import functions from another .sqlm module"),
-        ("export", "export a reusable SQL function"),
-        ("export fn", "exported reusable SQL function"),
-        ("fn", "private reusable SQL function"),
+        ("from", "from '<path>' import ... — import functions/expressions from another .sqlm module"),
+        ("export", "export a reusable SQL fn or expr"),
+        ("export fn", "exported reusable SQL table function"),
+        ("export expr", "exported reusable SQL scalar/window expression"),
+        ("fn", "private reusable SQL table function"),
+        ("expr", "private reusable SQL scalar/window expression"),
         ("query", "read-only entry point for build and codegen"),
         ("mut", "data-modifying entry point for build and codegen"),
     ];

@@ -501,6 +501,167 @@ fn test_row_polymorphic_table_params_and_implicit_select_star() {
 }
 
 #[test]
+fn test_export_expr_inlining_types_and_diagnostics() {
+    let dir = std::env::temp_dir().join(format!("sqlm_expr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema_path = dir.join("schema.sql");
+    std::fs::write(
+        &schema_path,
+        r#"
+        create table entries (
+            id bigint primary key,
+            user_id text not null,
+            created_at timestamp not null,
+            sentiment_score double precision,
+            weight integer not null
+        );
+        "#,
+    )
+    .unwrap();
+    let schema = load_schema(&schema_path).unwrap();
+
+    let exprs = dir.join("exprs.sqlm");
+    std::fs::write(
+        &exprs,
+        r#"
+        -- Computes a rolling average over a time interval.
+        export expr rolling_avg(
+            $val double precision?,
+            $order_by timestamp?,
+            $interval interval
+        ) as (
+            AVG($val) OVER (
+                ORDER BY $order_by
+                RANGE BETWEEN $interval PRECEDING AND CURRENT ROW
+            )
+        );
+
+        export expr add_two($a integer?, $b integer?) as (
+            $a + $b
+        );
+
+        export expr non_null_double($x integer) as (
+            $x * 2
+        );
+        "#,
+    )
+    .unwrap();
+
+    let queries = dir.join("queries.sqlm");
+    std::fs::write(
+        &queries,
+        r#"
+        from './exprs.sqlm' import rolling_avg, add_two, non_null_double;
+
+        query sentiment_report() as (
+            from entries
+            select
+                created_at,
+                rolling_avg(sentiment_score, created_at, '7 days') as avg_7d,
+                rolling_avg(sentiment_score, created_at, '30 days') as avg_30d,
+                add_two(weight, 1) * 3 as scaled_weight,
+                non_null_double(weight) as doubled
+        );
+        "#,
+    )
+    .unwrap();
+
+    let proj = resolve_project(&[queries.clone()], schema.clone()).unwrap();
+    let mut tc = TypeChecker::new(&proj);
+
+    // 1. Definition-level expr signature
+    let expr_sig = tc.infer_definition(&exprs, "rolling_avg").unwrap();
+    assert_eq!(
+        expr_sig.format(),
+        "rolling_avg($val double precision?, $order_by timestamp?, $interval interval) → double precision?"
+    );
+
+    // 2. Call-site nullability preserved (`add_two(weight, 1)` is non-null because both args are non-null!)
+    let q_sig = tc.infer_definition(&queries, "sentiment_report").unwrap();
+    assert_eq!(
+        q_sig.format(),
+        "sentiment_report() → {created_at timestamp!, avg_7d double precision?, avg_30d double precision?, scaled_weight integer!, doubled integer!}"
+    );
+
+    // 3. Compilation inlines window expressions cleanly & parenthesizes binary exprs for precedence
+    let compiled = Compiler::new(&proj)
+        .compile_definition(&queries, "sentiment_report")
+        .unwrap();
+    assert!(
+        compiled.sql.contains(
+            "AVG(sentiment_score) OVER (ORDER BY created_at RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW) AS avg_7d"
+        ),
+        "{}",
+        compiled.sql
+    );
+    assert!(
+        compiled.sql.contains(
+            "AVG(sentiment_score) OVER (ORDER BY created_at RANGE BETWEEN INTERVAL '30 days' PRECEDING AND CURRENT ROW) AS avg_30d"
+        ),
+        "{}",
+        compiled.sql
+    );
+    assert!(
+        compiled.sql.contains("(weight + 1) * 3 AS scaled_weight"),
+        "{}",
+        compiled.sql
+    );
+
+    // 4. Error: using an expr in FROM position
+    let bad_from = dir.join("bad_from.sqlm");
+    std::fs::write(
+        &bad_from,
+        "from './exprs.sqlm' import add_two;\nquery q() as (from add_two(1, 2));\n",
+    )
+    .unwrap();
+    let bf_proj = resolve_project(&[bad_from.clone()], schema.clone()).unwrap();
+    let bf_err = TypeChecker::new(&bf_proj)
+        .infer_definition(&bad_from, "q")
+        .unwrap_err();
+    assert!(
+        bf_err
+            .iter()
+            .any(|d| d.message.contains("is an 'expr', not a table 'fn'")),
+        "{bf_err:?}"
+    );
+
+    // 5. Error: calling a table fn in expression position
+    let bad_scalar = dir.join("bad_scalar.sqlm");
+    std::fs::write(
+        &bad_scalar,
+        "fn all_entries() as (from entries select id);\nquery q() as (from entries select all_entries() as x);\n",
+    )
+    .unwrap();
+    let bs_proj = resolve_project(&[bad_scalar.clone()], schema.clone()).unwrap();
+    let bs_err = TypeChecker::new(&bs_proj)
+        .infer_definition(&bad_scalar, "q")
+        .unwrap_err();
+    assert!(
+        bs_err
+            .iter()
+            .any(|d| d.message.contains("is a table 'fn', not a scalar 'expr'")),
+        "{bs_err:?}"
+    );
+
+    // 6. Hover & signature help on an imported `expr` call
+    let canonical_q = queries.canonicalize().unwrap();
+    let q_src = std::fs::read_to_string(&canonical_q).unwrap();
+    let analysis = sqlm::Analysis::for_file(&canonical_q, Some(&schema_path), &std::collections::HashMap::new());
+    let call_off = q_src.find("rolling_avg(sentiment_score").unwrap() as u32;
+    let hover = analysis.hover(&canonical_q, rowan::TextSize::from(call_off)).unwrap();
+    assert!(hover.contents.contains("rolling_avg("), "{}", hover.contents);
+    assert!(
+        hover.doc.as_deref().unwrap_or("").contains("rolling average"),
+        "{:?}",
+        hover.doc
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_lossless_cst_and_half_typed_recovery() {
     // 1. Every fixture file round-trips losslessly through the rowan CST
     for rel in [

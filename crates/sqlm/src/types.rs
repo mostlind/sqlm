@@ -239,6 +239,7 @@ pub struct Signature {
     pub name: String,
     pub params: Vec<Param>,
     pub returns: Option<RowType>,
+    pub returns_value: Option<ValueType>,
 }
 
 impl Signature {
@@ -249,9 +250,10 @@ impl Signature {
             .map(format_param)
             .collect::<Vec<_>>()
             .join(", ");
-        let ret = match &self.returns {
-            Some(row) => row.format(),
-            None => "void".to_string(),
+        let ret = match (&self.returns, &self.returns_value) {
+            (Some(row), _) => row.format(),
+            (None, Some(vt)) => vt.format(),
+            (None, None) => "void".to_string(),
         };
         format!("{}({}) → {}", self.name, params, ret)
     }
@@ -550,6 +552,23 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let scope = Scope::new(param_env, table_env);
+        if def.kind == DefKind::Expr {
+            let expr = def.expr_body.as_ref().ok_or_else(|| {
+                vec![Diagnostic::error(
+                    format!("Missing body in expr '{}'", def.name),
+                    def.range,
+                )]
+            })?;
+            let vt = self.infer_expr(expr, module_path, &scope, false)?;
+            return Ok(Signature {
+                kind: def.kind,
+                name: def.name.clone(),
+                params: def.params.clone(),
+                returns: None,
+                returns_value: Some(vt),
+            });
+        }
+
         let stmt = def.body.as_ref().ok_or_else(|| {
             vec![Diagnostic::error(
                 format!("Missing body in {} '{}'", def.kind.as_str(), def.name),
@@ -570,6 +589,7 @@ impl<'a> TypeChecker<'a> {
             name: def.name.clone(),
             params: def.params.clone(),
             returns,
+            returns_value: None,
         })
     }
 
@@ -719,6 +739,15 @@ impl<'a> TypeChecker<'a> {
         scope: &Scope<'_>,
     ) -> Result<(String, RowType), Vec<Diagnostic>> {
         if let Some((target_path, target_def)) = self.project.get_fn(module_path, &call.name) {
+            if target_def.kind == DefKind::Expr {
+                return Err(vec![Diagnostic::error(
+                    format!(
+                        "'{}' is an 'expr', not a table 'fn', and cannot be used in FROM/JOIN",
+                        target_def.name
+                    ),
+                    call.range,
+                )]);
+            }
             let target_path = target_path.clone();
             let target_def = target_def.clone();
             let target_name = target_def.name.clone();
@@ -1596,6 +1625,93 @@ impl<'a> TypeChecker<'a> {
         has_group_by: bool,
         has_filter: bool,
     ) -> Result<ValueType, Vec<Diagnostic>> {
+        if let Some((target_path, target_def)) = self.project.get_fn(module_path, &call.name) {
+            if target_def.kind == DefKind::Fn {
+                return Err(vec![Diagnostic::error(
+                    format!(
+                        "'{}' is a table 'fn', not a scalar 'expr', and cannot be called in expression position",
+                        target_def.name
+                    ),
+                    call.range,
+                )]);
+            }
+            if target_def.kind == DefKind::Expr {
+                let target_path = target_path.clone();
+                let target_def = target_def.clone();
+                let sig = self.infer_definition(&target_path, &target_def.name)?;
+
+                if call.args.len() != sig.params.len() {
+                    return Err(vec![Diagnostic::error(
+                        format!(
+                            "Expression '{}' expects {} argument(s), got {}",
+                            sig.name,
+                            sig.params.len(),
+                            call.args.len()
+                        ),
+                        call.range,
+                    )]);
+                }
+
+                let mut errors = Vec::new();
+                let mut concrete_param_env = HashMap::new();
+                for (arg, param) in call.args.iter().zip(sig.params.iter()) {
+                    match self.infer_expr(arg, module_path, scope, has_group_by) {
+                        Ok(arg_type) => {
+                            let is_str_lit = matches!(
+                                arg,
+                                Expr::Literal {
+                                    value: Literal::String(_),
+                                    ..
+                                }
+                            );
+                            if !types_compatible(&arg_type.pg_type, &param.type_sql, is_str_lit) {
+                                errors.push(Diagnostic::error(
+                                    format!(
+                                        "Argument for '${}' of '{}' has type '{}', expected '{}'",
+                                        param.name,
+                                        sig.name,
+                                        arg_type.pg_type,
+                                        normalize_pg_type(&param.type_sql)
+                                    ),
+                                    arg.range(),
+                                ));
+                            }
+                            if arg_type.nullable && !param.nullable {
+                                errors.push(Diagnostic::error(
+                                    format!(
+                                        "Nullable argument passed to non-null parameter '${}' of '{}'",
+                                        param.name, sig.name
+                                    ),
+                                    arg.range(),
+                                ));
+                            }
+                            concrete_param_env.insert(
+                                param.name.clone(),
+                                ValueType {
+                                    pg_type: normalize_pg_type(&param.type_sql),
+                                    nullable: arg_type.nullable,
+                                },
+                            );
+                        }
+                        Err(mut diags) => errors.append(&mut diags),
+                    }
+                }
+                if !errors.is_empty() {
+                    return Err(errors);
+                }
+
+                // Instantiate the expr body with concrete argument nullability
+                if let Some(ref expr_body) = target_def.expr_body {
+                    let inst_scope = Scope::new(concrete_param_env, HashMap::new());
+                    return self.infer_expr(expr_body, &target_path, &inst_scope, has_group_by);
+                }
+                return Ok(sig.returns_value.unwrap_or(ValueType {
+                    pg_type: "unknown".to_string(),
+                    nullable: true,
+                }));
+            }
+        }
+
         let lower = call.name.to_ascii_lowercase();
         match lower.as_str() {
             "count" => {

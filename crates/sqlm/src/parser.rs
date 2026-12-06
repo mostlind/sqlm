@@ -179,6 +179,7 @@ impl<'a> Parser<'a> {
                 SyntaxKind::FROM_KW
                     | SyntaxKind::EXPORT_KW
                     | SyntaxKind::FN_KW
+                    | SyntaxKind::EXPR_KW
                     | SyntaxKind::QUERY_KW
                     | SyntaxKind::MUT_KW
             )
@@ -204,6 +205,7 @@ impl<'a> Parser<'a> {
                 Some(
                     SyntaxKind::EXPORT_KW
                     | SyntaxKind::FN_KW
+                    | SyntaxKind::EXPR_KW
                     | SyntaxKind::QUERY_KW
                     | SyntaxKind::MUT_KW,
                 ) => {
@@ -214,7 +216,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
                 _ => {
-                    self.bump_error("Expected 'from', 'export', 'fn', 'query', or 'mut'");
+                    self.bump_error("Expected 'from', 'export', 'fn', 'expr', 'query', or 'mut'");
                 }
             }
         }
@@ -257,20 +259,28 @@ impl<'a> Parser<'a> {
         self.builder.start_node(SyntaxKind::DEF_ITEM.into());
 
         let has_export = self.eat(SyntaxKind::EXPORT_KW);
-        match self.current() {
-            Some(SyntaxKind::FN_KW) => self.bump(),
+        let is_expr = match self.current() {
+            Some(SyntaxKind::FN_KW) => {
+                self.bump();
+                false
+            }
+            Some(SyntaxKind::EXPR_KW) => {
+                self.bump();
+                true
+            }
             Some(SyntaxKind::QUERY_KW | SyntaxKind::MUT_KW) => {
                 if has_export {
-                    self.error("'export' is only valid on 'fn'");
+                    self.error("'export' is only valid on 'fn' or 'expr'");
                 }
                 self.bump();
+                false
             }
             _ => {
-                self.error("Expected 'fn', 'query', or 'mut'");
+                self.error("Expected 'fn', 'expr', 'query', or 'mut'");
                 self.builder.finish_node();
                 return;
             }
-        }
+        };
 
         self.expect_ident("definition name");
         self.parse_param_list();
@@ -278,7 +288,13 @@ impl<'a> Parser<'a> {
 
         if self.expect(SyntaxKind::L_PAREN, "'('") {
             if !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
-                self.parse_stmt();
+                if is_expr {
+                    self.parse_expr();
+                } else {
+                    self.parse_stmt();
+                }
+            } else if is_expr {
+                self.error("Expected SQL expression in expr body");
             } else {
                 self.error("Expected SQL statement in definition body");
             }
@@ -1255,7 +1271,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.builder.finish_node();
             }
-            Some(SyntaxKind::INTERVAL_KW) => {
+            Some(SyntaxKind::INTERVAL_KW) if self.peek() == Some(SyntaxKind::STRING) => {
                 self.builder.start_node(SyntaxKind::INTERVAL_EXPR.into());
                 self.bump(); // interval
                 self.expect(SyntaxKind::STRING, "interval string literal");

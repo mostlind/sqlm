@@ -213,8 +213,8 @@ pub fn resolve_project_with_overrides(
         let mut env: HashMap<String, ResolvedFn> = HashMap::new();
 
         for def in &module.definitions {
-            if def.kind == DefKind::Fn {
-                if schema.tables.contains_key(&def.name) {
+            if matches!(def.kind, DefKind::Fn | DefKind::Expr) {
+                if def.kind == DefKind::Fn && schema.tables.contains_key(&def.name) {
                     errors.push(
                         Diagnostic::error(
                             format!("fn '{}' collides with schema table '{}'", def.name, def.name),
@@ -257,10 +257,13 @@ pub fn resolve_project_with_overrides(
                         continue;
                     }
                 };
-                if target_def.kind != DefKind::Fn || !target_def.exported {
+                if !matches!(target_def.kind, DefKind::Fn | DefKind::Expr) || !target_def.exported {
                     errors.push(
                         Diagnostic::error(
-                            format!("'{}' is not an exported fn in '{}'", item.name, imp.source),
+                            format!(
+                                "'{}' is not an exported fn or expr in '{}'",
+                                item.name, imp.source
+                            ),
                             item.range,
                         )
                         .with_path(mod_path.clone()),
@@ -268,7 +271,7 @@ pub fn resolve_project_with_overrides(
                     continue;
                 }
                 let local = item.local_name().to_string();
-                if schema.tables.contains_key(&local) {
+                if target_def.kind == DefKind::Fn && schema.tables.contains_key(&local) {
                     errors.push(
                         Diagnostic::error(
                             format!(

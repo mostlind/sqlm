@@ -42,6 +42,7 @@ impl ImportItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefKind {
     Fn,
+    Expr,
     Query,
     Mut,
 }
@@ -50,6 +51,7 @@ impl DefKind {
     pub fn as_str(self) -> &'static str {
         match self {
             DefKind::Fn => "fn",
+            DefKind::Expr => "expr",
             DefKind::Query => "query",
             DefKind::Mut => "mut",
         }
@@ -92,6 +94,7 @@ pub struct Definition {
     pub name: String,
     pub params: Vec<Param>,
     pub body: Option<Stmt>,
+    pub expr_body: Option<Expr>,
     pub doc: Option<String>,
     pub range: TextRange,
 }
@@ -530,6 +533,7 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
     }
     let kind = match toks.get(idx).map(|t| t.kind()) {
         Some(SyntaxKind::FN_KW) => DefKind::Fn,
+        Some(SyntaxKind::EXPR_KW) => DefKind::Expr,
         Some(SyntaxKind::QUERY_KW) => DefKind::Query,
         Some(SyntaxKind::MUT_KW) => DefKind::Mut,
         _ => return None,
@@ -539,6 +543,7 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
 
     let mut params = Vec::new();
     let mut body = None;
+    let mut expr_body = None;
 
     for child in node.children() {
         match child.kind() {
@@ -557,6 +562,9 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
             | SyntaxKind::DELETE_STMT
             | SyntaxKind::INSERT_STMT => {
                 body = lower_stmt(&child);
+            }
+            _ if kind == DefKind::Expr && expr_body.is_none() => {
+                expr_body = lower_expr(&child);
             }
             _ => {}
         }
@@ -619,6 +627,7 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
         name,
         params,
         body,
+        expr_body,
         doc: extract_leading_doc(node),
         range: node.text_range(),
     })
