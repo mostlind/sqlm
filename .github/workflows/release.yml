@@ -21,7 +21,7 @@ jobs:
             vsce_target: darwin-arm64
             bin_name: sqlm
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-14
             npm_pkg: darwin-x64
             vsce_target: darwin-x64
             bin_name: sqlm
@@ -62,7 +62,7 @@ jobs:
           name: bin-${{ matrix.npm_pkg }}
           path: artifacts/${{ matrix.npm_pkg }}
 
-  publish-pypi:
+  build-wheels:
     needs: build-binaries
     strategy:
       fail-fast: false
@@ -70,10 +70,14 @@ jobs:
         include:
           - os: macos-14
             target: aarch64-apple-darwin
-          - os: macos-13
+          - os: macos-14
             target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            manylinux: auto
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: auto
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
@@ -86,13 +90,33 @@ jobs:
         with:
           working-directory: packages/pypi
           target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'off' }}
           args: --release --out dist
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.target }}
           path: packages/pypi/dist
 
-  publish-vscode:
+  publish-pypi:
+    needs: build-wheels
+    runs-on: ubuntu-latest
+    environment:
+      name: publish
+      url: https://pypi.org/p/sqlm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist-wheels
+          merge-multiple: true
+      - name: Publish wheels to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels/
+
+  package-vscode:
     needs: build-binaries
     strategy:
       fail-fast: false
@@ -134,3 +158,40 @@ jobs:
         with:
           name: vsix-${{ matrix.vsce_target }}
           path: editors/vscode/*.vsix
+
+  publish-vscode:
+    needs: package-vscode
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vsix-*
+          path: dist-vsix
+          merge-multiple: true
+      - name: Publish platform VSIXs to VS Code Marketplace via OIDC
+        run: npx @vscode/vsce publish --oidc --packagePath dist-vsix/*.vsix
+
+  github-release:
+    needs: [build-binaries, build-wheels, package-vscode]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+      - name: Collect release files
+        run: |
+          mkdir -p dist-release
+          find release-artifacts -type f \( -name '*.vsix' -o -name '*.whl' \) -exec cp {} dist-release/ \;
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*
+          generate_release_notes: true

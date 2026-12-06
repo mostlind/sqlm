@@ -3,7 +3,12 @@
   "displayName": "sqlm (Modular SQL)",
   "description": "Syntax highlighting and language server for .sqlm modular SQL files",
   "version": "0.1.0",
-  "publisher": "sqlm",
+  "publisher": "somethingsomething",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mostlind/sqlm.git"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },

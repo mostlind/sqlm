@@ -9,6 +9,10 @@ description = "Modular Postgres SQL compiler, type-checker, code generator, and 
 requires-python = ">=3.11"
 license = { text = "MIT" }
 
+[project.urls]
+Homepage = "https://github.com/mostlind/sqlm"
+Repository = "https://github.com/mostlind/sqlm"
+
 [tool.maturin]
 bindings = "bin"
 manifest-path = "../../crates/sqlm/Cargo.toml"
