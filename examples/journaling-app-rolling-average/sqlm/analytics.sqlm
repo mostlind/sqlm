@@ -1,0 +1,11 @@
+-- Rolling average of $val over a time-based window ordered by $order_by.
+export expr rolling_avg(
+    $val double precision?,
+    $order_by timestamp?,
+    $interval interval
+) as (
+    AVG($val) OVER (
+        ORDER BY $order_by
+        RANGE BETWEEN $interval PRECEDING AND CURRENT ROW
+    )
+);

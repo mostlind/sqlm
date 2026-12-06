@@ -1,0 +1,10 @@
+from './filters.sqlm' import exclude_soft_deleted;
+from './user.sqlm' import get_user;
+
+-- All non-deleted journal entries belonging to an active user.
+export fn entries_by_user($id text) as (
+    from get_user($id) u
+    join exclude_soft_deleted(entries) e
+      on u.id = e.user_id
+    select e.*
+);

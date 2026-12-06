@@ -417,6 +417,42 @@ fn test_lsp_v2_stdio_end_to_end() {
     assert!(labels.contains(&"id"), "{labels:?}");
     assert!(labels.contains(&"plan"), "{labels:?}");
 
+    // 6b. didChange with `$` param trigger -> textEdit replaces the `$` (no double `$$`)
+    let param_doc = "query q($user_id text) as (\n  from users where id = $\n);\n";
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": report_uri, "version": 3 },
+                "contentChanges": [{ "text": param_doc }]
+            }
+        }),
+    );
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": report_uri },
+                "position": { "line": 1, "character": 25 }
+            }
+        }),
+    );
+    let pcomp_resp = wait_for_response(&mut stdout, 7);
+    let pitems = pcomp_resp["result"].as_array().unwrap();
+    let user_id_item = pitems
+        .iter()
+        .find(|i| i["label"] == "$user_id")
+        .expect("$user_id completion");
+    assert_eq!(user_id_item["textEdit"]["newText"], "$user_id");
+    assert_eq!(user_id_item["textEdit"]["range"]["start"]["line"], 1);
+    assert_eq!(user_id_item["textEdit"]["range"]["start"]["character"], 24);
+    assert_eq!(user_id_item["textEdit"]["range"]["end"]["character"], 25);
+
     // 7. shutdown & exit
     send_msg(
         &mut stdin,

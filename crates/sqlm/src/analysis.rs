@@ -224,11 +224,27 @@ impl Analysis {
         let module = self.project.modules.get(&canonical)?;
         let parsed = parse_sqlm(&module.source);
         let token = token_at(&parsed.syntax, offset)?;
+        let parent = token.parent()?;
+
+        // 0. Parameter reference or declaration: `$user_id`, `$rows`
+        if token.kind() == SyntaxKind::PARAM {
+            let param_name = token.text().trim_start_matches('$');
+            if let Some(def) = enclosing_def(module, offset) {
+                if let Some(p) = def.params.iter().find(|p| p.name == param_name) {
+                    return Some(HoverInfo {
+                        range: token.text_range(),
+                        contents: format!("param {}", crate::types::format_param(p)),
+                        doc: None,
+                    });
+                }
+            }
+            return None;
+        }
+
         if !token.kind().is_soft_ident() {
             return None;
         }
         let name = token.text().trim_matches('"');
-        let parent = token.parent()?;
         let mut checker = TypeChecker::new(&self.project);
 
         // 1. Definition name: `fn foo`, `query bar`, `mut baz`
@@ -271,7 +287,7 @@ impl Analysis {
             }
         }
 
-        // 4. Schema table reference: `from users`, `update users`
+        // 4. Schema table or CTE reference: `from users`, `from my_cte`
         if parent.kind() == SyntaxKind::TABLE_REF {
             if let Some(tbl) = self.project.schema.tables.get(name) {
                 let row = RowType::new(
@@ -289,6 +305,112 @@ impl Analysis {
                     contents: format!("table {} → {}", tbl.name, row.format()),
                     doc: None,
                 });
+            }
+            let relations = self.relations_in_scope(&canonical, &parsed.syntax, offset);
+            if let Some((_, row)) = relations.iter().find(|(a, _)| a == name) {
+                return Some(HoverInfo {
+                    range: token.text_range(),
+                    contents: format!("cte {name} → {}", row.format()),
+                    doc: None,
+                });
+            }
+        }
+
+        // 5. Table alias declaration: `from get_user($id) u`
+        if parent.kind() == SyntaxKind::TABLE_ALIAS {
+            let relations = self.relations_in_scope(&canonical, &parsed.syntax, offset);
+            if let Some((_, row)) = relations.iter().find(|(a, _)| a == name) {
+                return Some(HoverInfo {
+                    range: token.text_range(),
+                    contents: format!("alias {name} → {}", row.format()),
+                    doc: None,
+                });
+            }
+        }
+
+        // 6. Column reference (qualified `u.email` or unqualified `created_at`)
+        if parent.kind() == SyntaxKind::COLUMN_REF {
+            let relations = self.relations_in_scope(&canonical, &parsed.syntax, offset);
+            let toks = non_trivia_tokens(&parent);
+            if toks.len() >= 3 && toks[1].kind() == SyntaxKind::DOT {
+                let qual = toks[0].text().trim_matches('"');
+                let col_name = toks[2].text().trim_matches('"');
+                if token.text_range() == toks[0].text_range() {
+                    if let Some((_, row)) = relations.iter().find(|(a, _)| a == qual) {
+                        return Some(HoverInfo {
+                            range: token.text_range(),
+                            contents: format!("{qual} → {}", row.format()),
+                            doc: None,
+                        });
+                    }
+                } else if token.text_range() == toks[2].text_range() {
+                    if let Some((_, row)) = relations.iter().find(|(a, _)| a == qual) {
+                        if let Some(col) = row.get(col_name) {
+                            return Some(HoverInfo {
+                                range: token.text_range(),
+                                contents: format!(
+                                    "(column) {qual}.{}: {}",
+                                    col.name,
+                                    col.value_type().format()
+                                ),
+                                doc: None,
+                            });
+                        }
+                    }
+                }
+            } else {
+                // Unqualified column: search in-scope relations first
+                let matches: Vec<(&str, &ColumnType)> = relations
+                    .iter()
+                    .filter_map(|(alias, row)| row.get(name).map(|c| (alias.as_str(), c)))
+                    .collect();
+                if matches.len() == 1 {
+                    let (alias, col) = matches[0];
+                    return Some(HoverInfo {
+                        range: token.text_range(),
+                        contents: format!(
+                            "(column) {alias}.{}: {}",
+                            col.name,
+                            col.value_type().format()
+                        ),
+                        doc: None,
+                    });
+                }
+                // Fallback: SELECT output alias referenced in ORDER BY
+                if let Some(def) = enclosing_def(module, offset) {
+                    if let Ok(sig) = checker.infer_definition(&canonical, &def.name) {
+                        if let Some(col) = sig.returns.as_ref().and_then(|r| r.get(name)) {
+                            return Some(HoverInfo {
+                                range: token.text_range(),
+                                contents: format!(
+                                    "(column) {}: {}",
+                                    col.name,
+                                    col.value_type().format()
+                                ),
+                                doc: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. SELECT output alias: `rolling_avg(...) as rolling_7d_avg`
+        if parent.kind() == SyntaxKind::SELECT_ITEM {
+            if let Some(def) = enclosing_def(module, offset) {
+                if let Ok(sig) = checker.infer_definition(&canonical, &def.name) {
+                    if let Some(col) = sig.returns.as_ref().and_then(|r| r.get(name)) {
+                        return Some(HoverInfo {
+                            range: token.text_range(),
+                            contents: format!(
+                                "(column) {}: {}",
+                                col.name,
+                                col.value_type().format()
+                            ),
+                            doc: None,
+                        });
+                    }
+                }
             }
         }
 

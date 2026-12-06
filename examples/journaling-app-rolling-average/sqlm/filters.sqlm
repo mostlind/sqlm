@@ -1,0 +1,6 @@
+-- Row-polymorphic soft-delete filter: accepts any table or fn with `deleted_at timestamp?`
+-- and preserves all of its other columns.
+export fn exclude_soft_deleted($rows table { deleted_at timestamp?, .. }) as (
+    from $rows
+    where deleted_at is null
+);

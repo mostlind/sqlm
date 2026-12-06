@@ -1,156 +1,200 @@
 # sqlm
 
-A small superset of Postgres SQL that adds parameterized functions, file-based modules, static type & nullability checking against `schema.sql`, typed Python/TypeScript codegen, and an LSP language server — compiling down to plain, readable Postgres SQL.
-
-## Why sqlm?
-
-- **Plain SQL output.** A DBA can read and debug compiled queries without knowing `sqlm` exists.
-- **Stay close to SQL.** Keep `select`, `from`, and `with` — no pipe syntax. Only a few additions: `from '...' import ...;`, `fn` / `export fn`, `query`, `mut`, `$params`, optional `from`-first ordering, and bare calls in `with`.
-- **The schema is the type system.** `schema.sql` DDL is the single source of truth for types and nullability (`!` vs `?`).
-- **Explicit performance semantics.** Calls are inlined as subqueries; repeated identical calls (with non-volatile args) are lifted into `WITH ... AS NOT MATERIALIZED` CTEs. Materialization is always explicit via `WITH x AS MATERIALIZED ...` (and preserved by the lift rule).
+SQL with modules and typed functions
 
 ## Quick example
 
-`schema.sql`:
+Build complex queries out of small, reusable modules — type-checked against your schema and compiled to plain Postgres SQL. (Full runnable project in [examples/journaling-app-rolling-average](examples/journaling-app-rolling-average).)
+
+Pull your schema snapshot once with `sqlm schema pull` (into `.sqlm/schema.sql`):
 
 ```sql
 create table users (
-  id bigint primary key,
-  email text not null,
-  plan text not null,
-  last_seen_at timestamptz not null,
-  deleted_at timestamptz
+  id text primary key,
+  username text,
+  email text,
+  timezone text,
+  created_at timestamp,
+  deleted_at timestamp
 );
 
-create table orders (
-  id bigint primary key,
-  user_id bigint not null references users,
-  status text not null,
-  total numeric not null,
-  placed_at timestamptz not null
+create table entries (
+  id text primary key,
+  title text,
+  created_at timestamp,
+  user_id text,
+  summary text,
+  sentiment_score double precision,
+  deleted_at timestamp
 );
 ```
 
-`lib/orders.sqlm`:
+Start with a reusable, row-polymorphic soft-delete filter in `sqlm/filters.sqlm` (with implicit `select *`):
 
 ```sql
--- Paid orders placed in the half-open window `[$start, $stop)`.
-export fn paid_orders($start date, $stop date) as (
-  from orders
-  where status = 'paid'
-    and placed_at >= $start
-    and placed_at < $stop
-  select id, user_id, total
-);
-
--- Total paid spend and order count per user in `[$start, $stop)`.
-export fn spend_by_user($start date, $stop date) as (
-  from paid_orders($start, $stop) o
-  group by o.user_id
-  select o.user_id,
-         sum(o.total) as spend,
-         count(*) as order_count
+-- Accepts any table or fn with `deleted_at timestamp?` and preserves all of its other columns.
+export fn exclude_soft_deleted($rows table { deleted_at timestamp?, .. }) as (
+  from $rows
+  where deleted_at is null
 );
 ```
 
-`reports/top_pro_customers.sqlm`:
+Reuse it across tables in `sqlm/user.sqlm` and `sqlm/entries.sqlm`:
 
 ```sql
-from '../lib/users.sqlm' import active_users;
-from '../lib/orders.sqlm' import spend_by_user;
+-- sqlm/user.sqlm
+from './filters.sqlm' import exclude_soft_deleted;
 
--- Top 20 recently active `pro` customers by November spend.
-query top_pro_customers() as (
-  from spend_by_user('2026-11-01', '2026-12-01') s
-  join active_users(now() - interval '30 days') u
-    on u.id = s.user_id
-  where u.plan = 'pro'
-  select u.email, s.spend, s.order_count
-  order by s.spend desc
-  limit 20
+-- Fetch a non-deleted user by ID.
+export fn get_user($id text) as (
+  from exclude_soft_deleted(users) u
+  where u.id = $id
 );
 ```
 
-Inferred signature:
+```sql
+-- sqlm/entries.sqlm
+from './filters.sqlm' import exclude_soft_deleted;
+from './user.sqlm' import get_user;
+
+-- All non-deleted journal entries belonging to an active user.
+export fn entries_by_user($id text) as (
+  from get_user($id) u
+  join exclude_soft_deleted(entries) e
+    on u.id = e.user_id
+  select e.*
+);
+```
+
+Define a reusable window expression in `sqlm/analytics.sqlm`:
+
+```sql
+-- Rolling average of $val over a time-based window ordered by $order_by.
+export expr rolling_avg(
+  $val double precision?,
+  $order_by timestamp?,
+  $interval interval
+) as (
+  AVG($val) OVER (
+    ORDER BY $order_by
+    RANGE BETWEEN $interval PRECEDING AND CURRENT ROW
+  )
+);
+```
+
+Combine them in `sqlm/reports.sqlm` to compute 7-, 30-, and 90-day rolling averages:
+
+```sql
+from './entries.sqlm' import entries_by_user;
+from './analytics.sqlm' import rolling_avg;
+
+-- 7-day, 30-day, and 90-day rolling sentiment averages for a user.
+query rolling_average_sentiment($user_id text) as (
+  from entries_by_user($user_id)
+  select
+    created_at,
+    rolling_avg(sentiment_score, created_at, '7 days') as rolling_7d_avg,
+    rolling_avg(sentiment_score, created_at, '30 days') as rolling_30d_avg,
+    rolling_avg(sentiment_score, created_at, '90 days') as rolling_90d_avg
+  order by created_at
+);
+```
+
+Inferred signature (`sqlm check`):
 
 ```
-top_pro_customers() → {email text!, spend numeric!, order_count bigint!}
+rolling_average_sentiment($user_id text) → {created_at timestamp?, rolling_7d_avg double precision?, rolling_30d_avg double precision?, rolling_90d_avg double precision?}
 ```
 
 Compiled SQL (`sqlm build`):
 
 ```sql
-SELECT u.email, s.spend, s.order_count
+SELECT created_at,
+       AVG(sentiment_score) OVER (ORDER BY created_at RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW) AS rolling_7d_avg,
+       AVG(sentiment_score) OVER (ORDER BY created_at RANGE BETWEEN INTERVAL '30 days' PRECEDING AND CURRENT ROW) AS rolling_30d_avg,
+       AVG(sentiment_score) OVER (ORDER BY created_at RANGE BETWEEN INTERVAL '90 days' PRECEDING AND CURRENT ROW) AS rolling_90d_avg
 FROM (
-  SELECT o.user_id, sum(o.total) AS spend, count(*) AS order_count
+  SELECT e.*
   FROM (
-    SELECT id, user_id, total
-    FROM orders
-    WHERE status = 'paid' AND placed_at >= DATE '2026-11-01' AND placed_at < DATE '2026-12-01'
-  ) AS o
-  GROUP BY o.user_id
-) AS s
-JOIN (
-  SELECT id, email, plan
-  FROM users
-  WHERE deleted_at IS NULL AND last_seen_at >= now() - INTERVAL '30 days'
-) AS u ON u.id = s.user_id
-WHERE u.plan = 'pro'
-ORDER BY s.spend DESC
-LIMIT 20;
+    SELECT *
+    FROM (
+      SELECT *
+      FROM users
+      WHERE deleted_at IS NULL
+    ) AS u
+    WHERE u.id = $1::text
+  ) AS u
+  JOIN (
+    SELECT *
+    FROM entries
+    WHERE deleted_at IS NULL
+  ) AS e ON u.id = e.user_id
+) AS entries_by_user
+ORDER BY created_at;
 ```
 
 ## Language overview
 
-- **Modules & imports:** Every `.sqlm` file is a module. Import exported functions with `from './lib/orders.sqlm' import spend_by_user;` (supports `as` aliases). Import cycles are a compile error.
-- **Three definition kinds:**
-  - `fn` / `export fn` — read-only reusable building blocks, callable in `from`, `join`, or `with`. Inlined into callers; do not generate code on their own.
+- **Modules & imports:** Every `.sqlm` file is a module. Import exported functions and expressions with `from './entries.sqlm' import entries_by_user;` (supports `as` aliases). Import cycles are a compile error.
+- **Four definition kinds:**
+  - `fn` / `export fn` — read-only reusable table functions, callable in `from`, `join`, or `with`. Inlined into callers; do not generate code on their own.
+  - `expr` / `export expr` — reusable scalar and window expressions, callable in `select`, `where`, `on`, `having`, and `order by`.
   - `query` — read-only top-level entry point emitted by `sqlm build` and `sqlm gen`.
-  - `mut` — data-modifying top-level entry point (`insert`, `update`, `delete`, with optional `returning` and data-modifying CTEs). Can call any read-only `fn`.
-- **Parameters:** Declared with `$` sigil, non-null by default (`$since timestamptz`), opt into nullable with `?` (`$since timestamptz?`). Entry-point parameters compile to explicitly cast bind parameters (`$1::date`, `$2::numeric`).
-- **From-first ordering:** Both standard (`select ... from ...`) and `from`-first (`from ... select ... where ...` or evaluation order `from ... where ... group by ... having ... select ...`) are accepted.
+  - `mut` — data-modifying top-level entry point (`insert`, `update`, `delete`, with optional `returning` and data-modifying CTEs). Can call any read-only `fn` or `expr`.
+- **Parameters & row-polymorphic tables:** Scalar parameters use `$` and are non-null by default (`$since timestamptz`), opting into nullable with `?` (`$val double precision?`). Functions can also accept structural table parameters (`$rows table { deleted bool!, .. }`) that type-check required columns and preserve all remaining columns at each call site. Entry-point parameters compile to explicitly cast bind parameters (`$1::text`, `$2::interval`).
+- **From-first ordering & implicit `select *`:** Both standard (`select ... from ...`) and `from`-first (`from ... where ... select ...` or `from ... select ... where ...`) are accepted; omitting `select` in a `from`-first query implies `select *`.
 - **Explicit materialization:** `with s as materialized spend_by_user($start, $stop)` computes once; bare `with` defaults to `NOT MATERIALIZED`.
 - **Doc comments:** Contiguous `--` line comments or `/* ... */` block comments directly above a definition attach as Markdown documentation shown in editor hover across files.
 
 ## Project config (`sqlm.toml`)
 
+Run `sqlm init` to generate a `sqlm.toml` interactively:
+
 ```toml
-schema = "schema.sql"
+schema = ".sqlm/schema.sql"
 dialect = "postgres"
-sources = ["lib", "reports", "ops"]
-out_dir = "dist"
+database_url_env = "DATABASE_URL"
+sources = ["sqlm"]
 
 [[gen]]
 lang = "python"
 driver = "asyncpg"
-out = "gen/queries.py"
+out = "sqlm-out/queries.py"
 
 [[gen]]
 lang = "typescript"
 driver = "pg"
-out = "gen/queries.ts"
+out = "sqlm-out/queries.ts"
 
 [gen.type_overrides]
 numeric = "number"
 ```
 
-With `sqlm.toml` in your project root, `sqlm check`, `sqlm build`, and `sqlm gen` run with zero arguments.
+With `sqlm.toml` in your project root, `sqlm schema pull`, `sqlm check`, `sqlm build`, and `sqlm gen` run with zero arguments.
 
 ## CLI
 
 ```sh
+# Initialize a new sqlm.toml (interactive; pass --yes --pull for CI/scripts)
+sqlm init
+
+# Introspect a running Postgres DB (via DATABASE_URL or .env) into .sqlm/schema.sql
+sqlm schema pull
+
 # Type-check all .sqlm files and print inferred signatures
-sqlm check [--config sqlm.toml] [--schema schema.sql] [<files...>]
+sqlm check
 
 # Compile all query and mut entry points to plain Postgres SQL
-sqlm build [--config sqlm.toml] [--schema schema.sql] [--out-dir dist] [<files...>]
+sqlm build
 
 # Generate typed Python (asyncpg) and/or TypeScript (pg) functions
-sqlm gen [--config sqlm.toml] [--schema schema.sql] [--lang python|typescript] [--out file] [<files...>]
+sqlm gen
 
 # Run the LSP language server over stdio
 sqlm lsp
 ```
+
+Run `sqlm <command> --help` for detailed flags and examples.
 
 ## Editor support (VS Code)
 

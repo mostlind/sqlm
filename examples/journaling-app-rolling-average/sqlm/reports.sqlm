@@ -1,0 +1,13 @@
+from './entries.sqlm' import entries_by_user;
+from './analytics.sqlm' import rolling_avg;
+
+-- 7-day, 30-day, and 90-day rolling sentiment averages for a user.
+query rolling_average_sentiment($user_id text) as (
+    from entries_by_user($user_id)
+    select
+        created_at,
+        rolling_avg(sentiment_score, created_at, '7 days') as rolling_7d_avg,
+        rolling_avg(sentiment_score, created_at, '30 days') as rolling_30d_avg,
+        rolling_avg(sentiment_score, created_at, '90 days') as rolling_90d_avg
+    order by created_at
+);

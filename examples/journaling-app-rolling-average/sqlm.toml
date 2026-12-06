@@ -1,0 +1,9 @@
+schema = ".sqlm/schema.sql"
+dialect = "postgres"
+database_url_env = "DATABASE_URL"
+sources = ["sqlm"]
+
+[[gen]]
+lang = "python"
+driver = "asyncpg"
+out = "sqlm-out/queries.py"

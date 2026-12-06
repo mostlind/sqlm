@@ -258,23 +258,37 @@ impl LanguageServer for Backend {
             .unwrap_or_default();
 
         let offset = position_to_offset(&source, pos);
+        let param_replace_range = param_prefix_range(&source, offset);
         let analysis = Analysis::for_file(&path, None, &overrides);
         let items: Vec<CompletionItem> = analysis
             .complete(&path, offset)
             .into_iter()
-            .map(|e| CompletionItem {
-                label: e.label,
-                detail: Some(e.detail),
-                kind: Some(match e.kind {
-                    CompletionKind::File => CompletionItemKind::FILE,
-                    CompletionKind::Folder => CompletionItemKind::FOLDER,
-                    CompletionKind::Column => CompletionItemKind::FIELD,
-                    CompletionKind::Function => CompletionItemKind::FUNCTION,
-                    CompletionKind::Table => CompletionItemKind::STRUCT,
-                    CompletionKind::Param => CompletionItemKind::VARIABLE,
-                    CompletionKind::Keyword => CompletionItemKind::KEYWORD,
-                }),
-                ..CompletionItem::default()
+            .map(|e| {
+                let text_edit = if e.kind == CompletionKind::Param {
+                    param_replace_range.map(|range| {
+                        CompletionTextEdit::Edit(TextEdit {
+                            range,
+                            new_text: e.label.clone(),
+                        })
+                    })
+                } else {
+                    None
+                };
+                CompletionItem {
+                    label: e.label,
+                    detail: Some(e.detail),
+                    kind: Some(match e.kind {
+                        CompletionKind::File => CompletionItemKind::FILE,
+                        CompletionKind::Folder => CompletionItemKind::FOLDER,
+                        CompletionKind::Column => CompletionItemKind::FIELD,
+                        CompletionKind::Function => CompletionItemKind::FUNCTION,
+                        CompletionKind::Table => CompletionItemKind::STRUCT,
+                        CompletionKind::Param => CompletionItemKind::VARIABLE,
+                        CompletionKind::Keyword => CompletionItemKind::KEYWORD,
+                    }),
+                    text_edit,
+                    ..CompletionItem::default()
+                }
             })
             .collect();
 
@@ -416,6 +430,19 @@ pub async fn run_lsp_stdio() {
         .custom_method("sqlm/compiledSql", Backend::compiled_sql)
         .finish();
     Server::new(stdin, stdout, socket).serve(service).await;
+}
+
+fn param_prefix_range(source: &str, offset: TextSize) -> Option<Range> {
+    let off = usize::from(offset).min(source.len());
+    let prefix = &source[..off];
+    let before_ident = prefix.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    if before_ident.ends_with('$') {
+        let dollar_start = before_ident.len() - 1;
+        let range = TextRange::new(TextSize::from(dollar_start as u32), TextSize::from(off as u32));
+        Some(text_range_to_lsp(source, range))
+    } else {
+        None
+    }
 }
 
 fn uri_to_path(uri: &Uri) -> Option<PathBuf> {

@@ -177,3 +177,68 @@ query recent() as (
     let q_hover = analysis.hover(&report, TextSize::from(q_off)).unwrap();
     assert_eq!(q_hover.doc.as_deref(), Some("Top-level query doc"));
 }
+
+#[test]
+fn test_column_param_and_alias_hover() {
+    // 1. Qualified column & alias hover on top_pro_customers.sqlm
+    let report = fixtures_dir()
+        .join("reports/top_pro_customers.sqlm")
+        .canonicalize()
+        .unwrap();
+    let src = std::fs::read_to_string(&report).unwrap();
+    let analysis = Analysis::for_file(&report, None, &HashMap::new());
+
+    let email_off = (src.find("u.email").unwrap() + 2) as u32;
+    let email_hover = analysis.hover(&report, TextSize::from(email_off)).unwrap();
+    assert_eq!(email_hover.contents, "(column) u.email: text!");
+
+    let u_off = src.find("u.email").unwrap() as u32;
+    let u_hover = analysis.hover(&report, TextSize::from(u_off)).unwrap();
+    assert!(u_hover.contents.starts_with("u → {"), "{}", u_hover.contents);
+    assert!(u_hover.contents.contains("email text!"), "{}", u_hover.contents);
+
+    // 2. Unqualified column, SELECT alias, and $param hover on the journaling app example
+    let journal_report = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples/journaling-app-rolling-average/sqlm/reports.sqlm")
+        .canonicalize()
+        .unwrap();
+    let jsrc = std::fs::read_to_string(&journal_report).unwrap();
+    let janalysis = Analysis::for_file(&journal_report, None, &HashMap::new());
+
+    let created_off = jsrc.find("created_at,").unwrap() as u32;
+    let created_hover = janalysis
+        .hover(&journal_report, TextSize::from(created_off))
+        .unwrap();
+    assert_eq!(
+        created_hover.contents,
+        "(column) entries_by_user.created_at: timestamp?"
+    );
+
+    let sent_off = jsrc.find("sentiment_score").unwrap() as u32;
+    let sent_hover = janalysis
+        .hover(&journal_report, TextSize::from(sent_off))
+        .unwrap();
+    assert_eq!(
+        sent_hover.contents,
+        "(column) entries_by_user.sentiment_score: double precision?"
+    );
+
+    let alias_off = jsrc.find("rolling_7d_avg").unwrap() as u32;
+    let alias_hover = janalysis
+        .hover(&journal_report, TextSize::from(alias_off))
+        .unwrap();
+    assert_eq!(
+        alias_hover.contents,
+        "(column) rolling_7d_avg: double precision?"
+    );
+
+    let param_off = jsrc.find("$user_id)").unwrap() as u32;
+    let param_hover = janalysis
+        .hover(&journal_report, TextSize::from(param_off))
+        .unwrap();
+    assert_eq!(param_hover.contents, "param $user_id text");
+}

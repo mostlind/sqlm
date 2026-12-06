@@ -1,0 +1,9 @@
+from './filters.sqlm' import exclude_soft_deleted;
+
+-- Fetch a non-deleted user by ID.
+export fn get_user($id text) as (
+    from exclude_soft_deleted(users) u
+    where u.id = $id
+);
+
+
