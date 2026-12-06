@@ -157,6 +157,15 @@ impl PgHarness {
         })
     }
 
+    fn database_url(&self) -> String {
+        match &self.conn {
+            PgConnection::Url { url, .. } => url.clone(),
+            PgConnection::Ephemeral { sock_dir, .. } => {
+                format!("host={} user=postgres dbname=postgres", sock_dir.display())
+            }
+        }
+    }
+
     fn run_sql(&self, sql: &str) -> String {
         let mut cmd = match &self.conn {
             PgConnection::Url { psql, url } => {
@@ -786,6 +795,122 @@ fn test_oracle_analytics_syntax() {
     assert_eq!(be_rows[1][1].as_deref(), Some("bob@example.com"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_oracle_init_and_schema_pull() {
+    let Some(pg) = PgHarness::start("schema_pull") else {
+        return;
+    };
+
+    pg.reset_with_schema(
+        r#"
+        CREATE TABLE accounts (
+            id bigint PRIMARY KEY,
+            email character varying(120) NOT NULL,
+            bio text,
+            balance numeric(10, 2) NOT NULL DEFAULT 0,
+            tags text[] NOT NULL DEFAULT '{}',
+            meta jsonb,
+            created_at timestamp with time zone NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE memberships (
+            org_id bigint NOT NULL,
+            account_id bigint NOT NULL REFERENCES accounts(id),
+            role text NOT NULL,
+            PRIMARY KEY (org_id, account_id)
+        );
+
+        CREATE VIEW active_accounts AS
+        SELECT id, email, balance FROM accounts WHERE bio IS NOT NULL;
+        "#,
+    );
+
+    let proj_dir =
+        std::env::temp_dir().join(format!("sqlm_pull_proj_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&proj_dir);
+    std::fs::create_dir_all(proj_dir.join("sql")).unwrap();
+
+    // Put the connection string in .env (not sqlm.toml)
+    std::fs::write(
+        proj_dir.join(".env"),
+        format!("DATABASE_URL=\"{}\"\n", pg.database_url()),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_sqlm");
+
+    // 1. `sqlm init --yes --pull` writes sqlm.toml and pulls .sqlm/schema.sql
+    let init_out = Command::new(bin)
+        .args(["init", "--yes", "--pull", "--lang", "none"])
+        .current_dir(&proj_dir)
+        .env_remove("DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "sqlm init --yes --pull failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let pulled_path = proj_dir.join(".sqlm/schema.sql");
+    assert!(pulled_path.is_file(), "expected .sqlm/schema.sql to exist");
+    let pulled_ddl = std::fs::read_to_string(&pulled_path).unwrap();
+    assert!(pulled_ddl.contains("create table accounts"), "{pulled_ddl}");
+    assert!(pulled_ddl.contains("id bigint primary key"), "{pulled_ddl}");
+    assert!(pulled_ddl.contains("email varchar(120) not null"), "{pulled_ddl}");
+    assert!(pulled_ddl.contains("tags text[] not null"), "{pulled_ddl}");
+    assert!(pulled_ddl.contains("created_at timestamptz not null"), "{pulled_ddl}");
+    assert!(pulled_ddl.contains("primary key (org_id, account_id)"), "{pulled_ddl}");
+    assert!(pulled_ddl.contains("create table active_accounts"), "{pulled_ddl}");
+
+    // 2. Write a .sqlm query referencing the pulled schema and run `sqlm check`
+    std::fs::write(
+        proj_dir.join("sql/accounts.sqlm"),
+        r#"
+        query account_summary() as (
+            from accounts a
+            join memberships m on m.account_id = a.id
+            select a.id, a.email, a.bio, a.balance, m.role
+        );
+        "#,
+    )
+    .unwrap();
+
+    let check_out = Command::new(bin)
+        .arg("check")
+        .current_dir(&proj_dir)
+        .output()
+        .unwrap();
+    assert!(
+        check_out.status.success(),
+        "sqlm check against pulled schema failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let check_stdout = String::from_utf8_lossy(&check_out.stdout);
+    assert!(
+        check_stdout.contains(
+            "account_summary() → {id bigint!, email text!, bio text?, balance numeric!, role text!}"
+        ),
+        "{check_stdout}"
+    );
+
+    // 3. Standalone `sqlm schema pull` also works via sqlm.toml + .env
+    let pull_out = Command::new(bin)
+        .args(["schema", "pull"])
+        .current_dir(&proj_dir)
+        .env_remove("DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(
+        pull_out.status.success(),
+        "sqlm schema pull failed: {}",
+        String::from_utf8_lossy(&pull_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&proj_dir);
 }
 
 #[test]

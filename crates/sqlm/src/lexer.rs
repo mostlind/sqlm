@@ -204,6 +204,8 @@ pub fn lex(input: &str) -> Vec<Token<'_>> {
         let single_kind = match b {
             b'(' => Some(SyntaxKind::L_PAREN),
             b')' => Some(SyntaxKind::R_PAREN),
+            b'[' => Some(SyntaxKind::L_BRACKET),
+            b']' => Some(SyntaxKind::R_BRACKET),
             b',' => Some(SyntaxKind::COMMA),
             b';' => Some(SyntaxKind::SEMI),
             b'.' => Some(SyntaxKind::DOT),

@@ -19,6 +19,8 @@ pub enum SyntaxKind {
     // Punctuation & operators
     L_PAREN,
     R_PAREN,
+    L_BRACKET,
+    R_BRACKET,
     COMMA,
     SEMI,
     DOT,

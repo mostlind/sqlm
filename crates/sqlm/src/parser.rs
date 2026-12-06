@@ -359,6 +359,10 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(SyntaxKind::R_PAREN, "')'");
             }
+            // Optional array brackets: text[], integer[][]
+            while self.eat(SyntaxKind::L_BRACKET) {
+                self.expect(SyntaxKind::R_BRACKET, "']'");
+            }
         } else {
             self.error("Expected type name");
         }

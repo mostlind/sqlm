@@ -22,6 +22,7 @@ pub struct ProjectConfig {
     pub root: PathBuf,
     pub schema: PathBuf,
     pub dialect: String,
+    pub database_url_env: Option<String>,
     pub sources: Vec<PathBuf>,
     pub out_dir: Option<PathBuf>,
     pub gen_targets: Vec<GenTargetConfig>,
@@ -38,6 +39,10 @@ impl ProjectConfig {
 
     pub fn schema_path(&self) -> PathBuf {
         self.resolve_path(&self.schema)
+    }
+
+    pub fn database_url_env_name(&self) -> &str {
+        self.database_url_env.as_deref().unwrap_or("DATABASE_URL")
     }
 
     pub fn source_paths(&self) -> Vec<PathBuf> {
@@ -86,6 +91,7 @@ enum Section {
 pub fn parse_config(toml: &str, root: PathBuf) -> Result<ProjectConfig, String> {
     let mut schema = PathBuf::from("schema.sql");
     let mut dialect = "postgres".to_string();
+    let mut database_url_env: Option<String> = None;
     let mut sources: Vec<PathBuf> = Vec::new();
     let mut out_dir: Option<PathBuf> = None;
     let mut gen_targets: Vec<GenTargetConfig> = Vec::new();
@@ -146,6 +152,15 @@ pub fn parse_config(toml: &str, root: PathBuf) -> Result<ProjectConfig, String> 
                     }
                     dialect = d.to_ascii_lowercase();
                 }
+                "database_url_env" => {
+                    let v = parse_toml_string(val, line_no)?;
+                    if v.trim().is_empty() {
+                        return Err(format!(
+                            "sqlm.toml:{line_no}: 'database_url_env' cannot be empty"
+                        ));
+                    }
+                    database_url_env = Some(v);
+                }
                 "sources" => {
                     sources = parse_toml_string_array(val, line_no)?
                         .into_iter()
@@ -196,10 +211,86 @@ pub fn parse_config(toml: &str, root: PathBuf) -> Result<ProjectConfig, String> 
         root,
         schema,
         dialect,
+        database_url_env,
         sources,
         out_dir,
         gen_targets,
     })
+}
+
+/// Read a single variable from a `.env` file in `dir` (if present).
+pub fn read_dotenv_var(dir: &Path, var_name: &str) -> Option<String> {
+    let dotenv_path = dir.join(".env");
+    let content = std::fs::read_to_string(dotenv_path).ok()?;
+    parse_dotenv_var(&content, var_name)
+}
+
+/// Parse `var_name` from `.env` file contents.
+pub fn parse_dotenv_var(content: &str, var_name: &str) -> Option<String> {
+    let mut found = None;
+    for raw_line in content.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim();
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() != var_name {
+            continue;
+        }
+        let v = v.trim();
+        let val = if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
+            || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2)
+        {
+            v[1..v.len() - 1].to_string()
+        } else {
+            // Strip inline comment preceded by whitespace
+            match v.find(" #") {
+                Some(idx) => v[..idx].trim().to_string(),
+                None => v.to_string(),
+            }
+        };
+        found = Some(val);
+    }
+    found
+}
+
+/// Resolve a database connection URL in priority order:
+/// 1. Explicit CLI flag (`--database-url`)
+/// 2. Process environment variable `env_var_name`
+/// 3. `.env` file in any of `search_dirs` (first match wins)
+pub fn resolve_database_url(
+    explicit: Option<&str>,
+    env_var_name: &str,
+    search_dirs: &[&Path],
+) -> Result<(String, String), String> {
+    if let Some(url) = explicit {
+        if !url.trim().is_empty() {
+            return Ok((url.to_string(), "--database-url".to_string()));
+        }
+    }
+    if let Ok(url) = std::env::var(env_var_name) {
+        if !url.trim().is_empty() {
+            return Ok((url, format!("env:{env_var_name}")));
+        }
+    }
+    for dir in search_dirs {
+        if let Some(url) = read_dotenv_var(dir, env_var_name) {
+            if !url.trim().is_empty() {
+                return Ok((
+                    url,
+                    format!("{}:{env_var_name}", dir.join(".env").display()),
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "No database URL found. Set {env_var_name} in your environment or .env, or pass --database-url <url>."
+    ))
 }
 
 fn strip_toml_comment(line: &str) -> &str {

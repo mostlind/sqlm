@@ -188,3 +188,153 @@ numeric = "number"
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_init_cli_and_dotenv_database_url_resolution() {
+    let dir = std::env::temp_dir().join(format!("sqlm_init_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sql")).unwrap();
+    std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_sqlm");
+
+    // `sqlm init --yes` creates sqlm.toml pointing at .sqlm/schema.sql & DATABASE_URL
+    let out = Command::new(bin)
+        .args(["init", "--yes"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sqlm init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let cfg_path = dir.join("sqlm.toml");
+    assert!(cfg_path.is_file());
+    let cfg = sqlm::load_config(&cfg_path).unwrap();
+    assert_eq!(cfg.schema, PathBuf::from(".sqlm/schema.sql"));
+    assert_eq!(cfg.database_url_env.as_deref(), Some("DATABASE_URL"));
+    assert_eq!(cfg.sources, vec![PathBuf::from("sql")]);
+    assert_eq!(cfg.gen_targets.len(), 1);
+    assert_eq!(
+        cfg.gen_targets[0].target_lang().unwrap(),
+        TargetLang::PythonAsyncpg
+    );
+
+    // Re-running without --force fails safely
+    let dup = Command::new(bin)
+        .args(["init", "--yes"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!dup.status.success());
+
+    // Re-running with --force and custom env var succeeds
+    let forced = Command::new(bin)
+        .args([
+            "init",
+            "--yes",
+            "--force",
+            "--database-url-env",
+            "APP_DB_URL",
+            "--lang",
+            "none",
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "sqlm init --force failed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let cfg2 = sqlm::load_config(&cfg_path).unwrap();
+    assert_eq!(cfg2.database_url_env.as_deref(), Some("APP_DB_URL"));
+    assert!(cfg2.gen_targets.is_empty());
+
+    // .env parsing & resolution priority
+    std::fs::write(
+        dir.join(".env"),
+        "# local db\nexport APP_DB_URL=\"postgres://user:pass@localhost:5432/app\"\nOTHER=123 # comment\n",
+    )
+    .unwrap();
+    let (resolved, src) =
+        sqlm::resolve_database_url(None, "APP_DB_URL", &[dir.as_path()]).unwrap();
+    assert_eq!(resolved, "postgres://user:pass@localhost:5432/app");
+    assert!(src.contains(".env"), "{src}");
+
+    let (explicit, src2) = sqlm::resolve_database_url(
+        Some("postgres://override/db"),
+        "APP_DB_URL",
+        &[dir.as_path()],
+    )
+    .unwrap();
+    assert_eq!(explicit, "postgres://override/db");
+    assert_eq!(src2, "--database-url");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_help_and_subcommand_help() {
+    let bin = env!("CARGO_BIN_EXE_sqlm");
+
+    // Top-level help shows inline command descriptions without dumping all subcommand flags
+    let main_help = Command::new(bin)
+        .arg("--help")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(main_help.status.success());
+    let main_out = String::from_utf8_lossy(&main_help.stdout);
+    assert!(main_out.contains("Commands:"), "{main_out}");
+    assert!(main_out.contains("init"), "{main_out}");
+    assert!(main_out.contains("schema"), "{main_out}");
+    assert!(main_out.contains("sqlm <command> --help"), "{main_out}");
+    assert!(!main_out.contains("--type-override"), "main help should stay concise:\n{main_out}");
+    assert!(!main_out.contains("\x1b["), "NO_COLOR should disable ANSI codes");
+
+    // Per-command help shows flags & descriptions
+    for (args, expected_flag) in [
+        (vec!["init", "--help"], "--database-url-env"),
+        (vec!["schema", "--help"], "pull"),
+        (vec!["schema", "pull", "--help"], "--pg-schema"),
+        (vec!["check", "--help"], "--schema"),
+        (vec!["build", "--help"], "--out-dir"),
+        (vec!["gen", "--help"], "--type-override"),
+        (vec!["lsp", "--help"], "stdio"),
+        (vec!["help", "gen"], "--type-override"),
+    ] {
+        let out = Command::new(bin)
+            .args(&args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sqlm {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(expected_flag),
+            "expected '{}' in `sqlm {}` output:\n{}",
+            expected_flag,
+            args.join(" "),
+            stdout
+        );
+    }
+
+    // CLICOLOR_FORCE emits ANSI color escapes
+    let colored = Command::new(bin)
+        .arg("--help")
+        .env_remove("NO_COLOR")
+        .env("CLICOLOR_FORCE", "1")
+        .output()
+        .unwrap();
+    assert!(colored.status.success());
+    let colored_out = String::from_utf8_lossy(&colored.stdout);
+    assert!(colored_out.contains("\x1b["), "expected ANSI escape codes with CLICOLOR_FORCE=1");
+}

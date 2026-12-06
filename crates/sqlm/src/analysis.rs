@@ -74,6 +74,10 @@ pub fn find_schema_sql(start: &Path) -> Option<PathBuf> {
         start
     };
     loop {
+        let dot_sqlm = dir.join(".sqlm").join("schema.sql");
+        if dot_sqlm.is_file() {
+            return Some(dot_sqlm.canonicalize().unwrap_or(dot_sqlm));
+        }
         let candidate = dir.join("schema.sql");
         if candidate.is_file() {
             return Some(candidate.canonicalize().unwrap_or(candidate));

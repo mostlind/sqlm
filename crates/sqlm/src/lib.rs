@@ -3,13 +3,16 @@ pub mod ast;
 pub mod codegen;
 pub mod compiler;
 pub mod config;
+pub mod db;
 pub mod diagnostic;
+pub mod init;
 pub mod lexer;
 pub mod lsp;
 pub mod parser;
 pub mod resolver;
 pub mod schema;
 pub mod syntax;
+pub mod term;
 pub mod types;
 
 pub use analysis::{
@@ -18,8 +21,13 @@ pub use analysis::{
 };
 pub use codegen::{CodegenOptions, TargetLang, generate};
 pub use compiler::{CompiledEntryPoint, Compiler};
-pub use config::{GenTargetConfig, ProjectConfig, find_config, load_config, parse_config};
+pub use config::{
+    GenTargetConfig, ProjectConfig, find_config, load_config, parse_config, parse_dotenv_var,
+    read_dotenv_var, resolve_database_url,
+};
+pub use db::{PullOptions, PullResult, pull_schema, pull_schema_async};
 pub use diagnostic::{Diagnostic, Severity};
+pub use init::{InitOptions, detect_defaults, render_sqlm_toml};
 pub use parser::{ParseResult, parse_schema_sql, parse_sqlm};
 pub use resolver::{ResolvedProject, resolve_project, resolve_project_with_overrides};
 pub use schema::{ColumnSchema, Schema, TableSchema, load_schema, parse_schema};
