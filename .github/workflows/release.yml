@@ -48,8 +48,20 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Sync version from git tag
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PY="$(command -v python3 || command -v python)"
+          "$PY" -c '
+          import re, pathlib, sys
+          ver = sys.argv[1]
+          p = pathlib.Path("crates/sqlm/Cargo.toml")
+          p.write_text(re.sub(r"(?m)^version = \"[^\"]+\"", f"version = \"{ver}\"", p.read_text(), count=1))
+          ' "$VERSION"
+
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p sqlm
+        run: cargo build --release --target ${{ matrix.target }} -p sqlm
 
       - name: Stage binary artifact
         shell: bash
@@ -86,6 +98,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Sync version from git tag
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PY="$(command -v python3 || command -v python)"
+          "$PY" -c '
+          import re, pathlib, sys
+          ver = sys.argv[1]
+          for path in ("crates/sqlm/Cargo.toml", "packages/pypi/pyproject.toml"):
+              p = pathlib.Path(path)
+              p.write_text(re.sub(r"(?m)^version = \"[^\"]+\"", f"version = \"{ver}\"", p.read_text(), count=1))
+          ' "$VERSION"
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: packages/pypi
@@ -150,8 +174,10 @@ jobs:
       - name: Package platform VSIX
         working-directory: editors/vscode
         run: |
+          VERSION="${GITHUB_REF_NAME#v}"
           chmod +x bin/${{ matrix.bin_name }} || true
           npm ci
+          npm version --no-git-tag-version --allow-same-version "$VERSION"
           npm run compile
           npx @vscode/vsce package --target ${{ matrix.vsce_target }} -o sqlm-${{ matrix.vsce_target }}.vsix
       - uses: actions/upload-artifact@v7
