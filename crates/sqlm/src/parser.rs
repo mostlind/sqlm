@@ -319,10 +319,49 @@ impl<'a> Parser<'a> {
         self.skip_trivia();
         self.builder.start_node(SyntaxKind::PARAM_DEF.into());
         if self.expect(SyntaxKind::PARAM, "parameter name starting with '$'") {
-            self.parse_type_ref();
-            self.eat(SyntaxKind::QUESTION);
+            if self.at(SyntaxKind::TABLE_KW) {
+                self.parse_table_type_ref();
+            } else {
+                self.parse_type_ref();
+                self.eat(SyntaxKind::QUESTION);
+            }
         } else if !self.at(SyntaxKind::COMMA) && !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
             self.bump();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_table_type_ref(&mut self) {
+        self.skip_trivia();
+        self.builder.start_node(SyntaxKind::TABLE_TYPE_REF.into());
+        self.bump(); // table
+        if self.eat(SyntaxKind::L_BRACE) {
+            while !self.at(SyntaxKind::R_BRACE)
+                && !self.at(SyntaxKind::R_PAREN)
+                && !self.at_eof()
+            {
+                if self.eat(SyntaxKind::DOT_DOT) {
+                    self.eat(SyntaxKind::COMMA);
+                    break;
+                }
+                self.builder.start_node(SyntaxKind::TABLE_TYPE_COL.into());
+                if self.expect_ident("column name") {
+                    self.parse_type_ref();
+                    if !self.eat(SyntaxKind::BANG) {
+                        self.eat(SyntaxKind::QUESTION);
+                    }
+                } else if !self.at(SyntaxKind::COMMA)
+                    && !self.at(SyntaxKind::R_BRACE)
+                    && !self.at_eof()
+                {
+                    self.bump();
+                }
+                self.builder.finish_node();
+                if !self.eat(SyntaxKind::COMMA) {
+                    break;
+                }
+            }
+            self.expect(SyntaxKind::R_BRACE, "'}'");
         }
         self.builder.finish_node();
     }
@@ -664,6 +703,11 @@ impl<'a> Parser<'a> {
             self.bump(); // (
             self.parse_stmt();
             self.expect(SyntaxKind::R_PAREN, "')'");
+            self.parse_optional_table_alias();
+            self.builder.finish_node();
+        } else if self.at(SyntaxKind::PARAM) {
+            self.builder.start_node(SyntaxKind::PARAM_TABLE.into());
+            self.bump(); // $param
             self.parse_optional_table_alias();
             self.builder.finish_node();
         } else if self.at_ident() && self.peek() == Some(SyntaxKind::L_PAREN) {

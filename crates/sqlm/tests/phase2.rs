@@ -305,6 +305,202 @@ fn test_error_diagnostics() {
 }
 
 #[test]
+fn test_row_polymorphic_table_params_and_implicit_select_star() {
+    let dir = std::env::temp_dir().join(format!("sqlm_poly_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema_path = dir.join("schema.sql");
+    std::fs::write(
+        &schema_path,
+        r#"
+        create table users (
+            id bigint primary key,
+            org_id bigint not null,
+            email text not null,
+            deleted boolean not null default false
+        );
+        create table orders (
+            id bigint primary key,
+            user_id bigint not null,
+            total numeric not null,
+            deleted boolean
+        );
+        create table invoices (
+            id bigint primary key,
+            amount numeric not null
+        );
+        "#,
+    )
+    .unwrap();
+    let schema = load_schema(&schema_path).unwrap();
+
+    let filters = dir.join("filters.sqlm");
+    std::fs::write(
+        &filters,
+        r#"
+        export fn exclude_soft_deleted($rows table { deleted bool!, .. }) as (
+          from $rows
+          where not deleted
+        );
+
+        export fn exclude_soft_deleted_nullable($rows table { deleted bool?, .. }) as (
+          from $rows
+          where deleted is not true
+        );
+
+        export fn active_for_org($rows table { deleted bool!, org_id bigint!, .. }, $org_id bigint) as (
+          from exclude_soft_deleted($rows)
+          where org_id = $org_id
+        );
+
+        export fn with_row_count($rows table { .. }) as (
+          from $rows
+          select *, count(*) over () as total_rows
+        );
+        "#,
+    )
+    .unwrap();
+
+    let queries = dir.join("queries.sqlm");
+    std::fs::write(
+        &queries,
+        r#"
+        from './filters.sqlm' import exclude_soft_deleted, exclude_soft_deleted_nullable, active_for_org, with_row_count;
+
+        query active_users() as (
+          from exclude_soft_deleted(users) u
+          select u.id, u.email
+        );
+
+        query active_users_implicit_star() as (
+          from exclude_soft_deleted(users)
+        );
+
+        query org_users($org_id bigint) as (
+          from active_for_org(users, $org_id)
+        );
+
+        query active_orders() as (
+          from exclude_soft_deleted_nullable(orders)
+        );
+
+        query counted_users() as (
+          from with_row_count(exclude_soft_deleted(users))
+        );
+        "#,
+    )
+    .unwrap();
+
+    let proj = resolve_project(&[queries.clone()], schema.clone()).unwrap();
+    let mut tc = TypeChecker::new(&proj);
+
+    // 1. Definition-level polymorphic signature
+    let fn_sig = tc.infer_definition(&filters, "exclude_soft_deleted").unwrap();
+    assert_eq!(
+        fn_sig.format(),
+        "exclude_soft_deleted($rows table {deleted boolean!, ..}) → {deleted boolean!, ..$rows}"
+    );
+
+    // 2. Call-site instantiation preserves full `users` row type
+    let q_star = tc
+        .infer_definition(&queries, "active_users_implicit_star")
+        .unwrap();
+    assert_eq!(
+        q_star.format(),
+        "active_users_implicit_star() → {id bigint!, org_id bigint!, email text!, deleted boolean!}"
+    );
+
+    // 3. Chained pass-through (`active_for_org` -> `exclude_soft_deleted`)
+    let q_org = tc.infer_definition(&queries, "org_users").unwrap();
+    assert_eq!(
+        q_org.format(),
+        "org_users($org_id bigint) → {id bigint!, org_id bigint!, email text!, deleted boolean!}"
+    );
+
+    // 4. Adding a column via `select *, count(*) over () as total_rows`
+    let q_counted = tc.infer_definition(&queries, "counted_users").unwrap();
+    assert_eq!(
+        q_counted.format(),
+        "counted_users() → {id bigint!, org_id bigint!, email text!, deleted boolean!, total_rows bigint!}"
+    );
+
+    // 5. Compilation succeeds and emits valid SQL
+    let compiled = Compiler::new(&proj)
+        .compile_definition(&queries, "org_users")
+        .unwrap();
+    assert!(compiled.sql.contains("FROM users"), "{}", compiled.sql);
+    assert!(compiled.sql.contains("WHERE NOT deleted"), "{}", compiled.sql);
+    assert!(compiled.sql.contains("WHERE org_id = $1::bigint"), "{}", compiled.sql);
+
+    // 6. Error: missing required column (`invoices` has no `deleted`)
+    let bad_missing = dir.join("bad_missing.sqlm");
+    std::fs::write(
+        &bad_missing,
+        "from './filters.sqlm' import exclude_soft_deleted;\nquery q() as (from exclude_soft_deleted(invoices));\n",
+    )
+    .unwrap();
+    let bm_proj = resolve_project(&[bad_missing.clone()], schema.clone()).unwrap();
+    let bm_err = TypeChecker::new(&bm_proj)
+        .infer_definition(&bad_missing, "q")
+        .unwrap_err();
+    assert!(
+        bm_err
+            .iter()
+            .any(|d| d.message.contains("missing required column 'deleted boolean!'")),
+        "{bm_err:?}"
+    );
+
+    // 7. Error: nullable column passed to non-null `deleted bool!` (`orders.deleted` is nullable)
+    let bad_null = dir.join("bad_null.sqlm");
+    std::fs::write(
+        &bad_null,
+        "from './filters.sqlm' import exclude_soft_deleted;\nquery q() as (from exclude_soft_deleted(orders));\n",
+    )
+    .unwrap();
+    let bn_proj = resolve_project(&[bad_null.clone()], schema.clone()).unwrap();
+    let bn_err = TypeChecker::new(&bn_proj)
+        .infer_definition(&bad_null, "q")
+        .unwrap_err();
+    assert!(
+        bn_err
+            .iter()
+            .any(|d| d.message.contains("is nullable") && d.message.contains("deleted boolean!")),
+        "{bn_err:?}"
+    );
+
+    // 8. Error: table param on `query` entry point is rejected
+    let bad_entry = dir.join("bad_entry.sqlm");
+    std::fs::write(
+        &bad_entry,
+        "query q($r table { id bigint!, .. }) as (from $r);\n",
+    )
+    .unwrap();
+    let be_err = resolve_project(&[bad_entry], schema).unwrap_err();
+    assert!(
+        be_err
+            .iter()
+            .any(|d| d.message.contains("only valid on 'fn'")),
+        "{be_err:?}"
+    );
+
+    // 9. LSP completion after `from exclude_soft_deleted(users) u select u.` offers `users` columns
+    let comp_src = "from './filters.sqlm' import exclude_soft_deleted;\nquery q() as (\n  from exclude_soft_deleted(users) u\n  select u.\n);\n";
+    let mut overrides = std::collections::HashMap::new();
+    let canonical_q = queries.canonicalize().unwrap();
+    overrides.insert(canonical_q.clone(), comp_src.to_string());
+    let analysis = sqlm::Analysis::for_file(&canonical_q, Some(&schema_path), &overrides);
+    let dot_off = (comp_src.find("u.").unwrap() + 2) as u32;
+    let completions = analysis.complete(&canonical_q, rowan::TextSize::from(dot_off));
+    let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
+    assert!(labels.contains(&"email"), "expected 'email' in completions: {labels:?}");
+    assert!(labels.contains(&"org_id"), "expected 'org_id' in completions: {labels:?}");
+    assert!(labels.contains(&"deleted"), "expected 'deleted' in completions: {labels:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_lossless_cst_and_half_typed_recovery() {
     // 1. Every fixture file round-trips losslessly through the rowan CST
     for rel in [

@@ -56,12 +56,33 @@ impl DefKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableParamCol {
+    pub name: String,
+    pub type_sql: String,
+    pub nullable: bool,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableParamSpec {
+    pub required_columns: Vec<TableParamCol>,
+    pub open: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
     pub type_sql: String,
     pub nullable: bool,
+    pub table_spec: Option<TableParamSpec>,
     pub range: TextRange,
+}
+
+impl Param {
+    pub fn is_table(&self) -> bool {
+        self.table_spec.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +225,11 @@ pub enum TableFactor {
     },
     Subquery {
         stmt: Box<Stmt>,
+        alias: Option<TableAlias>,
+        range: TextRange,
+    },
+    Param {
+        name: String,
         alias: Option<TableAlias>,
         range: TextRange,
     },
@@ -536,6 +562,22 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
         }
     }
 
+    // Table parameters are only valid on `fn` definitions (entry points compile to Postgres bind params)
+    if kind != DefKind::Fn {
+        for p in &params {
+            if p.is_table() {
+                errors.push(Diagnostic::error(
+                    format!(
+                        "Table parameter '${}' is only valid on 'fn' definitions (not '{}')",
+                        p.name,
+                        kind.as_str()
+                    ),
+                    p.range,
+                ));
+            }
+        }
+    }
+
     // Enforce read-only vs DML rules
     if let Some(ref stmt) = body {
         match (kind, stmt) {
@@ -632,6 +674,49 @@ fn lower_param(node: &SyntaxNode) -> Option<Param> {
     let toks = non_trivia_tokens(node);
     let raw_name = toks.iter().find(|t| t.kind() == SyntaxKind::PARAM)?.text();
     let name = raw_name.trim_start_matches('$').to_string();
+
+    if let Some(tbl_node) = node.children().find(|c| c.kind() == SyntaxKind::TABLE_TYPE_REF) {
+        let tbl_toks = non_trivia_tokens(&tbl_node);
+        let has_brace = tbl_toks.iter().any(|t| t.kind() == SyntaxKind::L_BRACE);
+        let has_dot_dot = tbl_toks.iter().any(|t| t.kind() == SyntaxKind::DOT_DOT);
+        let open = !has_brace || has_dot_dot;
+
+        let mut required_columns = Vec::new();
+        for col_node in tbl_node.children() {
+            if col_node.kind() != SyntaxKind::TABLE_TYPE_COL {
+                continue;
+            }
+            let ctoks = non_trivia_tokens(&col_node);
+            let col_name = match ctoks.first() {
+                Some(t) => ident_text(t),
+                None => continue,
+            };
+            let col_type = col_node
+                .children()
+                .find(|c| c.kind() == SyntaxKind::TYPE_REF)
+                .map(|c| c.text().to_string().trim().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let nullable = ctoks.iter().any(|t| t.kind() == SyntaxKind::QUESTION);
+            required_columns.push(TableParamCol {
+                name: col_name,
+                type_sql: col_type,
+                nullable,
+                range: col_node.text_range(),
+            });
+        }
+
+        return Some(Param {
+            name,
+            type_sql: "table".to_string(),
+            nullable: false,
+            table_spec: Some(TableParamSpec {
+                required_columns,
+                open,
+            }),
+            range: node.text_range(),
+        });
+    }
+
     let nullable = toks.iter().any(|t| t.kind() == SyntaxKind::QUESTION);
     let type_sql = node
         .children()
@@ -643,6 +728,7 @@ fn lower_param(node: &SyntaxNode) -> Option<Param> {
         name,
         type_sql,
         nullable,
+        table_spec: None,
         range: node.text_range(),
     })
 }
@@ -933,6 +1019,19 @@ fn lower_table_factor(node: &SyntaxNode) -> Option<TableFactor> {
             let stmt = node.children().find_map(|c| lower_stmt(&c))?;
             Some(TableFactor::Subquery {
                 stmt: Box::new(stmt),
+                alias,
+                range: node.text_range(),
+            })
+        }
+        SyntaxKind::PARAM_TABLE => {
+            let raw_name = non_trivia_tokens(node)
+                .into_iter()
+                .find(|t| t.kind() == SyntaxKind::PARAM)?
+                .text()
+                .to_string();
+            let name = raw_name.trim_start_matches('$').to_string();
+            Some(TableFactor::Param {
+                name,
                 alias,
                 range: node.text_range(),
             })

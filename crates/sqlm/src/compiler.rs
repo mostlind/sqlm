@@ -317,7 +317,7 @@ fn substitute_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
             range: *range,
         },
         Expr::Subquery { stmt, range } => Expr::Subquery {
-            stmt: Box::new(substitute_stmt(stmt, map)),
+            stmt: Box::new(substitute_stmt(stmt, map, &HashMap::new())),
             range: *range,
         },
         Expr::Between {
@@ -334,7 +334,7 @@ fn substitute_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
             range: *range,
         },
         Expr::Exists { stmt, range } => Expr::Exists {
-            stmt: Box::new(substitute_stmt(stmt, map)),
+            stmt: Box::new(substitute_stmt(stmt, map, &HashMap::new())),
             range: *range,
         },
         Expr::Extract { field, expr, range } => Expr::Extract {
@@ -377,9 +377,69 @@ fn substitute_select_item(item: &SelectItem, map: &HashMap<String, Expr>) -> Sel
     }
 }
 
-fn substitute_tf(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
+fn tf_to_expr(tf: &TableFactor) -> Expr {
+    match tf {
+        TableFactor::Table { name, range, .. } => Expr::Column {
+            table: None,
+            name: name.clone(),
+            range: *range,
+        },
+        TableFactor::FnCall { call, .. } => Expr::Call(call.clone()),
+        TableFactor::Subquery { stmt, range, .. } => Expr::Subquery {
+            stmt: stmt.clone(),
+            range: *range,
+        },
+        TableFactor::Param { name, range, .. } => Expr::Param {
+            name: name.clone(),
+            range: *range,
+        },
+    }
+}
+
+fn with_table_alias(tf: TableFactor, alias: Option<TableAlias>, fallback_subq_alias: &str) -> TableFactor {
+    match tf {
+        TableFactor::Table { name, alias: existing, range } => TableFactor::Table {
+            name,
+            alias: alias.or(existing),
+            range,
+        },
+        TableFactor::FnCall { call, alias: existing, range } => TableFactor::FnCall {
+            call,
+            alias: alias.or(existing),
+            range,
+        },
+        TableFactor::Subquery { stmt, alias: existing, range } => TableFactor::Subquery {
+            stmt,
+            alias: alias.or(existing).or_else(|| {
+                Some(TableAlias {
+                    name: fallback_subq_alias.to_string(),
+                    columns: Vec::new(),
+                })
+            }),
+            range,
+        },
+        TableFactor::Param { name, alias: existing, range } => TableFactor::Param {
+            name,
+            alias: alias.or(existing),
+            range,
+        },
+    }
+}
+
+fn substitute_tf(
+    tf: &TableFactor,
+    map: &HashMap<String, Expr>,
+    table_map: &HashMap<String, TableFactor>,
+) -> TableFactor {
     match tf {
         TableFactor::Table { .. } => tf.clone(),
+        TableFactor::Param { name, alias, .. } => {
+            if let Some(replacement) = table_map.get(name) {
+                with_table_alias(replacement.clone(), alias.clone(), name)
+            } else {
+                tf.clone()
+            }
+        }
         TableFactor::FnCall { call, alias, range } => TableFactor::FnCall {
             call: CallExpr {
                 name: call.name.clone(),
@@ -391,14 +451,18 @@ fn substitute_tf(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
             range: *range,
         },
         TableFactor::Subquery { stmt, alias, range } => TableFactor::Subquery {
-            stmt: Box::new(substitute_stmt(stmt, map)),
+            stmt: Box::new(substitute_stmt(stmt, map, table_map)),
             alias: alias.clone(),
             range: *range,
         },
     }
 }
 
-fn substitute_with(w: &WithClause, map: &HashMap<String, Expr>) -> WithClause {
+fn substitute_with(
+    w: &WithClause,
+    map: &HashMap<String, Expr>,
+    table_map: &HashMap<String, TableFactor>,
+) -> WithClause {
     WithClause {
         recursive: w.recursive,
         ctes: w
@@ -408,7 +472,7 @@ fn substitute_with(w: &WithClause, map: &HashMap<String, Expr>) -> WithClause {
                 name: c.name.clone(),
                 materialized: c.materialized,
                 body: match &c.body {
-                    CteBody::Stmt(s) => CteBody::Stmt(Box::new(substitute_stmt(s, map))),
+                    CteBody::Stmt(s) => CteBody::Stmt(Box::new(substitute_stmt(s, map, table_map))),
                     CteBody::Call(call) => CteBody::Call(CallExpr {
                         name: call.name.clone(),
                         distinct: call.distinct,
@@ -423,10 +487,14 @@ fn substitute_with(w: &WithClause, map: &HashMap<String, Expr>) -> WithClause {
     }
 }
 
-fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
+fn substitute_stmt(
+    stmt: &Stmt,
+    map: &HashMap<String, Expr>,
+    table_map: &HashMap<String, TableFactor>,
+) -> Stmt {
     match stmt {
         Stmt::Select(s) => Stmt::Select(SelectStmt {
-            with: s.with.as_ref().map(|w| substitute_with(w, map)),
+            with: s.with.as_ref().map(|w| substitute_with(w, map, table_map)),
             distinct: s.distinct,
             distinct_on: s.distinct_on.iter().map(|e| substitute_expr(e, map)).collect(),
             projection: s
@@ -434,13 +502,17 @@ fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
                 .iter()
                 .map(|i| substitute_select_item(i, map))
                 .collect(),
-            from: s.from.iter().map(|tf| substitute_tf(tf, map)).collect(),
+            from: s
+                .from
+                .iter()
+                .map(|tf| substitute_tf(tf, map, table_map))
+                .collect(),
             joins: s
                 .joins
                 .iter()
                 .map(|j| JoinClause {
                     kind: j.kind,
-                    table: substitute_tf(&j.table, map),
+                    table: substitute_tf(&j.table, map, table_map),
                     on: j.on.as_ref().map(|e| substitute_expr(e, map)),
                     range: j.range,
                 })
@@ -464,8 +536,8 @@ fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
         Stmt::SetOp(so) => Stmt::SetOp(SetOpStmt {
             op: so.op,
             all: so.all,
-            left: Box::new(substitute_stmt(&so.left, map)),
-            right: Box::new(substitute_stmt(&so.right, map)),
+            left: Box::new(substitute_stmt(&so.left, map, table_map)),
+            right: Box::new(substitute_stmt(&so.right, map, table_map)),
             order_by: so
                 .order_by
                 .iter()
@@ -480,20 +552,24 @@ fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
             range: so.range,
         }),
         Stmt::Update(u) => Stmt::Update(UpdateStmt {
-            with: u.with.as_ref().map(|w| substitute_with(w, map)),
-            target: substitute_tf(&u.target, map),
+            with: u.with.as_ref().map(|w| substitute_with(w, map, table_map)),
+            target: substitute_tf(&u.target, map, table_map),
             assignments: u
                 .assignments
                 .iter()
                 .map(|(c, e)| (c.clone(), substitute_expr(e, map)))
                 .collect(),
-            from: u.from.iter().map(|tf| substitute_tf(tf, map)).collect(),
+            from: u
+                .from
+                .iter()
+                .map(|tf| substitute_tf(tf, map, table_map))
+                .collect(),
             joins: u
                 .joins
                 .iter()
                 .map(|j| JoinClause {
                     kind: j.kind,
-                    table: substitute_tf(&j.table, map),
+                    table: substitute_tf(&j.table, map, table_map),
                     on: j.on.as_ref().map(|e| substitute_expr(e, map)),
                     range: j.range,
                 })
@@ -507,9 +583,13 @@ fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
             range: u.range,
         }),
         Stmt::Delete(d) => Stmt::Delete(DeleteStmt {
-            with: d.with.as_ref().map(|w| substitute_with(w, map)),
-            target: substitute_tf(&d.target, map),
-            using: d.using.iter().map(|tf| substitute_tf(tf, map)).collect(),
+            with: d.with.as_ref().map(|w| substitute_with(w, map, table_map)),
+            target: substitute_tf(&d.target, map, table_map),
+            using: d
+                .using
+                .iter()
+                .map(|tf| substitute_tf(tf, map, table_map))
+                .collect(),
             selection: d.selection.as_ref().map(|e| substitute_expr(e, map)),
             returning: d
                 .returning
@@ -519,15 +599,18 @@ fn substitute_stmt(stmt: &Stmt, map: &HashMap<String, Expr>) -> Stmt {
             range: d.range,
         }),
         Stmt::Insert(i) => Stmt::Insert(InsertStmt {
-            with: i.with.as_ref().map(|w| substitute_with(w, map)),
-            target: substitute_tf(&i.target, map),
+            with: i.with.as_ref().map(|w| substitute_with(w, map, table_map)),
+            target: substitute_tf(&i.target, map, table_map),
             columns: i.columns.clone(),
             values: i
                 .values
                 .iter()
                 .map(|row| row.iter().map(|e| substitute_expr(e, map)).collect())
                 .collect(),
-            query: i.query.as_deref().map(|q| Box::new(substitute_stmt(q, map))),
+            query: i
+                .query
+                .as_deref()
+                .map(|q| Box::new(substitute_stmt(q, map, table_map))),
             returning: i
                 .returning
                 .iter()
@@ -611,6 +694,11 @@ fn collect_used_names_tf(tf: &TableFactor, used: &mut HashSet<String>) {
                 used.insert(a.name.clone());
             }
             collect_used_names(stmt, used);
+        }
+        TableFactor::Param { alias, .. } => {
+            if let Some(a) = alias {
+                used.insert(a.name.clone());
+            }
         }
     }
 }
@@ -707,7 +795,7 @@ impl<'a> Compiler<'a> {
             );
         }
 
-        let mut stmt = substitute_stmt(body, &bind_map);
+        let mut stmt = substitute_stmt(body, &bind_map, &HashMap::new());
         normalize_ctes_stmt(&mut stmt);
         self.expand_statement(&mut stmt, &canonical)?;
 
@@ -742,15 +830,89 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn expand_relation_arg(
+        &self,
+        arg: &Expr,
+        caller_module_path: &Path,
+        param_name: &str,
+    ) -> Result<TableFactor, Vec<Diagnostic>> {
+        match arg {
+            Expr::Column {
+                table: None,
+                name,
+                range,
+            } => Ok(TableFactor::Table {
+                name: name.clone(),
+                alias: None,
+                range: *range,
+            }),
+            Expr::Call(call) => {
+                if let Some((target_path, fn_def)) =
+                    self.project.get_fn(caller_module_path, &call.name)
+                {
+                    let expanded =
+                        self.expand_fn_body(target_path, fn_def, &call.args, caller_module_path)?;
+                    Ok(TableFactor::Subquery {
+                        stmt: Box::new(expanded),
+                        alias: Some(TableAlias {
+                            name: fn_def.name.clone(),
+                            columns: Vec::new(),
+                        }),
+                        range: call.range,
+                    })
+                } else {
+                    Ok(TableFactor::FnCall {
+                        call: call.clone(),
+                        alias: None,
+                        range: call.range,
+                    })
+                }
+            }
+            Expr::Subquery { stmt, range } => {
+                let mut inner = (**stmt).clone();
+                normalize_ctes_stmt(&mut inner);
+                self.expand_statement(&mut inner, caller_module_path)?;
+                Ok(TableFactor::Subquery {
+                    stmt: Box::new(inner),
+                    alias: Some(TableAlias {
+                        name: param_name.to_string(),
+                        columns: Vec::new(),
+                    }),
+                    range: *range,
+                })
+            }
+            Expr::Param { name, range } => Ok(TableFactor::Param {
+                name: name.clone(),
+                alias: None,
+                range: *range,
+            }),
+            _ => Err(vec![Diagnostic::error(
+                format!(
+                    "Expected a table, CTE, or fn call for table parameter '${param_name}'"
+                ),
+                arg.range(),
+            )]),
+        }
+    }
+
     fn expand_fn_body(
         &self,
         target_path: &Path,
         fn_def: &Definition,
         args: &[Expr],
+        caller_module_path: &Path,
     ) -> Result<Stmt, Vec<Diagnostic>> {
-        let mut map = HashMap::new();
+        let mut scalar_map = HashMap::new();
+        let mut table_map = HashMap::new();
         for (param, arg) in fn_def.params.iter().zip(args.iter()) {
-            map.insert(param.name.clone(), coerce_arg(arg, param));
+            if param.is_table() {
+                let expanded_tf =
+                    self.expand_relation_arg(arg, caller_module_path, &param.name)?;
+                scalar_map.insert(param.name.clone(), tf_to_expr(&expanded_tf));
+                table_map.insert(param.name.clone(), expanded_tf);
+            } else {
+                scalar_map.insert(param.name.clone(), coerce_arg(arg, param));
+            }
         }
         let body = fn_def.body.as_ref().ok_or_else(|| {
             vec![Diagnostic::error(
@@ -758,7 +920,7 @@ impl<'a> Compiler<'a> {
                 fn_def.range,
             )]
         })?;
-        let mut substituted = substitute_stmt(body, &map);
+        let mut substituted = substitute_stmt(body, &scalar_map, &table_map);
         normalize_ctes_stmt(&mut substituted);
         self.expand_statement(&mut substituted, target_path)?;
         Ok(substituted)
@@ -793,7 +955,7 @@ impl<'a> Compiler<'a> {
                 .and_then(|m| m.get_def(fn_name))
                 .expect("resolved fn must exist");
             let args = &first_args[&key];
-            let expanded = self.expand_fn_body(target_path, fn_def, args)?;
+            let expanded = self.expand_fn_body(target_path, fn_def, args, module_path)?;
             // Lift rule: if lifted body contains a materialized CTE, emit lifted CTE as materialized
             let is_mat = contains_materialized_cte(&expanded);
             let cte_name = fresh_cte_name(fn_name, &mut used);
@@ -851,8 +1013,8 @@ impl<'a> Compiler<'a> {
             )]);
         };
 
-        for arg in &call.args {
-            if has_column_ref(arg) {
+        for (arg, param) in call.args.iter().zip(fn_def.params.iter()) {
+            if !param.is_table() && has_column_ref(arg) {
                 return Err(vec![Diagnostic::error(
                     format!(
                         "Outer-scope column references in arguments to '{}' are not supported in v1",
@@ -871,7 +1033,13 @@ impl<'a> Compiler<'a> {
             .args
             .iter()
             .zip(fn_def.params.iter())
-            .map(|(a, p)| format_expr(&coerce_arg(a, p)))
+            .map(|(a, p)| {
+                if p.is_table() {
+                    format_expr(a)
+                } else {
+                    format_expr(&coerce_arg(a, p))
+                }
+            })
             .collect();
 
         Ok(Some((
@@ -947,7 +1115,7 @@ impl<'a> Compiler<'a> {
             TableFactor::Subquery { stmt, .. } => {
                 self.count_calls_stmt(stmt, module_path, counts, first_args)?;
             }
-            TableFactor::Table { .. } => {}
+            TableFactor::Table { .. } | TableFactor::Param { .. } => {}
         }
         Ok(())
     }
@@ -977,7 +1145,12 @@ impl<'a> Compiler<'a> {
                         if let Some((target_path, fn_def)) =
                             self.project.get_fn(module_path, &call.name)
                         {
-                            let expanded = self.expand_fn_body(target_path, fn_def, &call.args)?;
+                            let expanded = self.expand_fn_body(
+                                target_path,
+                                fn_def,
+                                &call.args,
+                                module_path,
+                            )?;
                             cte.body = CteBody::Stmt(Box::new(expanded));
                         }
                     }
@@ -1042,7 +1215,8 @@ impl<'a> Compiler<'a> {
                         return Ok(());
                     }
                 }
-                let expanded = self.expand_fn_body(target_path, fn_def, &call.args)?;
+                let expanded =
+                    self.expand_fn_body(target_path, fn_def, &call.args, module_path)?;
                 let subq_alias = alias.clone().unwrap_or(TableAlias {
                     name: fn_def.name.clone(),
                     columns: Vec::new(),
@@ -1056,7 +1230,7 @@ impl<'a> Compiler<'a> {
             TableFactor::Subquery { stmt, .. } => {
                 self.rewrite_stmt(stmt, module_path, lifted_map)?;
             }
-            TableFactor::Table { .. } => {}
+            TableFactor::Table { .. } | TableFactor::Param { .. } => {}
         }
         Ok(())
     }
@@ -1350,6 +1524,7 @@ fn format_table_factor(tf: &TableFactor, indent: usize) -> String {
             let inner = format_stmt(stmt, indent + 1);
             format!("(\n{inner}\n{pad}){}", format_alias(alias))
         }
+        TableFactor::Param { name, alias, .. } => format!("${name}{}", format_alias(alias)),
     }
 }
 

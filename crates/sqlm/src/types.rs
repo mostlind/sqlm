@@ -170,9 +170,17 @@ impl ColumnType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowType {
     pub columns: Vec<ColumnType>,
+    pub rest_from: Vec<String>,
 }
 
 impl RowType {
+    pub fn new(columns: Vec<ColumnType>) -> Self {
+        Self {
+            columns,
+            rest_from: Vec::new(),
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<&ColumnType> {
         self.columns.iter().find(|c| c.name == name)
     }
@@ -188,18 +196,41 @@ impl RowType {
                     nullable: true,
                 })
                 .collect(),
+            rest_from: self.rest_from.clone(),
         }
     }
 
     pub fn format(&self) -> String {
-        let inner = self
-            .columns
-            .iter()
-            .map(ColumnType::format)
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{{{inner}}}")
+        let mut parts: Vec<String> = self.columns.iter().map(ColumnType::format).collect();
+        for param in &self.rest_from {
+            parts.push(format!("..${param}"));
+        }
+        format!("{{{}}}", parts.join(", "))
     }
+}
+
+pub fn format_param_type(p: &Param) -> String {
+    if let Some(spec) = &p.table_spec {
+        let mut parts: Vec<String> = spec
+            .required_columns
+            .iter()
+            .map(|c| {
+                let suffix = if c.nullable { "?" } else { "!" };
+                format!("{} {}{}", c.name, normalize_pg_type(&c.type_sql), suffix)
+            })
+            .collect();
+        if spec.open {
+            parts.push("..".to_string());
+        }
+        format!("table {{{}}}", parts.join(", "))
+    } else {
+        let q = if p.nullable { "?" } else { "" };
+        format!("{}{}", normalize_pg_type(&p.type_sql), q)
+    }
+}
+
+pub fn format_param(p: &Param) -> String {
+    format!("${} {}", p.name, format_param_type(p))
 }
 
 #[derive(Debug, Clone)]
@@ -215,10 +246,7 @@ impl Signature {
         let params = self
             .params
             .iter()
-            .map(|p| {
-                let q = if p.nullable { "?" } else { "" };
-                format!("${} {}{}", p.name, normalize_pg_type(&p.type_sql), q)
-            })
+            .map(format_param)
             .collect::<Vec<_>>()
             .join(", ");
         let ret = match &self.returns {
@@ -232,6 +260,7 @@ impl Signature {
 #[derive(Clone)]
 struct Scope<'a> {
     params: HashMap<String, ValueType>,
+    table_params: HashMap<String, RowType>,
     ctes: HashMap<String, RowType>,
     relations: Vec<(String, RowType)>,
     aliased_sources: HashMap<String, String>,
@@ -239,9 +268,10 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn new(params: HashMap<String, ValueType>) -> Self {
+    fn new(params: HashMap<String, ValueType>, table_params: HashMap<String, RowType>) -> Self {
         Self {
             params,
+            table_params,
             ctes: HashMap::new(),
             relations: Vec::new(),
             aliased_sources: HashMap::new(),
@@ -252,11 +282,18 @@ impl<'a> Scope<'a> {
     fn child(&'a self) -> Self {
         Self {
             params: self.params.clone(),
+            table_params: self.table_params.clone(),
             ctes: self.ctes.clone(),
             relations: Vec::new(),
             aliased_sources: HashMap::new(),
             parent: Some(self),
         }
+    }
+
+    fn get_table_param(&self, name: &str) -> Option<&RowType> {
+        self.table_params
+            .get(name)
+            .or_else(|| self.parent.and_then(|p| p.get_table_param(name)))
     }
 
     fn record_alias(&mut self, source: &TableFactor, resolved_alias: &str) {
@@ -452,9 +489,8 @@ impl<'a> TypeChecker<'a> {
             .tables
             .get(name)
             .ok_or_else(|| Diagnostic::error(format!("Unknown table '{name}'"), range))?;
-        Ok(RowType {
-            columns: tbl
-                .columns
+        Ok(RowType::new(
+            tbl.columns
                 .iter()
                 .map(|c| ColumnType {
                     name: c.name.clone(),
@@ -462,21 +498,58 @@ impl<'a> TypeChecker<'a> {
                     nullable: c.nullable,
                 })
                 .collect(),
-        })
+        ))
     }
 
     fn check_def(&mut self, module_path: &Path, def: &Definition) -> Result<Signature, Vec<Diagnostic>> {
+        let mut table_env = HashMap::new();
+        for p in &def.params {
+            if let Some(spec) = &p.table_spec {
+                let cols = spec
+                    .required_columns
+                    .iter()
+                    .map(|c| ColumnType {
+                        name: c.name.clone(),
+                        pg_type: normalize_pg_type(&c.type_sql),
+                        nullable: c.nullable,
+                    })
+                    .collect();
+                let rest_from = if spec.open {
+                    vec![p.name.clone()]
+                } else {
+                    Vec::new()
+                };
+                table_env.insert(
+                    p.name.clone(),
+                    RowType {
+                        columns: cols,
+                        rest_from,
+                    },
+                );
+            }
+        }
+        self.check_def_with_table_env(module_path, def, table_env)
+    }
+
+    fn check_def_with_table_env(
+        &mut self,
+        module_path: &Path,
+        def: &Definition,
+        table_env: HashMap<String, RowType>,
+    ) -> Result<Signature, Vec<Diagnostic>> {
         let mut param_env = HashMap::new();
         for p in &def.params {
-            param_env.insert(
-                p.name.clone(),
-                ValueType {
-                    pg_type: normalize_pg_type(&p.type_sql),
-                    nullable: p.nullable,
-                },
-            );
+            if !p.is_table() {
+                param_env.insert(
+                    p.name.clone(),
+                    ValueType {
+                        pg_type: normalize_pg_type(&p.type_sql),
+                        nullable: p.nullable,
+                    },
+                );
+            }
         }
-        let scope = Scope::new(param_env);
+        let scope = Scope::new(param_env, table_env);
         let stmt = def.body.as_ref().ok_or_else(|| {
             vec![Diagnostic::error(
                 format!("Missing body in {} '{}'", def.kind.as_str(), def.name),
@@ -498,6 +571,55 @@ impl<'a> TypeChecker<'a> {
             params: def.params.clone(),
             returns,
         })
+    }
+
+    /// Infer the concrete return RowType of a `fn` call expression inside `enclosing_def`
+    /// (used by LSP completions so `from exclude_soft_deleted(users) u` resolves `users`'s columns).
+    pub fn infer_call_in_def(
+        &mut self,
+        call: &CallExpr,
+        module_path: &Path,
+        enclosing_def: &Definition,
+        ctes: &HashMap<String, RowType>,
+    ) -> Option<RowType> {
+        let mut param_env = HashMap::new();
+        let mut table_env = HashMap::new();
+        for p in &enclosing_def.params {
+            if let Some(spec) = &p.table_spec {
+                table_env.insert(
+                    p.name.clone(),
+                    RowType {
+                        columns: spec
+                            .required_columns
+                            .iter()
+                            .map(|c| ColumnType {
+                                name: c.name.clone(),
+                                pg_type: normalize_pg_type(&c.type_sql),
+                                nullable: c.nullable,
+                            })
+                            .collect(),
+                        rest_from: if spec.open {
+                            vec![p.name.clone()]
+                        } else {
+                            Vec::new()
+                        },
+                    },
+                );
+            } else {
+                param_env.insert(
+                    p.name.clone(),
+                    ValueType {
+                        pg_type: normalize_pg_type(&p.type_sql),
+                        nullable: p.nullable,
+                    },
+                );
+            }
+        }
+        let mut scope = Scope::new(param_env, table_env);
+        scope.ctes = ctes.clone();
+        self.infer_fn_call(call, module_path, &scope)
+            .ok()
+            .map(|(_, row)| row)
     }
 
     fn process_with<'b>(
@@ -547,6 +669,49 @@ impl<'a> TypeChecker<'a> {
         Ok(child)
     }
 
+    fn infer_relation_arg(
+        &mut self,
+        arg: &Expr,
+        module_path: &Path,
+        scope: &Scope<'_>,
+        param_name: &str,
+    ) -> Result<RowType, Vec<Diagnostic>> {
+        match arg {
+            Expr::Column {
+                table: None,
+                name,
+                range,
+            } => {
+                if let Some(cte_row) = scope.get_cte(name) {
+                    Ok(cte_row.clone())
+                } else {
+                    self.schema_table_row(name, *range).map_err(|d| vec![d])
+                }
+            }
+            Expr::Call(inner_call) => Ok(self.infer_fn_call(inner_call, module_path, scope)?.1),
+            Expr::Param { name, range } => scope.get_table_param(name).cloned().ok_or_else(|| {
+                vec![Diagnostic::error(
+                    format!("Unknown table parameter '${name}'"),
+                    *range,
+                )]
+            }),
+            Expr::Subquery { stmt, range } => match stmt.as_ref() {
+                Stmt::Select(sel) => self.infer_select(sel, module_path, scope),
+                Stmt::SetOp(set_op) => self.infer_set_op(set_op, module_path, scope),
+                _ => Err(vec![Diagnostic::error(
+                    format!("Subquery passed to '${param_name}' must be a SELECT statement"),
+                    *range,
+                )]),
+            },
+            _ => Err(vec![Diagnostic::error(
+                format!(
+                    "Expected a table, CTE, or fn call for table parameter '${param_name}'"
+                ),
+                arg.range(),
+            )]),
+        }
+    }
+
     fn infer_fn_call(
         &mut self,
         call: &CallExpr,
@@ -555,6 +720,7 @@ impl<'a> TypeChecker<'a> {
     ) -> Result<(String, RowType), Vec<Diagnostic>> {
         if let Some((target_path, target_def)) = self.project.get_fn(module_path, &call.name) {
             let target_path = target_path.clone();
+            let target_def = target_def.clone();
             let target_name = target_def.name.clone();
             let sig = self.infer_definition(&target_path, &target_name)?;
 
@@ -571,59 +737,109 @@ impl<'a> TypeChecker<'a> {
             }
 
             let mut errors = Vec::new();
+            let mut concrete_table_env: HashMap<String, RowType> = HashMap::new();
+
             for (arg, param) in call.args.iter().zip(sig.params.iter()) {
-                match self.infer_expr(arg, module_path, scope, false) {
-                    Ok(arg_type) => {
-                        let is_str_lit = matches!(
-                            arg,
-                            Expr::Literal {
-                                value: Literal::String(_),
-                                ..
+                if let Some(spec) = &param.table_spec {
+                    match self.infer_relation_arg(arg, module_path, scope, &param.name) {
+                        Ok(arg_row) => {
+                            for req in &spec.required_columns {
+                                let req_type = normalize_pg_type(&req.type_sql);
+                                match arg_row.get(&req.name) {
+                                    None => {
+                                        let suffix = if req.nullable { "?" } else { "!" };
+                                        errors.push(Diagnostic::error(
+                                            format!(
+                                                "Relation passed to '${}' of '{}' is missing required column '{} {}{}'",
+                                                param.name, sig.name, req.name, req_type, suffix
+                                            ),
+                                            arg.range(),
+                                        ));
+                                    }
+                                    Some(actual) => {
+                                        if !types_compatible(&actual.pg_type, &req.type_sql, false) {
+                                            errors.push(Diagnostic::error(
+                                                format!(
+                                                    "Column '{}' on relation passed to '${}' of '{}' has type '{}', expected '{}'",
+                                                    req.name, param.name, sig.name, actual.pg_type, req_type
+                                                ),
+                                                arg.range(),
+                                            ));
+                                        }
+                                        if actual.nullable && !req.nullable {
+                                            errors.push(Diagnostic::error(
+                                                format!(
+                                                    "Column '{}' on relation passed to '${}' of '{}' is nullable, but '{}' requires '{} {}!'",
+                                                    req.name, param.name, sig.name, sig.name, req.name, req_type
+                                                ),
+                                                arg.range(),
+                                            ));
+                                        }
+                                    }
+                                }
                             }
-                        );
-                        if !types_compatible(&arg_type.pg_type, &param.type_sql, is_str_lit) {
-                            errors.push(Diagnostic::error(
-                                format!(
-                                    "Argument for '${}' of '{}' has type '{}', expected '{}'",
-                                    param.name,
-                                    sig.name,
-                                    arg_type.pg_type,
-                                    normalize_pg_type(&param.type_sql)
-                                ),
-                                arg.range(),
-                            ));
+                            concrete_table_env.insert(param.name.clone(), arg_row);
                         }
-                        if arg_type.nullable && !param.nullable {
-                            errors.push(Diagnostic::error(
-                                format!(
-                                    "Nullable argument passed to non-null parameter '${}' of '{}'",
-                                    param.name, sig.name
-                                ),
-                                arg.range(),
-                            ));
-                        }
+                        Err(mut diags) => errors.append(&mut diags),
                     }
-                    Err(mut diags) => errors.append(&mut diags),
+                } else {
+                    match self.infer_expr(arg, module_path, scope, false) {
+                        Ok(arg_type) => {
+                            let is_str_lit = matches!(
+                                arg,
+                                Expr::Literal {
+                                    value: Literal::String(_),
+                                    ..
+                                }
+                            );
+                            if !types_compatible(&arg_type.pg_type, &param.type_sql, is_str_lit) {
+                                errors.push(Diagnostic::error(
+                                    format!(
+                                        "Argument for '${}' of '{}' has type '{}', expected '{}'",
+                                        param.name,
+                                        sig.name,
+                                        arg_type.pg_type,
+                                        normalize_pg_type(&param.type_sql)
+                                    ),
+                                    arg.range(),
+                                ));
+                            }
+                            if arg_type.nullable && !param.nullable {
+                                errors.push(Diagnostic::error(
+                                    format!(
+                                        "Nullable argument passed to non-null parameter '${}' of '{}'",
+                                        param.name, sig.name
+                                    ),
+                                    arg.range(),
+                                ));
+                            }
+                        }
+                        Err(mut diags) => errors.append(&mut diags),
+                    }
                 }
             }
             if !errors.is_empty() {
                 return Err(errors);
             }
 
-            let row = sig.returns.unwrap_or(RowType { columns: vec![] });
+            let row = if !concrete_table_env.is_empty() {
+                let instantiated =
+                    self.check_def_with_table_env(&target_path, &target_def, concrete_table_env)?;
+                instantiated.returns.unwrap_or_else(|| RowType::new(vec![]))
+            } else {
+                sig.returns.unwrap_or_else(|| RowType::new(vec![]))
+            };
             return Ok((sig.name, row));
         }
 
         if is_postgres_srf(&call.name) {
             return Ok((
                 call.name.clone(),
-                RowType {
-                    columns: vec![ColumnType {
-                        name: call.name.clone(),
-                        pg_type: "unknown".to_string(),
-                        nullable: false,
-                    }],
-                },
+                RowType::new(vec![ColumnType {
+                    name: call.name.clone(),
+                    pg_type: "unknown".to_string(),
+                    nullable: false,
+                }]),
             ));
         }
 
@@ -660,9 +876,8 @@ impl<'a> TypeChecker<'a> {
                     .unwrap_or(default_alias);
                 if let Some(a) = alias {
                     if !a.columns.is_empty() {
-                        row = RowType {
-                            columns: a
-                                .columns
+                        row = RowType::new(
+                            a.columns
                                 .iter()
                                 .enumerate()
                                 .map(|(i, cname)| {
@@ -676,7 +891,7 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 })
                                 .collect(),
-                        };
+                        );
                     }
                 }
                 Ok((rel_alias, row))
@@ -696,6 +911,19 @@ impl<'a> TypeChecker<'a> {
                     .as_ref()
                     .map(|a| a.name.clone())
                     .unwrap_or_default();
+                Ok((rel_alias, row))
+            }
+            TableFactor::Param { name, alias, range } => {
+                let row = scope.get_table_param(name).cloned().ok_or_else(|| {
+                    vec![Diagnostic::error(
+                        format!("Unknown table parameter '${name}'"),
+                        *range,
+                    )]
+                })?;
+                let rel_alias = alias
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| name.clone());
                 Ok((rel_alias, row))
             }
         }
@@ -751,7 +979,7 @@ impl<'a> TypeChecker<'a> {
             })
             .collect();
 
-        Ok(RowType { columns })
+        Ok(RowType::new(columns))
     }
 
     fn infer_select(
@@ -830,6 +1058,7 @@ impl<'a> TypeChecker<'a> {
         }
 
         let mut out_cols: Vec<ColumnType> = Vec::new();
+        let mut out_rest: Vec<String> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
 
         for item in &sel.projection {
@@ -846,6 +1075,11 @@ impl<'a> TypeChecker<'a> {
                                 out_cols.push(col.clone());
                             }
                         }
+                        for r in &row.rest_from {
+                            if !out_rest.contains(r) {
+                                out_rest.push(r.clone());
+                            }
+                        }
                     }
                 }
                 SelectItem::QualifiedStar { table, range } => {
@@ -858,6 +1092,11 @@ impl<'a> TypeChecker<'a> {
                                 ));
                             } else {
                                 out_cols.push(col.clone());
+                            }
+                        }
+                        for r in &row.rest_from {
+                            if !out_rest.contains(r) {
+                                out_rest.push(r.clone());
                             }
                         }
                     } else {
@@ -893,9 +1132,7 @@ impl<'a> TypeChecker<'a> {
         }
 
         // Validate ORDER BY (SELECT aliases are visible)
-        let alias_row = RowType {
-            columns: out_cols.clone(),
-        };
+        let alias_row = RowType::new(out_cols.clone());
         for item in &sel.order_by {
             if let Expr::Column {
                 table: None, name, ..
@@ -916,7 +1153,10 @@ impl<'a> TypeChecker<'a> {
             return Err(errors);
         }
 
-        Ok(RowType { columns: out_cols })
+        Ok(RowType {
+            columns: out_cols,
+            rest_from: out_rest,
+        })
     }
 
     fn infer_update(
@@ -1096,7 +1336,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
-        Some(RowType { columns: out_cols })
+        Some(RowType::new(out_cols))
     }
 
     fn infer_expr(

@@ -168,7 +168,7 @@ fn generate_python_asyncpg(
         let sig = &entry.signature;
         let row_class = format!("{}Row", to_pascal_case(&entry.name));
 
-        if let Some(RowType { columns }) = &sig.returns {
+        if let Some(RowType { columns, .. }) = &sig.returns {
             needs_dataclass = true;
             body.push_str("@dataclass(frozen=True)\n");
             body.push_str(&format!("class {row_class}:\n"));
@@ -208,7 +208,7 @@ fn generate_python_asyncpg(
             format!("sql, {}", param_names.join(", "))
         };
 
-        if let Some(RowType { columns }) = &sig.returns {
+        if let Some(RowType { columns, .. }) = &sig.returns {
             body.push_str(&format!("    rows = await conn.fetch({call_args})\n"));
             body.push_str("    return [\n");
             body.push_str(&format!("        {row_class}(\n"));
@@ -293,7 +293,7 @@ fn generate_typescript_pg(
         let fn_name = to_camel_case(&entry.name);
         let row_iface = format!("{}Row", to_pascal_case(&entry.name));
 
-        if let Some(RowType { columns }) = &sig.returns {
+        if let Some(RowType { columns, .. }) = &sig.returns {
             out.push_str(&format!("export interface {row_iface} {{\n"));
             for col in columns {
                 let field = to_camel_case(&col.name);
@@ -344,7 +344,7 @@ fn generate_typescript_pg(
             format!(", [{vals}]")
         };
 
-        if let Some(RowType { columns }) = &sig.returns {
+        if let Some(RowType { columns, .. }) = &sig.returns {
             out.push_str(&format!(
                 "  const res = await db.query<Record<string, unknown>>(sql{values_arg});\n"
             ));

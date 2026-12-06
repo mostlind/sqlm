@@ -274,9 +274,8 @@ impl Analysis {
         // 4. Schema table reference: `from users`, `update users`
         if parent.kind() == SyntaxKind::TABLE_REF {
             if let Some(tbl) = self.project.schema.tables.get(name) {
-                let row = RowType {
-                    columns: tbl
-                        .columns
+                let row = RowType::new(
+                    tbl.columns
                         .iter()
                         .map(|c| ColumnType {
                             name: c.name.clone(),
@@ -284,7 +283,7 @@ impl Analysis {
                             nullable: c.nullable,
                         })
                         .collect(),
-                };
+                );
                 return Some(HoverInfo {
                     range: token.text_range(),
                     contents: format!("table {} → {}", tbl.name, row.format()),
@@ -383,13 +382,10 @@ impl Analysis {
                 return def
                     .params
                     .iter()
-                    .map(|p| {
-                        let q = if p.nullable { "?" } else { "" };
-                        CompletionEntry {
-                            label: format!("${}", p.name),
-                            detail: format!("{}{q}", normalize_pg_type(&p.type_sql)),
-                            kind: CompletionKind::Param,
-                        }
+                    .map(|p| CompletionEntry {
+                        label: format!("${}", p.name),
+                        detail: crate::types::format_param_type(p),
+                        kind: CompletionKind::Param,
                     })
                     .collect();
             }
@@ -496,10 +492,9 @@ impl Analysis {
 
         if let Some(def) = enclosing_def(module, offset) {
             for p in &def.params {
-                let q = if p.nullable { "?" } else { "" };
                 items.push(CompletionEntry {
                     label: format!("${}", p.name),
-                    detail: format!("{}{q}", normalize_pg_type(&p.type_sql)),
+                    detail: crate::types::format_param_type(p),
                     kind: CompletionKind::Param,
                 });
             }
@@ -544,10 +539,7 @@ impl Analysis {
         let parameters: Vec<String> = sig
             .params
             .iter()
-            .map(|p| {
-                let q = if p.nullable { "?" } else { "" };
-                format!("${} {}{q}", p.name, normalize_pg_type(&p.type_sql))
-            })
+            .map(crate::types::format_param)
             .collect();
 
         Some(SignatureHelpInfo {
@@ -1094,6 +1086,12 @@ impl Analysis {
             }
         }
 
+        let enc_def = self
+            .project
+            .modules
+            .get(module_path)
+            .and_then(|m| enclosing_def(m, offset));
+
         let mut push_tf = |tf: &TableFactor, nullable_wrap: bool| {
             match tf {
                 TableFactor::Table { name, alias, .. } => {
@@ -1102,16 +1100,17 @@ impl Analysis {
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| name.clone());
                     let row = ctes.get(name).cloned().or_else(|| {
-                        self.project.schema.tables.get(name).map(|tbl| RowType {
-                            columns: tbl
-                                .columns
-                                .iter()
-                                .map(|c| ColumnType {
-                                    name: c.name.clone(),
-                                    pg_type: normalize_pg_type(&c.type_sql),
-                                    nullable: c.nullable,
-                                })
-                                .collect(),
+                        self.project.schema.tables.get(name).map(|tbl| {
+                            RowType::new(
+                                tbl.columns
+                                    .iter()
+                                    .map(|c| ColumnType {
+                                        name: c.name.clone(),
+                                        pg_type: normalize_pg_type(&c.type_sql),
+                                        nullable: c.nullable,
+                                    })
+                                    .collect(),
+                            )
                         })
                     });
                     if let Some(mut r) = row {
@@ -1123,18 +1122,49 @@ impl Analysis {
                 }
                 TableFactor::FnCall { call, alias, .. } => {
                     if let Some((tp, td)) = self.project.get_fn(module_path, &call.name) {
-                        if let Ok(sig) = checker.infer_definition(tp, &td.name) {
-                            if let Some(mut r) = sig.returns {
-                                if nullable_wrap {
-                                    r = r.as_nullable();
-                                }
-                                let rel_alias = alias
-                                    .as_ref()
-                                    .map(|a| a.name.clone())
-                                    .unwrap_or_else(|| td.name.clone());
-                                relations.push((rel_alias, r));
+                        let inferred_row = enc_def
+                            .and_then(|d| checker.infer_call_in_def(call, module_path, d, &ctes))
+                            .or_else(|| {
+                                checker
+                                    .infer_definition(tp, &td.name)
+                                    .ok()
+                                    .and_then(|s| s.returns)
+                            });
+                        if let Some(mut r) = inferred_row {
+                            if nullable_wrap {
+                                r = r.as_nullable();
                             }
+                            let rel_alias = alias
+                                .as_ref()
+                                .map(|a| a.name.clone())
+                                .unwrap_or_else(|| td.name.clone());
+                            relations.push((rel_alias, r));
                         }
+                    }
+                }
+                TableFactor::Param { name, alias, .. } => {
+                    if let Some(spec) = enc_def
+                        .and_then(|d| d.params.iter().find(|p| p.name == *name))
+                        .and_then(|p| p.table_spec.as_ref())
+                    {
+                        let mut r = RowType::new(
+                            spec.required_columns
+                                .iter()
+                                .map(|c| ColumnType {
+                                    name: c.name.clone(),
+                                    pg_type: normalize_pg_type(&c.type_sql),
+                                    nullable: c.nullable,
+                                })
+                                .collect(),
+                        );
+                        if nullable_wrap {
+                            r = r.as_nullable();
+                        }
+                        let rel_alias = alias
+                            .as_ref()
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| name.clone());
+                        relations.push((rel_alias, r));
                     }
                 }
                 TableFactor::Subquery { alias, .. } => {

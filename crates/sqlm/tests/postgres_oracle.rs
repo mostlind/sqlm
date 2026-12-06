@@ -914,6 +914,107 @@ fn test_oracle_init_and_schema_pull() {
 }
 
 #[test]
+fn test_oracle_row_polymorphic_table_params() {
+    let Some(pg) = PgHarness::start("poly_table_params") else {
+        return;
+    };
+
+    let schema_sql = r#"
+        CREATE TABLE users (
+            id bigint PRIMARY KEY,
+            org_id bigint NOT NULL,
+            email text NOT NULL,
+            deleted boolean NOT NULL DEFAULT false
+        );
+        CREATE TABLE posts (
+            id bigint PRIMARY KEY,
+            org_id bigint NOT NULL,
+            title text NOT NULL,
+            deleted boolean NOT NULL DEFAULT false
+        );
+    "#;
+    pg.reset_with_schema(schema_sql);
+    pg.run_sql(
+        r#"
+        INSERT INTO users (id, org_id, email, deleted) VALUES
+            (1, 10, 'alice@example.com', false),
+            (2, 10, 'bob@example.com', true),
+            (3, 20, 'carol@example.com', false);
+        INSERT INTO posts (id, org_id, title, deleted) VALUES
+            (100, 10, 'Hello', false),
+            (101, 10, 'Draft', true);
+        "#,
+    );
+
+    let dir = std::env::temp_dir().join(format!("sqlm_poly_pg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema_path = dir.join("schema.sql");
+    std::fs::write(&schema_path, schema_sql).unwrap();
+
+    let filters = dir.join("filters.sqlm");
+    std::fs::write(
+        &filters,
+        r#"
+        export fn exclude_soft_deleted($rows table { deleted bool!, .. }) as (
+          from $rows
+          where not deleted
+        );
+
+        export fn active_for_org($rows table { deleted bool!, org_id bigint!, .. }, $org_id bigint) as (
+          from exclude_soft_deleted($rows)
+          where org_id = $org_id
+        );
+        "#,
+    )
+    .unwrap();
+
+    let queries = dir.join("queries.sqlm");
+    std::fs::write(
+        &queries,
+        r#"
+        from './filters.sqlm' import exclude_soft_deleted, active_for_org;
+
+        query active_users() as (
+          from exclude_soft_deleted(users)
+          order by id
+        );
+
+        query org10_posts() as (
+          from active_for_org(posts, 10)
+          order by id
+        );
+        "#,
+    )
+    .unwrap();
+
+    let schema = load_schema(&schema_path).unwrap();
+    let project = resolve_project(&[queries.clone()], schema).unwrap();
+    let compiled = Compiler::new(&project).compile_all().unwrap();
+
+    for entry in &compiled {
+        let pg_cols = pg_describe_query_columns(&pg, &entry.sql);
+        let inferred = entry.signature.returns.as_ref().unwrap();
+        assert_row_types_match_pg(&entry.name, inferred, &pg_cols);
+        let rows = pg.query_rows(&format!("{};", entry.sql));
+        assert_non_null_soundness(&entry.name, inferred, &rows);
+    }
+
+    let by_name = |n: &str| compiled.iter().find(|c| c.name == n).unwrap();
+    let user_rows = pg.query_rows(&format!("{};", by_name("active_users").sql));
+    assert_eq!(user_rows.len(), 2);
+    assert_eq!(user_rows[0][2].as_deref(), Some("alice@example.com"));
+    assert_eq!(user_rows[1][2].as_deref(), Some("carol@example.com"));
+
+    let post_rows = pg.query_rows(&format!("{};", by_name("org10_posts").sql));
+    assert_eq!(post_rows.len(), 1);
+    assert_eq!(post_rows[0][2].as_deref(), Some("Hello"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_oracle_unused_type_checker_smoke() {
     // Keep TypeChecker imported for future differential oracle checks
     let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();

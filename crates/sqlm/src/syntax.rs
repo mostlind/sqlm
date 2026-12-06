@@ -21,11 +21,15 @@ pub enum SyntaxKind {
     R_PAREN,
     L_BRACKET,
     R_BRACKET,
+    L_BRACE,
+    R_BRACE,
     COMMA,
     SEMI,
     DOT,
+    DOT_DOT,     // ..
     STAR,
     QUESTION,
+    BANG,        // !
     COLON_COLON, // ::
     EQ,
     NEQ,         // <> or !=
@@ -136,6 +140,8 @@ pub enum SyntaxKind {
     PARAM_LIST,
     PARAM_DEF,
     TYPE_REF,
+    TABLE_TYPE_REF,
+    TABLE_TYPE_COL,
 
     // SQL statement nodes
     WITH_CLAUSE,
@@ -164,6 +170,7 @@ pub enum SyntaxKind {
     TABLE_REF,
     FN_CALL_TABLE,
     SUBQUERY_TABLE,
+    PARAM_TABLE,
     TABLE_ALIAS,
 
     // Expression nodes

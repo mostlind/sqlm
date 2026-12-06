@@ -183,6 +183,7 @@ pub fn lex(input: &str) -> Vec<Token<'_>> {
             let two = &input[pos..pos + 2];
             let two_kind = match two {
                 "::" => Some(SyntaxKind::COLON_COLON),
+                ".." => Some(SyntaxKind::DOT_DOT),
                 "<>" | "!=" => Some(SyntaxKind::NEQ),
                 "<=" => Some(SyntaxKind::LTE),
                 ">=" => Some(SyntaxKind::GTE),
@@ -206,11 +207,14 @@ pub fn lex(input: &str) -> Vec<Token<'_>> {
             b')' => Some(SyntaxKind::R_PAREN),
             b'[' => Some(SyntaxKind::L_BRACKET),
             b']' => Some(SyntaxKind::R_BRACKET),
+            b'{' => Some(SyntaxKind::L_BRACE),
+            b'}' => Some(SyntaxKind::R_BRACE),
             b',' => Some(SyntaxKind::COMMA),
             b';' => Some(SyntaxKind::SEMI),
             b'.' => Some(SyntaxKind::DOT),
             b'*' => Some(SyntaxKind::STAR),
             b'?' => Some(SyntaxKind::QUESTION),
+            b'!' => Some(SyntaxKind::BANG),
             b'=' => Some(SyntaxKind::EQ),
             b'<' => Some(SyntaxKind::LT),
             b'>' => Some(SyntaxKind::GT),

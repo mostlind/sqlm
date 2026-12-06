@@ -21,6 +21,7 @@ Post-v0.1.0 backlog and design topics to revisit after dogfooding `sqlm` on real
 
 ## Tooling & formatter
 
+- [ ] **VS Code "Run SQL" action:** Right-click a `query` / `fn` / `mut` (or CodeLens) to compile and execute it against the configured Postgres database (`DATABASE_URL` / `.env`) and display results in VS Code.
 - [ ] **Formatter (`sqlm fmt`):** Format `.sqlm` files using the lossless `rowan` CST, with an optional `sqlm.toml` setting to enforce one clause order (`from`-first vs standard `select`) per project.
 - [ ] **LSP polish:**
   - Column-level hover (`u.email` shows `text!`) and go-to-definition from a column straight to its `CREATE TABLE` column in `schema.sql`.
