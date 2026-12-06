@@ -16,12 +16,12 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             npm_pkg: darwin-arm64
             vsce_target: darwin-arm64
             bin_name: sqlm
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             npm_pkg: darwin-x64
             vsce_target: darwin-x64
             bin_name: sqlm
@@ -68,9 +68,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
