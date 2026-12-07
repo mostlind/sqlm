@@ -658,6 +658,21 @@ fn test_export_expr_inlining_types_and_diagnostics() {
         hover.doc
     );
 
+    // 7. Data-modifying CTE marked `as not materialized` is rejected with a clear error
+    let bad_dml_cte = dir.join("bad_dml_cte.sqlm");
+    std::fs::write(
+        &bad_dml_cte,
+        "mut purge() as (\n  with d as not materialized (delete from entries where id = 1 returning id)\n  delete from entries using d where entries.id = d.id\n);\n",
+    )
+    .unwrap();
+    let bad_dml_err = resolve_project(&[bad_dml_cte], schema).unwrap_err();
+    assert!(
+        bad_dml_err
+            .iter()
+            .any(|d| d.message.contains("cannot be marked NOT MATERIALIZED")),
+        "{bad_dml_err:?}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

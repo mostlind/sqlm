@@ -126,6 +126,14 @@ fn coerce_arg(arg: &Expr, param: &Param) -> Expr {
     arg.clone()
 }
 
+fn is_dml_cte(cte: &Cte) -> bool {
+    matches!(
+        cte.body,
+        CteBody::Stmt(ref s)
+            if matches!(**s, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Insert(_))
+    )
+}
+
 fn normalize_ctes_stmt(stmt: &mut Stmt) {
     if let Stmt::SetOp(so) = stmt {
         normalize_ctes_stmt(&mut so.left);
@@ -141,7 +149,7 @@ fn normalize_ctes_stmt(stmt: &mut Stmt) {
     };
     if let Some(w) = with_opt {
         for cte in &mut w.ctes {
-            if cte.materialized.is_none() {
+            if cte.materialized.is_none() && !is_dml_cte(cte) {
                 cte.materialized = Some(false);
             }
             if let CteBody::Stmt(s) = &mut cte.body {
@@ -949,16 +957,26 @@ impl<'a> Compiler<'a> {
         stmt: &mut Stmt,
         module_path: &Path,
     ) -> Result<(), Vec<Diagnostic>> {
+        let top_ctes = stmt_cte_names(stmt);
+
         // 1. Count occurrences of each eligible table-position call across this statement
         let mut counts: BTreeMap<CallKey, usize> = BTreeMap::new();
         let mut first_args: HashMap<CallKey, Vec<Expr>> = HashMap::new();
-        self.count_calls_stmt(stmt, module_path, &mut counts, &mut first_args)?;
+        self.count_calls_stmt(
+            stmt,
+            module_path,
+            &HashSet::new(),
+            true,
+            &mut counts,
+            &mut first_args,
+        )?;
 
         // 2. Lift any eligible call with count >= 2 into a CTE (applying the lift rule)
         let mut used: HashSet<String> = self.project.schema.tables.keys().cloned().collect();
         collect_used_names(stmt, &mut used);
 
-        let mut lifted_ctes: Vec<Cte> = Vec::new();
+        let mut lifted_before: Vec<Cte> = Vec::new();
+        let mut lifted_after: Vec<Cte> = Vec::new();
         let mut lifted_map: HashMap<CallKey, String> = HashMap::new();
 
         for (key, count) in counts {
@@ -973,24 +991,31 @@ impl<'a> Compiler<'a> {
                 .and_then(|m| m.get_def(fn_name))
                 .expect("resolved fn must exist");
             let args = &first_args[&key];
+            let depends_on_top_cte =
+                table_arg_references_any(args, &fn_def.params, &top_ctes);
             let expanded = self.expand_fn_body(target_path, fn_def, args, module_path)?;
             // Lift rule: if lifted body contains a materialized CTE, emit lifted CTE as materialized
             let is_mat = contains_materialized_cte(&expanded);
             let cte_name = fresh_cte_name(fn_name, &mut used);
-            lifted_ctes.push(Cte {
+            let cte = Cte {
                 name: cte_name.clone(),
                 materialized: Some(is_mat),
                 body: CteBody::Stmt(Box::new(expanded)),
                 range: TextRange::default(),
-            });
+            };
+            if depends_on_top_cte {
+                lifted_after.push(cte);
+            } else {
+                lifted_before.push(cte);
+            }
             lifted_map.insert(key, cte_name);
         }
 
         // 3. Rewrite bare WITH calls and table-position calls
-        self.rewrite_stmt(stmt, module_path, &lifted_map)?;
+        self.rewrite_stmt(stmt, module_path, &lifted_map, &HashSet::new(), true)?;
 
-        // 4. Prepend lifted CTEs to statement's WITH clause
-        if !lifted_ctes.is_empty() {
+        // 4. Attach lifted CTEs to statement's WITH clause (respecting CTE dependencies)
+        if !lifted_before.is_empty() || !lifted_after.is_empty() {
             fn leftmost_with_mut(stmt: &mut Stmt) -> &mut Option<WithClause> {
                 match stmt {
                     Stmt::Select(s) => &mut s.with,
@@ -1002,12 +1027,16 @@ impl<'a> Compiler<'a> {
             }
             let with_slot = leftmost_with_mut(stmt);
             if let Some(existing) = with_slot {
-                lifted_ctes.append(&mut existing.ctes);
-                existing.ctes = lifted_ctes;
+                let mut combined = lifted_before;
+                combined.append(&mut existing.ctes);
+                combined.append(&mut lifted_after);
+                existing.ctes = combined;
             } else {
+                let mut combined = lifted_before;
+                combined.append(&mut lifted_after);
                 *with_slot = Some(WithClause {
                     recursive: false,
-                    ctes: lifted_ctes,
+                    ctes: combined,
                     range: TextRange::default(),
                 });
             }
@@ -1071,45 +1100,83 @@ impl<'a> Compiler<'a> {
         &self,
         stmt: &Stmt,
         module_path: &Path,
+        shadowed: &HashSet<String>,
+        is_root: bool,
         counts: &mut BTreeMap<CallKey, usize>,
         first_args: &mut HashMap<CallKey, Vec<Expr>>,
     ) -> Result<(), Vec<Diagnostic>> {
+        let own_ctes = stmt_cte_names(stmt);
+        let body_shadowed: HashSet<String> = if is_root {
+            shadowed.clone()
+        } else {
+            shadowed.union(&own_ctes).cloned().collect()
+        };
+        let cte_shadowed: HashSet<String> = shadowed.union(&own_ctes).cloned().collect();
+
         match stmt {
             Stmt::Select(s) => {
                 if let Some(w) = &s.with {
                     for cte in &w.ctes {
                         if let CteBody::Stmt(inner) = &cte.body {
-                            self.count_calls_stmt(inner, module_path, counts, first_args)?;
+                            self.count_calls_stmt(
+                                inner,
+                                module_path,
+                                &cte_shadowed,
+                                false,
+                                counts,
+                                first_args,
+                            )?;
                         }
                     }
                 }
                 for tf in &s.from {
-                    self.count_calls_tf(tf, module_path, counts, first_args)?;
+                    self.count_calls_tf(tf, module_path, &body_shadowed, counts, first_args)?;
                 }
                 for j in &s.joins {
-                    self.count_calls_tf(&j.table, module_path, counts, first_args)?;
+                    self.count_calls_tf(&j.table, module_path, &body_shadowed, counts, first_args)?;
                 }
             }
             Stmt::SetOp(so) => {
-                self.count_calls_stmt(&so.left, module_path, counts, first_args)?;
-                self.count_calls_stmt(&so.right, module_path, counts, first_args)?;
+                self.count_calls_stmt(
+                    &so.left,
+                    module_path,
+                    &body_shadowed,
+                    is_root,
+                    counts,
+                    first_args,
+                )?;
+                self.count_calls_stmt(
+                    &so.right,
+                    module_path,
+                    &body_shadowed,
+                    is_root,
+                    counts,
+                    first_args,
+                )?;
             }
             Stmt::Update(u) => {
                 for tf in &u.from {
-                    self.count_calls_tf(tf, module_path, counts, first_args)?;
+                    self.count_calls_tf(tf, module_path, &body_shadowed, counts, first_args)?;
                 }
                 for j in &u.joins {
-                    self.count_calls_tf(&j.table, module_path, counts, first_args)?;
+                    self.count_calls_tf(&j.table, module_path, &body_shadowed, counts, first_args)?;
                 }
             }
             Stmt::Delete(d) => {
                 for tf in &d.using {
-                    self.count_calls_tf(tf, module_path, counts, first_args)?;
+                    self.count_calls_tf(tf, module_path, &body_shadowed, counts, first_args)?;
                 }
             }
             Stmt::Insert(i) => {
                 if let Some(q) = &i.query {
-                    self.count_calls_stmt(q, module_path, counts, first_args)?;
+                    self.count_calls_stmt(
+                        q,
+                        module_path,
+                        &body_shadowed,
+                        false,
+                        counts,
+                        first_args,
+                    )?;
                 }
             }
         }
@@ -1120,18 +1187,21 @@ impl<'a> Compiler<'a> {
         &self,
         tf: &TableFactor,
         module_path: &Path,
+        shadowed: &HashSet<String>,
         counts: &mut BTreeMap<CallKey, usize>,
         first_args: &mut HashMap<CallKey, Vec<Expr>>,
     ) -> Result<(), Vec<Diagnostic>> {
         match tf {
             TableFactor::FnCall { call, .. } => {
-                if let Some((key, _, _)) = self.call_key(call, module_path)? {
-                    *counts.entry(key.clone()).or_insert(0) += 1;
-                    first_args.entry(key).or_insert_with(|| call.args.clone());
+                if let Some((key, _, fn_def)) = self.call_key(call, module_path)? {
+                    if !table_arg_references_any(&call.args, &fn_def.params, shadowed) {
+                        *counts.entry(key.clone()).or_insert(0) += 1;
+                        first_args.entry(key).or_insert_with(|| call.args.clone());
+                    }
                 }
             }
             TableFactor::Subquery { stmt, .. } => {
-                self.count_calls_stmt(stmt, module_path, counts, first_args)?;
+                self.count_calls_stmt(stmt, module_path, shadowed, false, counts, first_args)?;
             }
             TableFactor::Table { .. } | TableFactor::Param { .. } => {}
         }
@@ -1143,10 +1213,20 @@ impl<'a> Compiler<'a> {
         stmt: &mut Stmt,
         module_path: &Path,
         lifted_map: &HashMap<CallKey, String>,
+        shadowed: &HashSet<String>,
+        is_root: bool,
     ) -> Result<(), Vec<Diagnostic>> {
+        let own_ctes = stmt_cte_names(stmt);
+        let body_shadowed: HashSet<String> = if is_root {
+            shadowed.clone()
+        } else {
+            shadowed.union(&own_ctes).cloned().collect()
+        };
+        let cte_shadowed: HashSet<String> = shadowed.union(&own_ctes).cloned().collect();
+
         if let Stmt::SetOp(so) = stmt {
-            self.rewrite_stmt(&mut so.left, module_path, lifted_map)?;
-            self.rewrite_stmt(&mut so.right, module_path, lifted_map)?;
+            self.rewrite_stmt(&mut so.left, module_path, lifted_map, &body_shadowed, is_root)?;
+            self.rewrite_stmt(&mut so.right, module_path, lifted_map, &body_shadowed, is_root)?;
             for o in &mut so.order_by {
                 self.expand_expr_in_place(&mut o.expr, module_path)?;
             }
@@ -1182,7 +1262,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     CteBody::Stmt(inner) => {
-                        self.rewrite_stmt(inner, module_path, lifted_map)?;
+                        self.rewrite_stmt(inner, module_path, lifted_map, &cte_shadowed, false)?;
                     }
                 }
             }
@@ -1191,10 +1271,10 @@ impl<'a> Compiler<'a> {
         match stmt {
             Stmt::Select(s) => {
                 for tf in &mut s.from {
-                    self.rewrite_tf(tf, module_path, lifted_map)?;
+                    self.rewrite_tf(tf, module_path, lifted_map, &body_shadowed)?;
                 }
                 for j in &mut s.joins {
-                    self.rewrite_tf(&mut j.table, module_path, lifted_map)?;
+                    self.rewrite_tf(&mut j.table, module_path, lifted_map, &body_shadowed)?;
                     if let Some(on) = &mut j.on {
                         self.expand_expr_in_place(on, module_path)?;
                     }
@@ -1228,10 +1308,10 @@ impl<'a> Compiler<'a> {
             }
             Stmt::Update(u) => {
                 for tf in &mut u.from {
-                    self.rewrite_tf(tf, module_path, lifted_map)?;
+                    self.rewrite_tf(tf, module_path, lifted_map, &body_shadowed)?;
                 }
                 for j in &mut u.joins {
-                    self.rewrite_tf(&mut j.table, module_path, lifted_map)?;
+                    self.rewrite_tf(&mut j.table, module_path, lifted_map, &body_shadowed)?;
                     if let Some(on) = &mut j.on {
                         self.expand_expr_in_place(on, module_path)?;
                     }
@@ -1250,7 +1330,7 @@ impl<'a> Compiler<'a> {
             }
             Stmt::Delete(d) => {
                 for tf in &mut d.using {
-                    self.rewrite_tf(tf, module_path, lifted_map)?;
+                    self.rewrite_tf(tf, module_path, lifted_map, &body_shadowed)?;
                 }
                 if let Some(sel) = &mut d.selection {
                     self.expand_expr_in_place(sel, module_path)?;
@@ -1268,7 +1348,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 if let Some(q) = &mut i.query {
-                    self.rewrite_stmt(q, module_path, lifted_map)?;
+                    self.rewrite_stmt(q, module_path, lifted_map, &body_shadowed, false)?;
                 }
                 for item in &mut i.returning {
                     if let SelectItem::Expr { expr, .. } = item {
@@ -1408,6 +1488,7 @@ impl<'a> Compiler<'a> {
         tf: &mut TableFactor,
         module_path: &Path,
         lifted_map: &HashMap<CallKey, String>,
+        shadowed: &HashSet<String>,
     ) -> Result<(), Vec<Diagnostic>> {
         match tf {
             TableFactor::FnCall { call, alias, range } => {
@@ -1415,14 +1496,16 @@ impl<'a> Compiler<'a> {
                 else {
                     return Ok(());
                 };
-                if let Some((key, _, _)) = self.call_key(call, module_path)? {
-                    if let Some(cte_name) = lifted_map.get(&key) {
-                        *tf = TableFactor::Table {
-                            name: cte_name.clone(),
-                            alias: alias.clone(),
-                            range: *range,
-                        };
-                        return Ok(());
+                if !table_arg_references_any(&call.args, &fn_def.params, shadowed) {
+                    if let Some((key, _, _)) = self.call_key(call, module_path)? {
+                        if let Some(cte_name) = lifted_map.get(&key) {
+                            *tf = TableFactor::Table {
+                                name: cte_name.clone(),
+                                alias: alias.clone(),
+                                range: *range,
+                            };
+                            return Ok(());
+                        }
                     }
                 }
                 let expanded =
@@ -1438,12 +1521,51 @@ impl<'a> Compiler<'a> {
                 };
             }
             TableFactor::Subquery { stmt, .. } => {
-                self.rewrite_stmt(stmt, module_path, lifted_map)?;
+                self.rewrite_stmt(stmt, module_path, lifted_map, shadowed, false)?;
             }
             TableFactor::Table { .. } | TableFactor::Param { .. } => {}
         }
         Ok(())
     }
+}
+
+fn stmt_cte_names(stmt: &Stmt) -> HashSet<String> {
+    let with_opt = match stmt {
+        Stmt::Select(s) => s.with.as_ref(),
+        Stmt::SetOp(so) => return stmt_cte_names(&so.left),
+        Stmt::Update(u) => u.with.as_ref(),
+        Stmt::Delete(d) => d.with.as_ref(),
+        Stmt::Insert(i) => i.with.as_ref(),
+    };
+    with_opt
+        .map(|w| w.ctes.iter().map(|c| c.name.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn expr_references_any_table_name(expr: &Expr, names: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Column {
+            table: None, name, ..
+        } => names.contains(name),
+        Expr::Call(c) => c
+            .args
+            .iter()
+            .any(|a| expr_references_any_table_name(a, names)),
+        _ => false,
+    }
+}
+
+fn table_arg_references_any(
+    args: &[Expr],
+    params: &[Param],
+    names: &HashSet<String>,
+) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    args.iter()
+        .zip(params.iter())
+        .any(|(arg, param)| param.is_table() && expr_references_any_table_name(arg, names))
 }
 
 // =============================================================================
@@ -1514,7 +1636,8 @@ fn format_with(w: &WithClause, indent: usize) -> String {
         .map(|c| {
             let mat = match c.materialized {
                 Some(true) => "MATERIALIZED ",
-                Some(false) | None => "NOT MATERIALIZED ",
+                Some(false) => "NOT MATERIALIZED ",
+                None => "",
             };
             let body = match &c.body {
                 CteBody::Stmt(s) => format_stmt(s, indent + 1),

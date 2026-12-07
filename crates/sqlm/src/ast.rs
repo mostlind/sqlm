@@ -621,6 +621,11 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
         }
     }
 
+    // Reject explicit `AS NOT MATERIALIZED` on data-modifying CTEs
+    if let Some(ref stmt) = body {
+        validate_dml_ctes(stmt, errors);
+    }
+
     Some(Definition {
         kind,
         exported,
@@ -631,6 +636,39 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
         doc: extract_leading_doc(node),
         range: node.text_range(),
     })
+}
+
+fn validate_dml_ctes(stmt: &Stmt, errors: &mut Vec<Diagnostic>) {
+    if let Stmt::SetOp(so) = stmt {
+        validate_dml_ctes(&so.left, errors);
+        validate_dml_ctes(&so.right, errors);
+        return;
+    }
+    let with_opt = match stmt {
+        Stmt::Select(s) => s.with.as_ref(),
+        Stmt::Update(u) => u.with.as_ref(),
+        Stmt::Delete(d) => d.with.as_ref(),
+        Stmt::Insert(i) => i.with.as_ref(),
+        Stmt::SetOp(_) => unreachable!(),
+    };
+    if let Some(w) = with_opt {
+        for cte in &w.ctes {
+            if let CteBody::Stmt(ref inner) = cte.body {
+                if matches!(**inner, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Insert(_))
+                    && cte.materialized == Some(false)
+                {
+                    errors.push(Diagnostic::error(
+                        format!(
+                            "Data-modifying CTE '{}' cannot be marked NOT MATERIALIZED (Postgres always materializes data-modifying CTEs)",
+                            cte.name
+                        ),
+                        cte.range,
+                    ));
+                }
+                validate_dml_ctes(inner, errors);
+            }
+        }
+    }
 }
 
 fn extract_leading_doc(node: &SyntaxNode) -> Option<String> {

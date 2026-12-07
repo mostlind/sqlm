@@ -1170,6 +1170,174 @@ fn test_oracle_window_frame_param_substitution() {
 }
 
 #[test]
+fn test_oracle_dedupe_poly_expr_hygiene_and_dml_cte() {
+    let Some(pg) = PgHarness::start("edge_cases_3") else {
+        return;
+    };
+
+    let schema_sql = r#"
+        CREATE TABLE users (
+            id bigint PRIMARY KEY,
+            email text NOT NULL,
+            deleted_at timestamp
+        );
+        CREATE TABLE posts (
+            id bigint PRIMARY KEY,
+            user_id bigint NOT NULL,
+            title text NOT NULL,
+            score double precision NOT NULL,
+            created_at timestamp NOT NULL,
+            deleted_at timestamp
+        );
+    "#;
+    pg.reset_with_schema(schema_sql);
+    pg.run_sql(
+        r#"
+        INSERT INTO users (id, email, deleted_at) VALUES
+            (1, 'alice@example.com', NULL),
+            (2, 'bob@example.com', '2026-11-01 00:00:00');
+        INSERT INTO posts (id, user_id, title, score, created_at, deleted_at) VALUES
+            (10, 1, 'First', 2.0, '2026-11-01 00:00:00', NULL),
+            (11, 1, 'Second', 6.0, '2026-11-03 00:00:00', NULL),
+            (12, 2, 'Deleted', 100.0, '2026-11-02 00:00:00', '2026-11-05 00:00:00');
+        "#,
+    );
+
+    let dir = std::env::temp_dir().join(format!("sqlm_edge3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema_path = dir.join("schema.sql");
+    std::fs::write(&schema_path, schema_sql).unwrap();
+
+    let file = dir.join("edges.sqlm");
+    std::fs::write(
+        &file,
+        r#"
+        export fn live($rows table { deleted_at timestamp?, .. }) as (
+            from $rows
+            where deleted_at is null
+        );
+
+        -- Parameter names intentionally collide with caller column/alias names (`val`, `order_by`)
+        export expr rolling_avg($val double precision?, $order_by timestamp?, $interval interval) as (
+            AVG($val) OVER (
+                ORDER BY $order_by
+                RANGE BETWEEN $interval PRECEDING AND CURRENT ROW
+            )
+        );
+
+        -- 1a. Two calls to `live` with different tables must NOT be merged
+        query live_users_and_posts() as (
+            from live(users) u
+            join live(posts) p on p.user_id = u.id
+            select u.email, p.title
+            order by p.id
+        );
+
+        -- 1b. Two calls to `live` passing a top-level CTE `base` ARE deduped AFTER `base`
+        query dedup_cte_arg() as (
+            with base as (from posts select id, user_id, title, deleted_at)
+            from live(base) a
+            join live(base) b on b.id = a.id
+            select a.id, b.title
+            order by a.id
+        );
+
+        -- 1c. Outer `live(users)` and inner subquery shadowing `users` with a different CTE must NOT be merged
+        query shadowed_cte_not_merged() as (
+            from live(users) u
+            join (
+                with users as (from posts select id, user_id, title, deleted_at)
+                from live(users) p
+                select p.user_id, p.title
+            ) sub on sub.user_id = u.id
+            select u.email, sub.title
+            order by sub.title
+        );
+
+        -- 2. `expr` hygiene: caller has column/alias named `val` and outer ORDER BY
+        query expr_hygiene() as (
+            with src as (from posts where deleted_at is null select id, score as val, created_at)
+            from src
+            select
+                id,
+                val,
+                rolling_avg(val, created_at, '7 days') as order_by
+            order by id desc
+        );
+
+        -- 3. `mut` with bare `with` DML CTE does not emit misleading `NOT MATERIALIZED`
+        mut purge_deleted_posts() as (
+            with removed as (
+                delete from posts where deleted_at is not null returning id
+            )
+            delete from users
+            using removed
+            where users.id = removed.id
+            returning users.id
+        );
+        "#,
+    )
+    .unwrap();
+
+    let schema = load_schema(&schema_path).unwrap();
+    let project = resolve_project(&[file.clone()], schema).unwrap();
+    let compiled = Compiler::new(&project).compile_all().unwrap();
+    let by_name = |n: &str| compiled.iter().find(|c| c.name == n).unwrap();
+
+    // 1a: different tables not merged
+    let q1a = by_name("live_users_and_posts");
+    assert!(!q1a.sql.contains("WITH "), "{}", q1a.sql);
+    let r1a = pg.query_rows(&format!("{};", q1a.sql));
+    assert_eq!(r1a.len(), 2);
+
+    // 1b: top-level CTE arg deduped AFTER `base` in WITH
+    let q1b = by_name("dedup_cte_arg");
+    let base_pos = q1b.sql.find("base AS").expect("base CTE");
+    let lifted_pos = q1b.sql.find("live_1 AS").expect("lifted live_1 CTE");
+    assert!(
+        base_pos < lifted_pos,
+        "lifted CTE must appear after 'base':\n{}",
+        q1b.sql
+    );
+    let r1b = pg.query_rows(&format!("{};", q1b.sql));
+    assert_eq!(r1b.len(), 2);
+
+    // 1c: shadowed CTE not merged with outer schema table
+    let q1c = by_name("shadowed_cte_not_merged");
+    assert!(!q1c.sql.contains("live_1"), "must not merge shadowed CTE:\n{}", q1c.sql);
+    let r1c = pg.query_rows(&format!("{};", q1c.sql));
+    assert_eq!(r1c.len(), 2);
+    assert_eq!(r1c[0][1].as_deref(), Some("First"));
+    assert_eq!(r1c[1][1].as_deref(), Some("Second"));
+
+    // 2: expr hygiene with colliding names and outer ORDER BY
+    let q2 = by_name("expr_hygiene");
+    let r2 = pg.query_rows(&format!("{};", q2.sql));
+    assert_eq!(r2.len(), 2);
+    assert_eq!(r2[0][0].as_deref(), Some("11")); // id DESC -> 11 first, avg(2, 6) = 4
+    assert_eq!(r2[0][2].as_deref(), Some("4"));
+    assert_eq!(r2[1][0].as_deref(), Some("10"));
+    assert_eq!(r2[1][2].as_deref(), Some("2"));
+
+    // 3: DML CTE emits plain `WITH removed AS (` without `NOT MATERIALIZED` and executes in Postgres
+    let m3 = by_name("purge_deleted_posts");
+    assert!(
+        m3.sql.contains("WITH removed AS (\n"),
+        "expected plain `WITH removed AS (` without NOT MATERIALIZED:\n{}",
+        m3.sql
+    );
+    assert!(
+        !m3.sql.contains("NOT MATERIALIZED"),
+        "DML CTE should not emit NOT MATERIALIZED:\n{}",
+        m3.sql
+    );
+    pg.run_sql(&format!("BEGIN;\n{};\nROLLBACK;", m3.sql));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_oracle_unused_type_checker_smoke() {
     // Keep TypeChecker imported for future differential oracle checks
     let schema = load_schema(&fixtures_dir().join("schema.sql")).unwrap();
