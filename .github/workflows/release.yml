@@ -179,11 +179,31 @@ jobs:
           npm ci
           npm version --no-git-tag-version --allow-same-version "$VERSION"
           npm run compile
-          npx @vscode/vsce package --target ${{ matrix.vsce_target }} -o sqlm-${{ matrix.vsce_target }}.vsix
+          npx vsce package --target ${{ matrix.vsce_target }} -o sqlm-${{ matrix.vsce_target }}.vsix
       - uses: actions/upload-artifact@v7
         with:
-          name: vsix-${{ matrix.vsce_target }}
+          name: vsix-platform-${{ matrix.vsce_target }}
           path: editors/vscode/*.vsix
+
+  package-vscode-universal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Package universal VSIX
+        working-directory: editors/vscode
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          npm ci
+          npm version --no-git-tag-version --allow-same-version "$VERSION"
+          npm run compile
+          npx vsce package -o sqlm.vsix
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vsix-universal
+          path: editors/vscode/sqlm.vsix
 
   publish-vscode:
     needs: package-vscode
@@ -198,14 +218,41 @@ jobs:
           node-version: "22"
       - uses: actions/download-artifact@v8
         with:
-          pattern: vsix-*
+          pattern: vsix-platform-*
           path: dist-vsix
           merge-multiple: true
       - name: Publish platform VSIXs to VS Code Marketplace via OIDC
         run: npx @vscode/vsce publish --oidc --packagePath dist-vsix/*.vsix
 
+  publish-openvsx:
+    needs: package-vscode
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: vsix-platform-*
+          path: dist-vsix
+          merge-multiple: true
+      - name: Publish platform VSIXs to Open VSX
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then
+            echo "::notice::Skipping Open VSX publish because secrets.OVSX_PAT is not configured."
+            exit 0
+          fi
+          for vsix in dist-vsix/*.vsix; do
+            echo "Publishing $vsix to Open VSX..."
+            npx --yes ovsx publish "$vsix" -p "$OVSX_PAT"
+          done
+
   github-release:
-    needs: [build-binaries, build-wheels, package-vscode]
+    needs: [build-binaries, build-wheels, package-vscode, package-vscode-universal]
     runs-on: ubuntu-latest
     permissions:
       contents: write

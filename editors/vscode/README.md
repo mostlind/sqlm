@@ -11,6 +11,11 @@ Syntax highlighting and language server support for `.sqlm` modular Postgres SQL
 - **sqlm: Show Compiled SQL** command to preview compiled plain Postgres SQL side-by-side.
 - Context-aware completion (`alias.`, `$params`, tables/functions, keywords, module import paths, and exported functions), signature help, find references, and workspace-wide rename.
 
+## Installation
+
+- **VS Code:** Install from the Visual Studio Marketplace.
+- **Antigravity IDE / Cursor / VSCodium:** Install from Open VSX or sideload a `.vsix` from GitHub Releases (`Extensions` -> `...` -> `Install from VSIX...`, or `antigravity --install-extension sqlm-<target>.vsix`).
+
 ## Settings
 
-- `sqlm.serverPath`: Optional custom path to the `sqlm` binary. Packaged platform installs bundle the `sqlm` binary automatically.
+- `sqlm.serverPath`: Optional custom path to the `sqlm` binary. Packaged platform installs bundle the `sqlm` binary automatically. If `sqlm` is not installed, syntax highlighting still works without the language server.

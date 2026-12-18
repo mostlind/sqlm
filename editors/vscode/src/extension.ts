@@ -45,15 +45,6 @@ export async function activate(
     documentSelector: [{ scheme: "file", language: "sqlm" }],
   };
 
-  client = new LanguageClient(
-    "sqlm",
-    "sqlm Language Server",
-    serverOptions,
-    clientOptions,
-  );
-
-  await client.start();
-
   const showCompiledCmd = vscode.commands.registerCommand(
     "sqlm.showCompiledSql",
     async () => {
@@ -64,7 +55,10 @@ export async function activate(
         );
         return;
       }
-      if (!client) {
+      if (!client || !client.isRunning()) {
+        vscode.window.showWarningMessage(
+          "sqlm language server is not running. Install the sqlm CLI or set sqlm.serverPath in settings.",
+        );
         return;
       }
 
@@ -90,6 +84,23 @@ export async function activate(
   );
 
   context.subscriptions.push(showCompiledCmd);
+
+  client = new LanguageClient(
+    "sqlm",
+    "sqlm Language Server",
+    serverOptions,
+    clientOptions,
+  );
+
+  try {
+    await client.start();
+  } catch (err) {
+    client = undefined;
+    const message = err instanceof Error ? err.message : String(err);
+    vscode.window.showWarningMessage(
+      `sqlm language server could not start (${serverPath}): ${message}. Syntax highlighting remains active; install sqlm or configure "sqlm.serverPath" to enable diagnostics and hover.`,
+    );
+  }
 }
 
 export async function deactivate(): Promise<void> {

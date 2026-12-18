@@ -15,6 +15,13 @@
   "categories": [
     "Programming Languages"
   ],
+  "keywords": [
+    "sqlm",
+    "sql",
+    "postgres",
+    "postgresql",
+    "modular-sql"
+  ],
   "activationEvents": [
     "onLanguage:sqlm"
   ],
@@ -22,7 +29,8 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
@@ -30,6 +38,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
     "typescript": "^5.7.0"
   },
   "contributes": {

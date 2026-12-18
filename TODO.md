@@ -31,5 +31,5 @@ Post-v0.1.0 backlog and design topics to revisit after dogfooding `sqlm` on real
 
 ## Release & distribution
 
-- [ ] Package and smoke-test a platform `.vsix` locally with the bundled `sqlm` binary (`vsce package --target`).
+- [x] Package and smoke-test a platform `.vsix` locally with the bundled `sqlm` binary (`./scripts/package-vsix.sh` / `vsce package --target`).
 - [ ] Cut `v0.1.0` tag and verify `.github/workflows/release.yml` (GitHub Releases, Homebrew tap, PyPI wheels via `maturin`, npm platform packages, VS Code Marketplace / Open VSX).

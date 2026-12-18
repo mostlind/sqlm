@@ -71,10 +71,26 @@
       "patterns": [
         { "include": "#comments" },
         { "include": "#parameters" },
+        {
+          "name": "storage.type.table.sqlm",
+          "match": "(?i)\\btable\\b"
+        },
         { "include": "#types" },
         {
           "name": "keyword.operator.nullable.sqlm",
-          "match": "\\?"
+          "match": "[?!]"
+        },
+        {
+          "name": "keyword.operator.rest.sqlm",
+          "match": "\\.\\."
+        },
+        {
+          "name": "punctuation.section.braces.begin.sqlm",
+          "match": "\\{"
+        },
+        {
+          "name": "punctuation.section.braces.end.sqlm",
+          "match": "\\}"
         },
         {
           "name": "punctuation.separator.comma.sqlm",

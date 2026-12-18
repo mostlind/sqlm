@@ -16,12 +16,39 @@ pub fn normalize_pg_type(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    let base = if let Some(idx) = cleaned.find('(') {
-        cleaned[..idx].trim()
-    } else {
-        cleaned.as_str()
+
+    // Peel off trailing array brackets (`[]`, `[][]`, ` []`) before stripping modifiers
+    let mut without_arrays = cleaned.as_str();
+    let mut array_dims = 0usize;
+    while let Some(before_close) = without_arrays.strip_suffix(']') {
+        let Some(before_open) = before_close.trim_end().strip_suffix('[') else {
+            break;
+        };
+        without_arrays = before_open.trim_end();
+        array_dims += 1;
+    }
+
+    // Strip parenthesized type modifiers while preserving trailing qualifiers
+    // (e.g. `varchar(255)` -> `varchar`, `timestamp(6) with time zone` -> `timestamp with time zone`)
+    let base = match without_arrays.find('(') {
+        Some(open) => {
+            let prefix = without_arrays[..open].trim();
+            match without_arrays[open + 1..].find(')') {
+                Some(rel_close) => {
+                    let suffix = without_arrays[open + 1 + rel_close + 1..].trim();
+                    if suffix.is_empty() {
+                        prefix.to_string()
+                    } else {
+                        format!("{prefix} {suffix}")
+                    }
+                }
+                None => prefix.to_string(),
+            }
+        }
+        None => without_arrays.to_string(),
     };
-    let mapped = match base {
+
+    let mapped = match base.as_str() {
         "int8" | "bigint" => "bigint",
         "int4" | "int" | "integer" => "integer",
         "int2" | "smallint" => "smallint",
@@ -42,7 +69,17 @@ pub fn normalize_pg_type(raw: &str) -> String {
         "bytea" => "bytea",
         other => other,
     };
-    mapped.to_string()
+
+    if array_dims == 0 {
+        mapped.to_string()
+    } else {
+        let mut out = String::with_capacity(mapped.len() + array_dims * 2);
+        out.push_str(mapped);
+        for _ in 0..array_dims {
+            out.push_str("[]");
+        }
+        out
+    }
 }
 
 fn numeric_rank(pg_type: &str) -> Option<u8> {
@@ -1967,5 +2004,27 @@ fn default_output_name(expr: &Expr) -> String {
         Expr::Extract { .. } => "extract".to_string(),
         Expr::Paren { inner, .. } => default_output_name(inner),
         _ => "?column?".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_pg_type;
+
+    #[test]
+    fn normalize_pg_type_arrays_and_modifiers() {
+        assert_eq!(normalize_pg_type("varchar(255)"), "text");
+        assert_eq!(normalize_pg_type("varchar(255)[]"), "text[]");
+        assert_eq!(normalize_pg_type("character varying(255)[]"), "text[]");
+        assert_eq!(normalize_pg_type("numeric(10, 2)[]"), "numeric[]");
+        assert_eq!(normalize_pg_type("int4[]"), "integer[]");
+        assert_eq!(normalize_pg_type("INT8[][]"), "bigint[][]");
+        assert_eq!(normalize_pg_type("text []"), "text[]");
+        assert_eq!(normalize_pg_type("double precision[]"), "double precision[]");
+        assert_eq!(normalize_pg_type("vector(1536)"), "vector");
+        assert_eq!(normalize_pg_type("vector(1536)[]"), "vector[]");
+        assert_eq!(normalize_pg_type("geometry(Point, 4326)"), "geometry");
+        assert_eq!(normalize_pg_type("timestamp(6) with time zone"), "timestamptz");
+        assert_eq!(normalize_pg_type("timestamp(6) with time zone[]"), "timestamptz[]");
     }
 }

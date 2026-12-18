@@ -196,9 +196,9 @@ sqlm lsp
 
 Run `sqlm <command> --help` for detailed flags and examples.
 
-## Editor support (VS Code)
+## Editor support (VS Code, Antigravity IDE, Cursor, Open VSX)
 
-The VS Code extension in [editors/vscode](editors/vscode) provides:
+The extension in [editors/vscode](editors/vscode) works in VS Code, Antigravity IDE, Cursor, Windsurf, VSCodium, and any other VS Code-compatible editor. It provides:
 
 - TextMate syntax highlighting for `.sqlm`
 - Live diagnostics (parse, resolve, type, and nullability errors)
@@ -207,6 +207,36 @@ The VS Code extension in [editors/vscode](editors/vscode) provides:
 - **sqlm: Show Compiled SQL** command (opens compiled SQL side-by-side)
 - Context-aware completion (`alias.`, `$params`, tables/functions, keywords, file import paths, and exported function names)
 - Signature help, workspace-wide find references, and rename
+
+### Installing from a release `.vsix` or Open VSX
+
+Each tagged release (`v*`) publishes platform-specific `.vsix` packages (with the `sqlm` binary bundled) to GitHub Releases, the VS Code Marketplace, and Open VSX (when `OVSX_PAT` is configured), plus a universal `sqlm.vsix` fallback on GitHub Releases.
+
+To install a downloaded `.vsix` manually in **Antigravity IDE**, **VS Code**, or **Cursor**:
+
+1. Open the Extensions view (`Cmd+Shift+X` / `Ctrl+Shift+X`).
+2. Click the **`...`** menu in the top-right corner and choose **Install from VSIX...**.
+3. Select the `.vsix` file (for example `sqlm-darwin-arm64.vsix` on Apple Silicon macOS).
+
+Or install from the command line:
+
+```sh
+antigravity --install-extension sqlm-darwin-arm64.vsix
+# or: code --install-extension sqlm-darwin-arm64.vsix
+```
+
+### Building a `.vsix` locally
+
+```sh
+# Build a platform .vsix with the release `sqlm` binary bundled (writes dist/sqlm-<target>.vsix)
+./scripts/package-vsix.sh
+
+# Build and install directly into Antigravity IDE / VS Code / Cursor
+./scripts/package-vsix.sh --install antigravity
+
+# Or build a universal .vsix without bundling the binary (syntax highlighting + `sqlm` from PATH)
+./scripts/package-vsix.sh --universal
+```
 
 ### Local VS Code dev setup
 
@@ -221,7 +251,7 @@ cd editors/vscode && npm install && npm run compile
 ln -s "$PWD" ~/.vscode/extensions/sqlm-0.1.0
 ```
 
-Set `"sqlm.serverPath": "/path/to/target/debug/sqlm"` in `.vscode/settings.json` and reload VS Code.
+Set `"sqlm.serverPath": "/path/to/target/debug/sqlm"` in `.vscode/settings.json` and reload the editor.
 
 ## Repository layout
 
