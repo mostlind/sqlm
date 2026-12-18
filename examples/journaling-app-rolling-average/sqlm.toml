@@ -1,7 +1,7 @@
 schema = ".sqlm/schema.sql"
 dialect = "postgres"
 database_url_env = "DATABASE_URL"
-sources = ["sqlm"]
+sources = ["src"]
 
 [[gen]]
 lang = "python"
