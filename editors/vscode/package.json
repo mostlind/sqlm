@@ -23,7 +23,8 @@
     "modular-sql"
   ],
   "activationEvents": [
-    "onLanguage:sqlm"
+    "onLanguage:sqlm",
+    "onLanguage:sqlm-toml"
   ],
   "main": "./out/extension.js",
   "scripts": {
@@ -53,6 +54,17 @@
           ".sqlm"
         ],
         "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "sqlm-toml",
+        "aliases": [
+          "sqlm.toml",
+          "sqlm Config"
+        ],
+        "filenames": [
+          "sqlm.toml"
+        ],
+        "configuration": "./toml-language-configuration.json"
       }
     ],
     "grammars": [
@@ -60,6 +72,11 @@
         "language": "sqlm",
         "scopeName": "source.sqlm",
         "path": "./syntaxes/sqlm.tmLanguage.json"
+      },
+      {
+        "language": "sqlm-toml",
+        "scopeName": "source.toml.sqlm",
+        "path": "./syntaxes/sqlm-toml.tmLanguage.json"
       }
     ],
     "commands": [

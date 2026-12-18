@@ -6,7 +6,7 @@ use rowan::TextRange;
 use crate::ast::{
     CallExpr, Cte, CteBody, DefKind, Definition, DeleteStmt, Expr, InsertStmt, JoinClause,
     JoinKind, Literal, OrderItem, Param, SelectItem, SelectStmt, SetOpStmt, Stmt, TableAlias,
-    TableFactor, UpdateStmt, WithClause,
+    TableFactor, UpdateStmt, WithClause, sql_ident,
 };
 use crate::diagnostic::Diagnostic;
 use crate::resolver::{ResolvedProject, is_postgres_srf};
@@ -295,6 +295,7 @@ fn substitute_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
         },
         Expr::Call(c) => Expr::Call(CallExpr {
             name: c.name.clone(),
+            raw_name: c.raw_name.clone(),
             distinct: c.distinct,
             args: c.args.iter().map(|a| substitute_expr(a, map)).collect(),
             range: c.range,
@@ -467,6 +468,7 @@ fn substitute_tf(
         TableFactor::FnCall { call, alias, range } => TableFactor::FnCall {
             call: CallExpr {
                 name: call.name.clone(),
+                raw_name: call.raw_name.clone(),
                 distinct: call.distinct,
                 args: call.args.iter().map(|a| substitute_expr(a, map)).collect(),
                 range: call.range,
@@ -499,6 +501,7 @@ fn substitute_with(
                     CteBody::Stmt(s) => CteBody::Stmt(Box::new(substitute_stmt(s, map, table_map))),
                     CteBody::Call(call) => CteBody::Call(CallExpr {
                         name: call.name.clone(),
+                        raw_name: call.raw_name.clone(),
                         distinct: call.distinct,
                         args: call.args.iter().map(|a| substitute_expr(a, map)).collect(),
                         range: call.range,
@@ -1643,7 +1646,7 @@ fn format_with(w: &WithClause, indent: usize) -> String {
                 CteBody::Stmt(s) => format_stmt(s, indent + 1),
                 CteBody::Call(call) => format_call(call),
             };
-            format!("{} AS {}(\n{}\n{})", c.name, mat, body, pad)
+            format!("{} AS {}(\n{}\n{})", sql_ident(&c.name), mat, body, pad)
         })
         .collect::<Vec<_>>()
         .join(&format!(",\n{pad}"));
@@ -1752,7 +1755,7 @@ fn format_update(u: &UpdateStmt, indent: usize) -> String {
     let sets = u
         .assignments
         .iter()
-        .map(|(c, e)| format!("{c} = {}", format_expr(e)))
+        .map(|(c, e)| format!("{} = {}", sql_ident(c), format_expr(e)))
         .collect::<Vec<_>>()
         .join(", ");
     out.push_str(&format!("{pad}UPDATE {target}\n{pad}SET {sets}"));
@@ -1839,9 +1842,10 @@ fn format_insert(i: &InsertStmt, indent: usize) -> String {
 fn format_alias(alias: &Option<TableAlias>) -> String {
     match alias {
         Some(a) if !a.columns.is_empty() => {
-            format!(" AS {}({})", a.name, a.columns.join(", "))
+            let cols: Vec<String> = a.columns.iter().map(|c| sql_ident(c)).collect();
+            format!(" AS {}({})", sql_ident(&a.name), cols.join(", "))
         }
-        Some(a) => format!(" AS {}", a.name),
+        Some(a) => format!(" AS {}", sql_ident(&a.name)),
         None => String::new(),
     }
 }
@@ -1849,7 +1853,9 @@ fn format_alias(alias: &Option<TableAlias>) -> String {
 fn format_table_factor(tf: &TableFactor, indent: usize) -> String {
     let pad = indent_str(indent);
     match tf {
-        TableFactor::Table { name, alias, .. } => format!("{name}{}", format_alias(alias)),
+        TableFactor::Table { name, alias, .. } => {
+            format!("{}{}", sql_ident(name), format_alias(alias))
+        }
         TableFactor::FnCall { call, alias, .. } => {
             format!("{}{}", format_call(call), format_alias(alias))
         }
@@ -1864,9 +1870,9 @@ fn format_table_factor(tf: &TableFactor, indent: usize) -> String {
 fn format_select_item(item: &SelectItem) -> String {
     match item {
         SelectItem::Star { .. } => "*".to_string(),
-        SelectItem::QualifiedStar { table, .. } => format!("{table}.*"),
+        SelectItem::QualifiedStar { table, .. } => format!("{}.*", sql_ident(table)),
         SelectItem::Expr { expr, alias, .. } => match alias {
-            Some(a) => format!("{} AS {a}", format_expr(expr)),
+            Some(a) => format!("{} AS {}", format_expr(expr), sql_ident(a)),
             None => format_expr(expr),
         },
     }
@@ -1880,7 +1886,7 @@ fn format_call(call: &CallExpr) -> String {
         .map(format_expr)
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{}({dist}{args})", call.name)
+    format!("{}({dist}{args})", call.raw_name)
 }
 
 pub fn format_expr(expr: &Expr) -> String {
@@ -1904,8 +1910,8 @@ pub fn format_expr(expr: &Expr) -> String {
         Expr::Param { name, .. } => format!("${name}"),
         Expr::BindParam { index, .. } => format!("${index}"),
         Expr::Column { table, name, .. } => match table {
-            Some(t) => format!("{t}.{name}"),
-            None => name.clone(),
+            Some(t) => format!("{}.{}", sql_ident(t), sql_ident(name)),
+            None => sql_ident(name),
         },
         Expr::Star { .. } => "*".to_string(),
         Expr::Paren { inner, .. } => format!("({})", format_expr(inner)),

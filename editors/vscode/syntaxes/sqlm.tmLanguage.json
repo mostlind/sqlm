@@ -31,7 +31,7 @@
       ]
     },
     "imports": {
-      "match": "(?i)^\\s*(from)\\s+('(?:''|[^'])*'|\"(?:\"\"|[^\"])*\")\\s+(import)\\b([^;]*?)(;)",
+      "match": "(?i)^\\s*(from)\\s+('(?:''|[^'])*'|\"(?:\"\"|[^\"])*\")\\s+(import|export)\\b([^;]*?)(;)",
       "captures": {
         "1": { "name": "keyword.control.from.sqlm" },
         "2": { "name": "string.quoted.single.sqlm" },

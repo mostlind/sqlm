@@ -27,6 +27,15 @@ impl Diagnostic {
         }
     }
 
+    pub fn warning(message: impl Into<String>, range: TextRange) -> Self {
+        Self {
+            severity: Severity::Warning,
+            message: message.into(),
+            range,
+            path: None,
+        }
+    }
+
     pub fn with_path(mut self, path: PathBuf) -> Self {
         self.path = Some(path);
         self

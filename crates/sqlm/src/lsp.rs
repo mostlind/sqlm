@@ -61,6 +61,25 @@ impl Backend {
             .or_else(|| std::fs::read_to_string(&path).ok())
             .unwrap_or_default();
 
+        if is_sqlm_toml(&path) {
+            let root = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let diags = match crate::config::parse_config(&source, root) {
+                Ok(_) => Vec::new(),
+                Err(msg) => vec![Diagnostic {
+                    range: toml_error_range(&source, &msg),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    source: Some("sqlm".to_string()),
+                    message: msg,
+                    ..Diagnostic::default()
+                }],
+            };
+            self.client.publish_diagnostics(uri, diags, None).await;
+            return;
+        }
+
         let analysis = Analysis::for_file(&path, None, &overrides);
         let diags: Vec<Diagnostic> = analysis
             .diagnostics_for(&path)
@@ -180,6 +199,9 @@ impl LanguageServer for Backend {
         let Some(path) = uri_to_path(uri) else {
             return Ok(None);
         };
+        if is_sqlm_toml(&path) {
+            return Ok(None);
+        }
         let overrides = self.documents.read().await.clone();
         let source = overrides
             .get(&path)
@@ -216,6 +238,9 @@ impl LanguageServer for Backend {
         let Some(path) = uri_to_path(uri) else {
             return Ok(None);
         };
+        if is_sqlm_toml(&path) {
+            return Ok(None);
+        }
         let overrides = self.documents.read().await.clone();
         let source = overrides
             .get(&path)
@@ -250,6 +275,9 @@ impl LanguageServer for Backend {
         let Some(path) = uri_to_path(uri) else {
             return Ok(None);
         };
+        if is_sqlm_toml(&path) {
+            return Ok(None);
+        }
         let overrides = self.documents.read().await.clone();
         let source = overrides
             .get(&path)
@@ -280,6 +308,7 @@ impl LanguageServer for Backend {
                     kind: Some(match e.kind {
                         CompletionKind::File => CompletionItemKind::FILE,
                         CompletionKind::Folder => CompletionItemKind::FOLDER,
+                        CompletionKind::Module => CompletionItemKind::MODULE,
                         CompletionKind::Column => CompletionItemKind::FIELD,
                         CompletionKind::Function => CompletionItemKind::FUNCTION,
                         CompletionKind::Table => CompletionItemKind::STRUCT,
@@ -304,6 +333,9 @@ impl LanguageServer for Backend {
         let Some(path) = uri_to_path(uri) else {
             return Ok(None);
         };
+        if is_sqlm_toml(&path) {
+            return Ok(None);
+        }
         let overrides = self.documents.read().await.clone();
         let source = overrides
             .get(&path)
@@ -344,6 +376,9 @@ impl LanguageServer for Backend {
         let Some(path) = uri_to_path(uri) else {
             return Ok(None);
         };
+        if is_sqlm_toml(&path) {
+            return Ok(None);
+        }
         let overrides = self.documents.read().await.clone();
         let source = overrides
             .get(&path)
@@ -381,6 +416,9 @@ impl LanguageServer for Backend {
         let Some(path) = uri_to_path(uri) else {
             return Ok(None);
         };
+        if is_sqlm_toml(&path) {
+            return Ok(None);
+        }
         let overrides = self.documents.read().await.clone();
         let source = overrides
             .get(&path)
@@ -524,10 +562,44 @@ fn text_range_to_lsp(source: &str, range: TextRange) -> Range {
     )
 }
 
+fn is_sqlm_toml(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some("sqlm.toml")
+}
+
+/// Extract a 0-based LSP range from a `toml` error message like `... at line 12 column 5`.
+fn toml_error_range(source: &str, msg: &str) -> Range {
+    if let Some(idx) = msg.find("at line ") {
+        let rest = &msg[idx + "at line ".len()..];
+        let mut parts = rest.split_whitespace();
+        let line_num: Option<u32> = parts.next().and_then(|s| s.parse().ok());
+        let col_num: Option<u32> = parts
+            .next()
+            .filter(|&w| w == "column")
+            .and_then(|_| parts.next())
+            .and_then(|s| s.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok());
+        if let Some(line1) = line_num {
+            let line = line1.saturating_sub(1);
+            let col = col_num.unwrap_or(1).saturating_sub(1);
+            let line_len = source
+                .lines()
+                .nth(line as usize)
+                .map(|l| l.encode_utf16().count() as u32)
+                .unwrap_or(col + 1);
+            let end_col = line_len.max(col + 1);
+            return Range::new(Position::new(line, col), Position::new(line, end_col));
+        }
+    }
+    Range::new(Position::new(0, 0), Position::new(0, 1))
+}
+
 fn to_lsp_diagnostic(source: &str, diag: &SqlmDiag) -> Diagnostic {
+    let severity = match diag.severity {
+        crate::diagnostic::Severity::Error => DiagnosticSeverity::ERROR,
+        crate::diagnostic::Severity::Warning => DiagnosticSeverity::WARNING,
+    };
     Diagnostic {
         range: text_range_to_lsp(source, diag.range),
-        severity: Some(DiagnosticSeverity::ERROR),
+        severity: Some(severity),
         source: Some("sqlm".to_string()),
         message: diag.message.clone(),
         ..Diagnostic::default()

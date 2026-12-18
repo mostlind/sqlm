@@ -10,6 +10,7 @@ pub struct Module {
     pub path: PathBuf,
     pub source: String,
     pub imports: Vec<ImportStmt>,
+    pub reexports: Vec<ImportStmt>,
     pub definitions: Vec<Definition>,
 }
 
@@ -281,6 +282,7 @@ pub struct InsertStmt {
 #[derive(Debug, Clone)]
 pub struct CallExpr {
     pub name: String,
+    pub raw_name: String,
     pub distinct: bool,
     pub args: Vec<Expr>,
     pub range: TextRange,
@@ -437,13 +439,18 @@ pub fn lower_module(
 ) -> (Module, Vec<Diagnostic>) {
     let mut errors = Vec::new();
     let mut imports = Vec::new();
+    let mut reexports = Vec::new();
     let mut definitions = Vec::new();
 
     for child in root.children() {
         match child.kind() {
             SyntaxKind::IMPORT_STMT => {
-                if let Some(imp) = lower_import(&child) {
-                    imports.push(imp);
+                if let Some((imp, is_export)) = lower_import(&child) {
+                    if is_export {
+                        reexports.push(imp);
+                    } else {
+                        imports.push(imp);
+                    }
                 }
             }
             SyntaxKind::DEF_ITEM => {
@@ -460,6 +467,7 @@ pub fn lower_module(
             path,
             source,
             imports,
+            reexports,
             definitions,
         },
         errors,
@@ -485,15 +493,37 @@ pub fn unquote_string(raw: &str) -> String {
     }
 }
 
-fn ident_text(tok: &SyntaxToken) -> String {
+/// Fold an identifier token using Postgres rules: double-quoted identifiers
+/// preserve exact case (unescaping `""`), while unquoted identifiers fold to
+/// ASCII lowercase.
+pub fn ident_text(tok: &SyntaxToken) -> String {
     if tok.kind() == SyntaxKind::QUOTED_IDENT {
         unquote_string(tok.text())
     } else {
-        tok.text().to_string()
+        tok.text().to_ascii_lowercase()
     }
 }
 
-fn lower_import(node: &SyntaxNode) -> Option<ImportStmt> {
+/// Format an identifier for emitted SQL, adding double quotes when it cannot be
+/// written safely as a simple lowercase Postgres identifier (e.g. mixed case or
+/// special characters originating from a quoted identifier).
+pub fn sql_ident(name: &str) -> String {
+    let is_simple_lower = !name.is_empty()
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if is_simple_lower {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+fn lower_import(node: &SyntaxNode) -> Option<(ImportStmt, bool)> {
     let mut items = Vec::new();
     for child in node.children() {
         if child.kind() == SyntaxKind::IMPORT_ITEM {
@@ -511,16 +541,21 @@ fn lower_import(node: &SyntaxNode) -> Option<ImportStmt> {
             });
         }
     }
-    let source = non_trivia_tokens(node)
+    let toks = non_trivia_tokens(node);
+    let is_export = toks.iter().any(|t| t.kind() == SyntaxKind::EXPORT_KW);
+    let source = toks
         .into_iter()
         .find(|t| t.kind() == SyntaxKind::STRING)
         .map(|t| unquote_string(t.text()))?;
 
-    Some(ImportStmt {
-        items,
-        source,
-        range: node.text_range(),
-    })
+    Some((
+        ImportStmt {
+            items,
+            source,
+            range: node.text_range(),
+        },
+        is_export,
+    ))
 }
 
 fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definition> {
@@ -1299,11 +1334,18 @@ fn lower_insert(node: &SyntaxNode) -> Option<InsertStmt> {
 
 fn lower_call(node: &SyntaxNode) -> Option<CallExpr> {
     let toks = non_trivia_tokens(node);
-    let name = toks.first().map(ident_text)?;
+    let name_tok = toks.first()?;
+    let name = ident_text(name_tok);
+    let raw_name = if name_tok.kind() == SyntaxKind::QUOTED_IDENT {
+        sql_ident(&name)
+    } else {
+        name_tok.text().to_string()
+    };
     let distinct = toks.iter().any(|t| t.kind() == SyntaxKind::DISTINCT_KW);
     let args = node.children().filter_map(|c| lower_expr(&c)).collect();
     Some(CallExpr {
         name,
+        raw_name,
         distinct,
         args,
         range: node.text_range(),

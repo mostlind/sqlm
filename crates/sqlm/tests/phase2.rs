@@ -724,3 +724,117 @@ fn test_lossless_cst_and_half_typed_recovery() {
         );
     }
 }
+
+#[test]
+fn test_case_folding() {
+    let dir = std::env::temp_dir().join(format!("sqlm_case_folding_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema_file = dir.join("schema.sql");
+    std::fs::write(
+        &schema_file,
+        r#"
+        CREATE TABLE Messages (
+            ID bigint PRIMARY KEY,
+            Content text NOT NULL,
+            "MixedCol" text
+        );
+        CREATE TABLE "ExactTable" (
+            id bigint PRIMARY KEY
+        );
+        "#,
+    )
+    .unwrap();
+
+    let ok_file = dir.join("ok.sqlm");
+    std::fs::write(
+        &ok_file,
+        r#"
+        query ReadMessages() as (
+            from Messages M
+            select M.Content, M."MixedCol", M.content AS "DisplayName"
+        );
+        query ReadExact() as (
+            from "ExactTable" e
+            select e.id
+        );
+        "#,
+    )
+    .unwrap();
+
+    let bad_file = dir.join("bad.sqlm");
+    std::fs::write(
+        &bad_file,
+        r#"
+        query bad_col() as (
+            from messages m
+            select m."Content"
+        );
+        "#,
+    )
+    .unwrap();
+
+    let bad_table_file = dir.join("bad_table.sqlm");
+    std::fs::write(
+        &bad_table_file,
+        r#"
+        query bad_tbl() as (
+            from exacttable
+            select id
+        );
+        "#,
+    )
+    .unwrap();
+
+    let schema = load_schema(&schema_file).unwrap();
+    let proj = resolve_project(&[ok_file.clone()], schema.clone()).unwrap();
+    let mut tc = TypeChecker::new(&proj);
+
+    // Unquoted definition name and projected column fold to lowercase; quoted names stay exact.
+    let sig = tc.infer_definition(&ok_file, "readmessages").unwrap();
+    assert_eq!(
+        sig.format(),
+        "readmessages() → {content text!, MixedCol text?, DisplayName text!}"
+    );
+
+    let compiled = Compiler::new(&proj)
+        .compile_definition(&ok_file, "readmessages")
+        .unwrap();
+    assert!(compiled.sql.contains("FROM messages AS m"), "{}", compiled.sql);
+    assert!(compiled.sql.contains("m.\"MixedCol\""), "{}", compiled.sql);
+    assert!(compiled.sql.contains("AS \"DisplayName\""), "{}", compiled.sql);
+
+    let exact_sig = tc.infer_definition(&ok_file, "readexact").unwrap();
+    assert_eq!(exact_sig.format(), "readexact() → {id bigint!}");
+    let exact_compiled = Compiler::new(&proj)
+        .compile_definition(&ok_file, "readexact")
+        .unwrap();
+    assert!(
+        exact_compiled.sql.contains("FROM \"ExactTable\" AS e"),
+        "{}",
+        exact_compiled.sql
+    );
+
+    // Quoted "Content" does not match folded column `content`.
+    let bad_proj = resolve_project(&[bad_file.clone()], schema.clone()).unwrap();
+    let err = TypeChecker::new(&bad_proj)
+        .infer_definition(&bad_file, "bad_col")
+        .unwrap_err();
+    assert!(
+        err.iter().any(|d| d.message.contains("Content")),
+        "expected error mentioning Content, got: {err:?}"
+    );
+
+    // Unquoted `exacttable` does not match quoted table `"ExactTable"`.
+    let bad_tbl_proj = resolve_project(&[bad_table_file.clone()], schema).unwrap();
+    let err = TypeChecker::new(&bad_tbl_proj)
+        .infer_definition(&bad_table_file, "bad_tbl")
+        .unwrap_err();
+    assert!(
+        err.iter().any(|d| d.message.contains("exacttable")),
+        "expected error mentioning exacttable, got: {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

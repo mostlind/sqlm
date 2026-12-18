@@ -22,13 +22,17 @@ pub use analysis::{
 pub use codegen::{CodegenOptions, TargetLang, generate};
 pub use compiler::{CompiledEntryPoint, Compiler};
 pub use config::{
-    GenTargetConfig, ProjectConfig, find_config, load_config, parse_config, parse_dotenv_var,
+    CURRENT_EDITION, DependencySpec, GenTargetConfig, PackageMeta, ProjectConfig,
+    SUPPORTED_EDITIONS, find_config, load_config, parse_config, parse_dotenv_var,
     read_dotenv_var, resolve_database_url,
 };
 pub use db::{PullOptions, PullResult, pull_schema, pull_schema_async};
 pub use diagnostic::{Diagnostic, Severity};
 pub use init::{InitOptions, detect_defaults, render_sqlm_toml};
 pub use parser::{ParseResult, parse_schema_sql, parse_sqlm};
-pub use resolver::{ResolvedProject, resolve_project, resolve_project_with_overrides};
+pub use resolver::{
+    ImportSpecifier, PackageId, PackageInfo, ResolvedFn, ResolvedProject, parse_import_specifier,
+    resolve_project, resolve_project_with_config, resolve_project_with_overrides,
+};
 pub use schema::{ColumnSchema, Schema, TableSchema, load_schema, parse_schema};
 pub use types::{ColumnType, RowType, Signature, TypeChecker, ValueType, normalize_pg_type};

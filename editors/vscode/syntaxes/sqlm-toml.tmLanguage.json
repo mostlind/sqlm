@@ -1,0 +1,115 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "sqlm.toml",
+  "scopeName": "source.toml.sqlm",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#array-tables" },
+    { "include": "#tables" },
+    { "include": "#key-value" }
+  ],
+  "repository": {
+    "comments": {
+      "name": "comment.line.number-sign.toml",
+      "match": "#.*$"
+    },
+    "array-tables": {
+      "match": "^\\s*(\\[\\[)\\s*([A-Za-z0-9_.-]+)\\s*(\\]\\])",
+      "captures": {
+        "1": { "name": "punctuation.definition.table.array.begin.toml" },
+        "2": { "name": "entity.other.attribute-name.table.array.toml" },
+        "3": { "name": "punctuation.definition.table.array.end.toml" }
+      }
+    },
+    "tables": {
+      "match": "^\\s*(\\[)\\s*([A-Za-z0-9_.-]+)\\s*(\\])",
+      "captures": {
+        "1": { "name": "punctuation.definition.table.begin.toml" },
+        "2": { "name": "entity.other.attribute-name.table.toml" },
+        "3": { "name": "punctuation.definition.table.end.toml" }
+      }
+    },
+    "key-value": {
+      "begin": "^\\s*((?:\"[^\"]*\"|'[^']*'|[A-Za-z0-9_-]+)(?:\\.(?:\"[^\"]*\"|'[^']*'|[A-Za-z0-9_-]+))*)\\s*(=)",
+      "beginCaptures": {
+        "1": { "name": "support.type.property-name.toml" },
+        "2": { "name": "punctuation.separator.key-value.toml" }
+      },
+      "end": "$",
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#values" }
+      ]
+    },
+    "values": {
+      "patterns": [
+        { "include": "#strings" },
+        { "include": "#inline-table" },
+        { "include": "#array" },
+        { "include": "#booleans" },
+        { "include": "#numbers" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.toml",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.toml", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.single.toml",
+          "begin": "'",
+          "end": "'"
+        }
+      ]
+    },
+    "inline-table": {
+      "begin": "\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.table.inline.begin.toml" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.table.inline.end.toml" }
+      },
+      "patterns": [
+        {
+          "match": "(\"[^\"]*\"|'[^']*'|[A-Za-z0-9_-]+)\\s*(=)",
+          "captures": {
+            "1": { "name": "support.type.property-name.toml" },
+            "2": { "name": "punctuation.separator.key-value.toml" }
+          }
+        },
+        { "include": "#values" },
+        { "name": "punctuation.separator.comma.toml", "match": "," }
+      ]
+    },
+    "array": {
+      "begin": "\\[",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.array.begin.toml" }
+      },
+      "end": "\\]",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.array.end.toml" }
+      },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#values" },
+        { "name": "punctuation.separator.comma.toml", "match": "," }
+      ]
+    },
+    "booleans": {
+      "name": "constant.language.boolean.toml",
+      "match": "\\b(true|false)\\b"
+    },
+    "numbers": {
+      "name": "constant.numeric.toml",
+      "match": "\\b[+-]?\\d+(?:_\\d+)*(?:\\.\\d+(?:_\\d+)*)?\\b"
+    }
+  }
+}

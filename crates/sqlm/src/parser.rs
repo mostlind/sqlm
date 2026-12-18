@@ -198,7 +198,7 @@ impl<'a> Parser<'a> {
             match self.current() {
                 Some(SyntaxKind::FROM_KW) => {
                     if seen_def {
-                        self.error("from ... import statements must appear before definitions");
+                        self.error("from ... import/export statements must appear before definitions");
                     }
                     self.parse_import_stmt();
                 }
@@ -230,7 +230,21 @@ impl<'a> Parser<'a> {
         self.builder.start_node(SyntaxKind::IMPORT_STMT.into());
         self.bump(); // from
         self.expect(SyntaxKind::STRING, "module path string");
-        self.expect(SyntaxKind::IMPORT_KW, "'import'");
+        let is_export = if self.eat(SyntaxKind::IMPORT_KW) {
+            false
+        } else if self.eat(SyntaxKind::EXPORT_KW) {
+            true
+        } else {
+            self.error("Expected 'import' or 'export'");
+            false
+        };
+
+        if is_export && self.eat(SyntaxKind::STAR) {
+            self.error("Wildcard re-exports ('export *') are not supported in v1");
+            self.expect(SyntaxKind::SEMI, "';'");
+            self.builder.finish_node();
+            return;
+        }
 
         loop {
             if self.at_ident() {
@@ -238,11 +252,15 @@ impl<'a> Parser<'a> {
                 self.builder.start_node(SyntaxKind::IMPORT_ITEM.into());
                 self.bump(); // name
                 if self.eat(SyntaxKind::AS_KW) {
-                    self.expect_ident("import alias");
+                    self.expect_ident(if is_export { "export alias" } else { "import alias" });
                 }
                 self.builder.finish_node();
             } else {
-                self.error("Expected imported function name");
+                self.error(if is_export {
+                    "Expected exported function name"
+                } else {
+                    "Expected imported function name"
+                });
                 break;
             }
             if !self.eat(SyntaxKind::COMMA) {

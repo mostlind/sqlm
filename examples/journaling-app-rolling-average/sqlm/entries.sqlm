@@ -1,4 +1,4 @@
-from './filters.sqlm' import exclude_soft_deleted;
+from 'sqlm-test-lib' import exclude_soft_deleted;
 from './user.sqlm' import get_user;
 
 -- All non-deleted journal entries belonging to an active user.

@@ -108,14 +108,14 @@ fn test_completion_qualified_columns_params_and_tables() {
     assert_eq!(exp_labels, vec!["fn", "expr"]);
     assert!(exp_items.iter().all(|i| i.kind == CompletionKind::Keyword));
 
-    // 7. After `from '../lib/orders.sqlm' ` -> suggests `import`
+    // 7. After `from '../lib/orders.sqlm' ` -> suggests `import` and `export`
     let from_path_sql = "from '../lib/orders.sqlm' ".to_string();
     let mut fp_overrides = HashMap::new();
     fp_overrides.insert(report.clone(), from_path_sql.clone());
     let fp_analysis = Analysis::for_file(&report, None, &fp_overrides);
     let fp_items = fp_analysis.complete(&report, TextSize::from(from_path_sql.len() as u32));
-    assert_eq!(fp_items.len(), 1);
-    assert_eq!(fp_items[0].label, "import");
+    let fp_labels: Vec<&str> = fp_items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(fp_labels, vec!["import", "export"]);
 
     // 8. After `from '../lib/orders.sqlm' import ` -> suggests exported fns from orders.sqlm
     let imp_items_sql = "from '../lib/orders.sqlm' import ".to_string();

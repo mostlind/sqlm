@@ -6,6 +6,7 @@ import {
   LanguageClientOptions,
   ServerOptions,
 } from "vscode-languageclient/node";
+import { registerSqlmTomlProviders } from "./tomlSupport";
 
 let client: LanguageClient | undefined;
 
@@ -42,8 +43,14 @@ export async function activate(
   };
 
   const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ scheme: "file", language: "sqlm" }],
+    documentSelector: [
+      { scheme: "file", language: "sqlm" },
+      { scheme: "file", language: "sqlm-toml" },
+      { scheme: "file", pattern: "**/sqlm.toml" },
+    ],
   };
+
+  registerSqlmTomlProviders(context);
 
   const showCompiledCmd = vscode.commands.registerCommand(
     "sqlm.showCompiledSql",

@@ -7,3 +7,6 @@ sources = ["sqlm"]
 lang = "python"
 driver = "asyncpg"
 out = "sqlm-out/queries.py"
+
+[dependencies]
+sqlm-test-lib = { path = "../sqlm-test-lib" }

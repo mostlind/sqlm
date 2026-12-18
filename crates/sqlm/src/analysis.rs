@@ -3,11 +3,14 @@ use std::path::{Path, PathBuf};
 
 use rowan::{NodeOrToken, TextRange, TextSize, TokenAtOffset};
 
-use crate::ast::{CteBody, DefKind, Definition, Stmt, TableFactor, lower_stmt};
+use crate::ast::{CteBody, DefKind, Definition, Stmt, TableFactor, ident_text, lower_stmt};
 use crate::compiler::Compiler;
 use crate::diagnostic::Diagnostic;
 use crate::parser::parse_sqlm;
-use crate::resolver::{ResolvedProject, resolve_project_with_overrides};
+use crate::resolver::{
+    DepTarget, ImportSpecifier, ResolvedProject, parse_import_specifier,
+    resolve_project_with_config,
+};
 use crate::schema::{Schema, load_schema};
 use crate::syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::types::{ColumnType, RowType, TypeChecker, normalize_pg_type};
@@ -34,6 +37,7 @@ pub enum CompletionKind {
     Keyword,
     File,
     Folder,
+    Module,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +134,15 @@ impl Analysis {
             .or_else(|| find_schema_sql(&canonical));
 
         let mut all_diags = Vec::new();
+        let cfg = crate::config::find_config(&canonical).and_then(|cp| {
+            match crate::config::load_config(&cp) {
+                Ok(c) => Some(c),
+                Err(msg) => {
+                    all_diags.push(Diagnostic::error(msg, TextRange::default()).with_path(cp));
+                    None
+                }
+            }
+        });
         let schema = match resolved_schema_path {
             Some(ref sp) => match load_schema(sp) {
                 Ok(s) => s,
@@ -142,7 +155,7 @@ impl Analysis {
         };
 
         let (project, mut res_diags) =
-            resolve_project_with_overrides(&[canonical.clone()], schema, overrides);
+            resolve_project_with_config(&[canonical.clone()], schema, cfg.as_ref(), overrides);
         all_diags.append(&mut res_diags);
 
         let mut checker = TypeChecker::new(&project);
@@ -175,6 +188,15 @@ impl Analysis {
             .or_else(|| find_schema_sql(root_dir));
 
         let mut all_diags = Vec::new();
+        let cfg = crate::config::find_config(&canonical_entry)
+            .or_else(|| crate::config::find_config(root_dir))
+            .and_then(|cp| match crate::config::load_config(&cp) {
+                Ok(c) => Some(c),
+                Err(msg) => {
+                    all_diags.push(Diagnostic::error(msg, TextRange::default()).with_path(cp));
+                    None
+                }
+            });
         let schema = match resolved_schema_path {
             Some(ref sp) => match load_schema(sp) {
                 Ok(s) => s,
@@ -192,7 +214,7 @@ impl Analysis {
         }
 
         let (project, mut res_diags) =
-            resolve_project_with_overrides(&entries, schema, overrides);
+            resolve_project_with_config(&entries, schema, cfg.as_ref(), overrides);
         all_diags.append(&mut res_diags);
 
         let mut checker = TypeChecker::new(&project);
@@ -244,7 +266,8 @@ impl Analysis {
         if !token.kind().is_soft_ident() {
             return None;
         }
-        let name = token.text().trim_matches('"');
+        let name = ident_text(&token);
+        let name = name.as_str();
         let mut checker = TypeChecker::new(&self.project);
 
         // 1. Definition name: `fn foo`, `query bar`, `mut baz`
@@ -259,9 +282,11 @@ impl Analysis {
             }
         }
 
-        // 2. Import item: `from ... import active_users`
+        // 2. Import / re-export item: `from ... import active_users` or `from ... export foo as bar`
         if parent.kind() == SyntaxKind::IMPORT_ITEM {
-            if let Some((target_path, target_def)) = self.project.get_fn(&canonical, name) {
+            if let Some((target_path, target_def)) =
+                self.resolve_import_item_node(&canonical, &parent, name)
+            {
                 let sig = checker
                     .infer_definition(target_path, &target_def.name)
                     .ok()?;
@@ -333,8 +358,10 @@ impl Analysis {
             let relations = self.relations_in_scope(&canonical, &parsed.syntax, offset);
             let toks = non_trivia_tokens(&parent);
             if toks.len() >= 3 && toks[1].kind() == SyntaxKind::DOT {
-                let qual = toks[0].text().trim_matches('"');
-                let col_name = toks[2].text().trim_matches('"');
+                let qual = ident_text(&toks[0]);
+                let qual = qual.as_str();
+                let col_name = ident_text(&toks[2]);
+                let col_name = col_name.as_str();
                 if token.text_range() == toks[0].text_range() {
                     if let Some((_, row)) = relations.iter().find(|(a, _)| a == qual) {
                         return Some(HoverInfo {
@@ -425,12 +452,23 @@ impl Analysis {
         if !token.kind().is_soft_ident() {
             return None;
         }
-        let name = token.text().trim_matches('"');
+        let name = ident_text(&token);
+        let name = name.as_str();
         let parent = token.parent()?;
 
-        // 1. Function call or import item -> jump to target fn definition
-        if matches!(parent.kind(), SyntaxKind::CALL_EXPR | SyntaxKind::IMPORT_ITEM) {
+        // 1. Function call or import/re-export item -> jump to target fn definition
+        if parent.kind() == SyntaxKind::CALL_EXPR {
             if let Some((target_path, target_def)) = self.project.get_fn(&canonical, name) {
+                return Some(GotoTarget {
+                    path: target_path.clone(),
+                    range: target_def.range,
+                });
+            }
+        }
+        if parent.kind() == SyntaxKind::IMPORT_ITEM {
+            if let Some((target_path, target_def)) =
+                self.resolve_import_item_node(&canonical, &parent, name)
+            {
                 return Some(GotoTarget {
                     path: target_path.clone(),
                     range: target_def.range,
@@ -697,7 +735,7 @@ impl Analysis {
                         for node in parsed.syntax.descendants() {
                             if node.kind() == SyntaxKind::DEF_ITEM {
                                 if let Some(name_tok) = def_item_name_token(&node) {
-                                    if name_tok.text().trim_matches('"') == fn_name {
+                                    if ident_text(&name_tok) == fn_name {
                                         refs.push(GotoTarget {
                                             path: mod_path.clone(),
                                             range: name_tok.text_range(),
@@ -735,7 +773,7 @@ impl Analysis {
                         {
                             let toks = non_trivia_tokens(&item_node);
                             if let Some(orig_tok) = toks.first() {
-                                if orig_tok.text().trim_matches('"') == fn_name {
+                                if ident_text(orig_tok) == fn_name {
                                     refs.push(GotoTarget {
                                         path: mod_path.clone(),
                                         range: orig_tok.text_range(),
@@ -754,8 +792,8 @@ impl Analysis {
                         let Some(name_tok) = non_trivia_tokens(&call_node).into_iter().next() else {
                             continue;
                         };
-                        let call_name = name_tok.text().trim_matches('"');
-                        if let Some((tp, td)) = self.project.get_fn(mod_path, call_name) {
+                        let call_name = ident_text(&name_tok);
+                        if let Some((tp, td)) = self.project.get_fn(mod_path, &call_name) {
                             if tp == &target_path && td.name == fn_name {
                                 refs.push(GotoTarget {
                                     path: mod_path.clone(),
@@ -813,7 +851,7 @@ impl Analysis {
                         .filter(|n| n.kind() == SyntaxKind::TABLE_REF)
                     {
                         if let Some(name_tok) = non_trivia_tokens(&tbl_node).into_iter().next() {
-                            if name_tok.text().trim_matches('"') == table_name {
+                            if ident_text(&name_tok) == table_name {
                                 refs.push(GotoTarget {
                                     path: mod_path.clone(),
                                     range: name_tok.text_range(),
@@ -866,7 +904,7 @@ impl Analysis {
                         for node in parsed.syntax.descendants() {
                             if node.kind() == SyntaxKind::DEF_ITEM {
                                 if let Some(name_tok) = def_item_name_token(&node) {
-                                    if name_tok.text().trim_matches('"') == fn_name {
+                                    if ident_text(&name_tok) == fn_name {
                                         edits.entry(mod_path.clone()).or_default().push(
                                             TextEditInfo {
                                                 range: name_tok.text_range(),
@@ -907,7 +945,7 @@ impl Analysis {
                         {
                             let toks = non_trivia_tokens(&item_node);
                             if let Some(orig_tok) = toks.first() {
-                                if orig_tok.text().trim_matches('"') == fn_name {
+                                if ident_text(orig_tok) == fn_name {
                                     if toks.len() >= 3 && toks[1].kind() == SyntaxKind::AS_KW {
                                         aliased_in_mod = true;
                                     }
@@ -931,9 +969,9 @@ impl Analysis {
                             else {
                                 continue;
                             };
-                            let call_name = name_tok.text().trim_matches('"');
+                            let call_name = ident_text(&name_tok);
                             if call_name == fn_name {
-                                if let Some((tp, td)) = self.project.get_fn(mod_path, call_name) {
+                                if let Some((tp, td)) = self.project.get_fn(mod_path, &call_name) {
                                     if tp == &target_path && td.name == fn_name {
                                         edits.entry(mod_path.clone()).or_default().push(
                                             TextEditInfo {
@@ -977,11 +1015,102 @@ impl Analysis {
         }
     }
 
+    fn resolve_import_item_node(
+        &self,
+        canonical: &Path,
+        item_node: &SyntaxNode,
+        fallback_name: &str,
+    ) -> Option<(&PathBuf, &Definition)> {
+        let toks = non_trivia_tokens(item_node);
+        let local_name = if toks.len() >= 3 && toks[1].kind() == SyntaxKind::AS_KW {
+            ident_text(&toks[2])
+        } else {
+            fallback_name.to_string()
+        };
+        let is_reexport = item_node.parent().is_some_and(|stmt| {
+            non_trivia_tokens(&stmt)
+                .iter()
+                .any(|t| t.kind() == SyntaxKind::EXPORT_KW)
+        });
+        if is_reexport {
+            let resolved = self.project.exports_env.get(canonical)?.get(&local_name)?;
+            let module = self.project.modules.get(&resolved.module_path)?;
+            let def = module.get_def(&resolved.fn_name)?;
+            Some((&resolved.module_path, def))
+        } else {
+            self.project.get_fn(canonical, &local_name)
+        }
+    }
+
+    fn resolve_specifier_for_completion(
+        &self,
+        current_path: &Path,
+        spec: &str,
+    ) -> Option<(PathBuf, Option<PathBuf>)> {
+        match parse_import_specifier(spec) {
+            ImportSpecifier::Relative(rel) => {
+                let parent_dir = current_path.parent().unwrap_or_else(|| Path::new("."));
+                let target_path = parent_dir.join(rel);
+                let canonical = target_path.canonicalize().unwrap_or(target_path);
+                let pkg_root = self
+                    .project
+                    .package_for(current_path)
+                    .and_then(|p| p.root.clone());
+                Some((canonical, pkg_root))
+            }
+            ImportSpecifier::Package { package, subpath } => {
+                let pkg = self.project.package_for(current_path)?;
+                let DepTarget::Package(dep_id) = pkg.deps.get(package)? else {
+                    return None;
+                };
+                let dep_pkg = self.project.packages.get(dep_id.0)?;
+                let dep_root = dep_pkg.root.as_ref()?;
+                let rel_export = dep_pkg.meta.as_ref()?.exports.get(subpath)?;
+                let target_path = dep_root.join(rel_export);
+                let canonical = target_path.canonicalize().unwrap_or(target_path);
+                Some((canonical, Some(dep_root.clone())))
+            }
+            ImportSpecifier::Scoped { .. } => None,
+        }
+    }
+
     fn complete_import_path(&self, current_path: &Path, partial: &str) -> Vec<CompletionEntry> {
         let base_dir = current_path.parent().unwrap_or_else(|| Path::new("."));
         let mut items = Vec::new();
+        let pkg = self.project.package_for(current_path);
 
         if let Some(slash_idx) = partial.rfind('/') {
+            // If `partial` does not start with `.` or `/`, check declared package subpaths (e.g. `sqlm-utils/`)
+            if !partial.starts_with('.') && !partial.starts_with('/') {
+                if let Some((pkg_key, _)) = partial.split_once('/') {
+                    let sub_prefix = &partial[pkg_key.len() + 1..];
+                    if !sub_prefix.contains('/') {
+                        if let Some(DepTarget::Package(dep_id)) =
+                            pkg.and_then(|p| p.deps.get(pkg_key))
+                        {
+                            if let Some(meta) = self
+                                .project
+                                .packages
+                                .get(dep_id.0)
+                                .and_then(|p| p.meta.as_ref())
+                            {
+                                for subpath in meta.exports.keys() {
+                                    if subpath != "." {
+                                        items.push(CompletionEntry {
+                                            label: subpath.clone(),
+                                            detail: format!("package export ({pkg_key})"),
+                                            kind: CompletionKind::Module,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    items.sort_by(|a, b| a.label.cmp(&b.label));
+                    return items;
+                }
+            }
+
             let dir_part = &partial[..=slash_idx];
             let search_dir = base_dir.join(dir_part);
             let Ok(entries) = std::fs::read_dir(&search_dir) else {
@@ -1021,13 +1150,41 @@ impl Analysis {
             return items;
         }
 
-        // No `/` typed yet: suggest all .sqlm modules in the project as relative paths
-        let project_root = self
-            .project
-            .schema
-            .path
-            .as_deref()
-            .and_then(Path::parent)
+        // No `/` typed yet: suggest declared dependencies (root and subpaths) plus local .sqlm modules
+        if let Some(pkg) = pkg {
+            for (dep_key, target) in &pkg.deps {
+                let DepTarget::Package(dep_id) = target else {
+                    continue;
+                };
+                let Some(meta) = self
+                    .project
+                    .packages
+                    .get(dep_id.0)
+                    .and_then(|p| p.meta.as_ref())
+                else {
+                    continue;
+                };
+                for subpath in meta.exports.keys() {
+                    if subpath == "." {
+                        items.push(CompletionEntry {
+                            label: dep_key.clone(),
+                            detail: format!("package {} {}", meta.name, meta.version),
+                            kind: CompletionKind::Module,
+                        });
+                    } else {
+                        items.push(CompletionEntry {
+                            label: format!("{dep_key}/{subpath}"),
+                            detail: format!("package {} {}", meta.name, meta.version),
+                            kind: CompletionKind::Module,
+                        });
+                    }
+                }
+            }
+        }
+
+        let project_root = pkg
+            .and_then(|p| p.root.as_deref())
+            .or_else(|| self.project.schema.path.as_deref().and_then(Path::parent))
             .unwrap_or(base_dir);
         let all_files = collect_workspace_sqlm_files(project_root);
         for file in all_files {
@@ -1046,60 +1203,61 @@ impl Analysis {
         items
     }
 
-    fn complete_import_items(&self, current_path: &Path, target_rel: &str) -> Vec<CompletionEntry> {
-        let parent_dir = current_path.parent().unwrap_or_else(|| Path::new("."));
-        let target_path = parent_dir.join(target_rel);
-        let canonical = target_path.canonicalize().unwrap_or(target_path);
+    fn complete_import_items(&self, current_path: &Path, target_spec: &str) -> Vec<CompletionEntry> {
+        let Some((canonical, owner_root)) =
+            self.resolve_specifier_for_completion(current_path, target_spec)
+        else {
+            return Vec::new();
+        };
 
-        // If already in project, use its TypeChecker; otherwise resolve it on the fly
-        if let Some(target_mod) = self.project.modules.get(&canonical) {
-            let mut checker = TypeChecker::new(&self.project);
-            return target_mod
-                .definitions
-                .iter()
-                .filter(|d| matches!(d.kind, DefKind::Fn | DefKind::Expr) && d.exported)
-                .map(|d| {
-                    let detail = checker
-                        .infer_definition(&canonical, &d.name)
+        let collect_from_project = |proj: &ResolvedProject| -> Option<Vec<CompletionEntry>> {
+            let exports = proj.exports_env.get(&canonical)?;
+            let mut checker = TypeChecker::new(proj);
+            let mut names: Vec<&String> = exports.keys().collect();
+            names.sort();
+            let items = names
+                .into_iter()
+                .filter_map(|export_name| {
+                    let resolved = &exports[export_name];
+                    let def = proj
+                        .modules
+                        .get(&resolved.module_path)?
+                        .get_def(&resolved.fn_name)?;
+                    let mut detail = checker
+                        .infer_definition(&resolved.module_path, &resolved.fn_name)
                         .map(|s| s.format())
-                        .unwrap_or_else(|_| format!("export {}", d.kind.as_str()));
-                    CompletionEntry {
-                        label: d.name.clone(),
+                        .unwrap_or_else(|_| format!("export {}", def.kind.as_str()));
+                    if resolved.module_path != canonical || resolved.fn_name != *export_name {
+                        detail.push_str(" (re-export)");
+                    }
+                    Some(CompletionEntry {
+                        label: export_name.clone(),
                         detail,
                         kind: CompletionKind::Function,
-                    }
+                    })
                 })
                 .collect();
+            Some(items)
+        };
+
+        if let Some(items) = collect_from_project(&self.project) {
+            return items;
         }
 
         if !canonical.is_file() {
             return Vec::new();
         }
-        let (tmp_proj, _) = resolve_project_with_overrides(
+        let owner_cfg = owner_root
+            .map(|r| r.join("sqlm.toml"))
+            .filter(|p| p.is_file())
+            .and_then(|p| crate::config::load_config(&p).ok());
+        let (tmp_proj, _) = resolve_project_with_config(
             &[canonical.clone()],
             self.project.schema.clone(),
+            owner_cfg.as_ref(),
             &HashMap::new(),
         );
-        let Some(target_mod) = tmp_proj.modules.get(&canonical) else {
-            return Vec::new();
-        };
-        let mut checker = TypeChecker::new(&tmp_proj);
-        target_mod
-            .definitions
-            .iter()
-            .filter(|d| matches!(d.kind, DefKind::Fn | DefKind::Expr) && d.exported)
-            .map(|d| {
-                let detail = checker
-                    .infer_definition(&canonical, &d.name)
-                    .map(|s| s.format())
-                    .unwrap_or_else(|_| format!("export {}", d.kind.as_str()));
-                CompletionEntry {
-                    label: d.name.clone(),
-                    detail,
-                    kind: CompletionKind::Function,
-                }
-            })
-            .collect()
+        collect_from_project(&tmp_proj).unwrap_or_default()
     }
 
     fn symbol_at(&self, canonical: &Path, offset: TextSize) -> Option<SymbolKind> {
@@ -1124,7 +1282,8 @@ impl Analysis {
         if !token.kind().is_soft_ident() {
             return None;
         }
-        let name = token.text().trim_matches('"');
+        let name = ident_text(&token);
+        let name = name.as_str();
 
         if parent.kind() == SyntaxKind::DEF_ITEM {
             if let Some(def) = module.get_def(name) {
@@ -1451,7 +1610,7 @@ fn dot_qualifier_before(prefix: &str) -> Option<String> {
         .unwrap_or(0);
     let qual = &before_dot[qual_start..];
     if is_valid_ident(qual) {
-        Some(qual.to_string())
+        Some(qual.to_ascii_lowercase())
     } else {
         None
     }
@@ -1487,10 +1646,12 @@ fn import_items_target_path(prefix: &str) -> Option<String> {
     let close_idx = after_open.find(quote)?;
     let path = &after_open[..close_idx];
     let after_path = after_open[close_idx + quote.len_utf8()..].trim_start();
-    let after_import = after_path
+    let after_kw = after_path
         .strip_prefix("import")
-        .or_else(|| after_path.strip_prefix("IMPORT"))?;
-    if after_import.is_empty() || after_import.starts_with(char::is_whitespace) {
+        .or_else(|| after_path.strip_prefix("IMPORT"))
+        .or_else(|| after_path.strip_prefix("export"))
+        .or_else(|| after_path.strip_prefix("EXPORT"))?;
+    if after_kw.is_empty() || after_kw.starts_with(char::is_whitespace) {
         Some(path.to_string())
     } else {
         None
@@ -1501,18 +1662,27 @@ fn top_level_keyword_completions(prefix: &str) -> Vec<CompletionEntry> {
     let stmt_start = prefix.rfind(';').map(|i| i + 1).unwrap_or(0);
     let stmt = prefix[stmt_start..].trim_start();
 
-    // After `from '<path>' ` -> suggest `import`
+    // After `from '<path>' ` -> suggest `import` (and `export` for relative paths)
     if let Some(rest) = stmt.strip_prefix("from").or_else(|| stmt.strip_prefix("FROM")) {
         let rest = rest.trim_start();
         if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
             if let Some(close_idx) = rest[1..].find(quote) {
+                let spec = &rest[1..1 + close_idx];
                 let after = rest[1 + close_idx + 1..].trim_start();
                 if !after.contains(char::is_whitespace) {
-                    return vec![CompletionEntry {
+                    let mut out = vec![CompletionEntry {
                         label: "import".to_string(),
                         detail: "import exported functions from module".to_string(),
                         kind: CompletionKind::Keyword,
                     }];
+                    if matches!(parse_import_specifier(spec), ImportSpecifier::Relative(_)) {
+                        out.push(CompletionEntry {
+                            label: "export".to_string(),
+                            detail: "re-export functions from relative module".to_string(),
+                            kind: CompletionKind::Keyword,
+                        });
+                    }
+                    return out;
                 }
             }
         }

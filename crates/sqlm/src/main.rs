@@ -4,9 +4,9 @@ use std::process::ExitCode;
 
 use sqlm::term::Style;
 use sqlm::{
-    CodegenOptions, Compiler, Diagnostic, ProjectConfig, PullOptions, TargetLang, TypeChecker,
-    detect_defaults, find_config, generate, load_config, load_schema, pull_schema,
-    render_sqlm_toml, resolve_database_url, resolve_project,
+    CodegenOptions, Compiler, Diagnostic, ProjectConfig, PullOptions, ResolvedProject, Severity,
+    TargetLang, TypeChecker, detect_defaults, find_config, generate, load_config, load_schema,
+    pull_schema, render_sqlm_toml, resolve_database_url, resolve_project_with_config,
 };
 
 fn has_help_flag(args: &[String]) -> bool {
@@ -283,17 +283,39 @@ fn collect_sqlm_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
 fn print_diagnostics(diags: &[Diagnostic]) {
     let s = Style::stderr();
     for d in diags {
+        let label = match d.severity {
+            Severity::Error => s.bold_red("error:"),
+            Severity::Warning => s.yellow("warning:"),
+        };
         if let Some(path) = &d.path {
             if let Ok(src) = std::fs::read_to_string(path) {
-                eprintln!("{} {}", s.bold_red("error:"), d.format_with_source(&src));
+                eprintln!("{label} {}", d.format_with_source(&src));
                 continue;
             }
         }
-        eprintln!("{} {d}", s.bold_red("error:"));
+        eprintln!("{label} {d}");
     }
 }
 
-fn parse_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>, Vec<PathBuf>), String> {
+fn resolve_or_report(
+    files: &[PathBuf],
+    schema: sqlm::Schema,
+    cfg: Option<&ProjectConfig>,
+) -> Option<ResolvedProject> {
+    let (project, diags) = resolve_project_with_config(files, schema, cfg, &HashMap::new());
+    if !diags.is_empty() {
+        print_diagnostics(&diags);
+    }
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        None
+    } else {
+        Some(project)
+    }
+}
+
+fn parse_args(
+    args: &[String],
+) -> Result<(PathBuf, Option<PathBuf>, Vec<PathBuf>, Option<ProjectConfig>), String> {
     let mut config_flag: Option<PathBuf> = None;
     let mut schema: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
@@ -341,7 +363,7 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>, Vec<PathBuf>
     if inputs.is_empty() {
         return Err("No .sqlm input files specified (and no sqlm.toml found)".to_string());
     }
-    Ok((schema, out_dir, inputs))
+    Ok((schema, out_dir, inputs, cfg))
 }
 
 fn run_check(args: &[String]) -> ExitCode {
@@ -350,7 +372,7 @@ fn run_check(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (schema_path, _, raw_inputs) = match parse_args(args) {
+    let (schema_path, _, raw_inputs, cfg) = match parse_args(args) {
         Ok(v) => v,
         Err(msg) => {
             eprint_err(&msg);
@@ -368,12 +390,8 @@ fn run_check(args: &[String]) -> ExitCode {
     };
 
     let files = collect_sqlm_files(&raw_inputs);
-    let project = match resolve_project(&files, schema) {
-        Ok(p) => p,
-        Err(diags) => {
-            print_diagnostics(&diags);
-            return ExitCode::FAILURE;
-        }
+    let Some(project) = resolve_or_report(&files, schema, cfg.as_ref()) else {
+        return ExitCode::FAILURE;
     };
 
     let mut checker = TypeChecker::new(&project);
@@ -403,7 +421,7 @@ fn run_build(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (schema_path, out_dir, raw_inputs) = match parse_args(args) {
+    let (schema_path, out_dir, raw_inputs, cfg) = match parse_args(args) {
         Ok(v) => v,
         Err(msg) => {
             eprint_err(&msg);
@@ -421,12 +439,8 @@ fn run_build(args: &[String]) -> ExitCode {
     };
 
     let files = collect_sqlm_files(&raw_inputs);
-    let project = match resolve_project(&files, schema) {
-        Ok(p) => p,
-        Err(diags) => {
-            print_diagnostics(&diags);
-            return ExitCode::FAILURE;
-        }
+    let Some(project) = resolve_or_report(&files, schema, cfg.as_ref()) else {
+        return ExitCode::FAILURE;
     };
 
     let compiler = Compiler::new(&project);
@@ -583,12 +597,8 @@ fn run_gen(args: &[String]) -> ExitCode {
     };
 
     let files = collect_sqlm_files(&raw_inputs);
-    let project = match resolve_project(&files, schema) {
-        Ok(p) => p,
-        Err(diags) => {
-            print_diagnostics(&diags);
-            return ExitCode::FAILURE;
-        }
+    let Some(project) = resolve_or_report(&files, schema, cfg.as_ref()) else {
+        return ExitCode::FAILURE;
     };
 
     let compiler = Compiler::new(&project);

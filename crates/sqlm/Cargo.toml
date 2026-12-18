@@ -20,5 +20,6 @@ tokio = { version = "1", features = [
 ] }
 tokio-postgres = "0.7"
 tokio-postgres-rustls = "0.13"
+toml = "0.8"
 tower-lsp-server = "0.22"
 webpki-roots = "1"

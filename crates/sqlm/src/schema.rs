@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use rowan::{NodeOrToken, TextRange};
 
+use crate::ast::ident_text;
 use crate::diagnostic::Diagnostic;
 use crate::parser::parse_schema_sql;
 use crate::syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
@@ -60,7 +61,7 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
         let toks = non_trivia_tokens(&child);
         // CREATE TABLE <name> ...
         let (table_name, name_range) = match toks.get(2) {
-            Some(t) => (t.text().trim_matches('"').to_string(), t.text_range()),
+            Some(t) => (ident_text(t), t.text_range()),
             None => continue,
         };
 
@@ -76,7 +77,7 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
                             SyntaxKind::L_PAREN => in_parens = true,
                             SyntaxKind::R_PAREN => in_parens = false,
                             _ if in_parens && t.kind().is_soft_ident() => {
-                                table_pk_cols.push(t.text().trim_matches('"').to_string());
+                                table_pk_cols.push(ident_text(&t));
                             }
                             _ => {}
                         }
@@ -92,7 +93,7 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
             }
             let ctoks = non_trivia_tokens(&c);
             let col_name = match ctoks.first() {
-                Some(t) => t.text().trim_matches('"').to_string(),
+                Some(t) => ident_text(t),
                 None => continue,
             };
             let type_sql = c
