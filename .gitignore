@@ -10,4 +10,5 @@ node_modules/
 editors/vscode/out/
 editors/vscode/bin/
 *.vsix
+.DS_Store
 
