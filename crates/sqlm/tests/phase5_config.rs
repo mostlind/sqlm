@@ -298,6 +298,7 @@ fn test_cli_help_and_subcommand_help() {
     // Per-command help shows flags & descriptions
     for (args, expected_flag) in [
         (vec!["init", "--help"], "--database-url-env"),
+        (vec!["sync", "--help"], "--config"),
         (vec!["schema", "--help"], "pull"),
         (vec!["schema", "pull", "--help"], "--pg-schema"),
         (vec!["check", "--help"], "--schema"),

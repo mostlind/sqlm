@@ -8,6 +8,7 @@ pub mod diagnostic;
 pub mod init;
 pub mod lexer;
 pub mod lsp;
+pub mod packages;
 pub mod parser;
 pub mod resolver;
 pub mod schema;
@@ -29,10 +30,16 @@ pub use config::{
 pub use db::{PullOptions, PullResult, pull_schema, pull_schema_async};
 pub use diagnostic::{Diagnostic, Severity};
 pub use init::{InitOptions, detect_defaults, render_sqlm_toml};
+pub use packages::{
+    FetchPolicy, LOCKFILE_VERSION, LockPackage, Lockfile, SyncResult, compute_content_hash,
+    load_lockfile, packages_cache_dir, parse_lockfile, render_lockfile, sync_project,
+    sync_project_with_cache, write_lockfile,
+};
 pub use parser::{ParseResult, parse_schema_sql, parse_sqlm};
 pub use resolver::{
     ImportSpecifier, PackageId, PackageInfo, ResolvedFn, ResolvedProject, parse_import_specifier,
-    resolve_project, resolve_project_with_config, resolve_project_with_overrides,
+    resolve_project, resolve_project_with_config, resolve_project_with_options,
+    resolve_project_with_overrides,
 };
 pub use schema::{ColumnSchema, Schema, TableSchema, load_schema, parse_schema};
 pub use types::{ColumnType, RowType, Signature, TypeChecker, ValueType, normalize_pg_type};

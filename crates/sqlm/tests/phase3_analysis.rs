@@ -203,7 +203,7 @@ fn test_column_param_and_alias_hover() {
         .unwrap()
         .parent()
         .unwrap()
-        .join("examples/journaling-app-rolling-average/sqlm/reports.sqlm")
+        .join("examples/journaling-app-rolling-average/src/reports.sqlm")
         .canonicalize()
         .unwrap();
     let jsrc = std::fs::read_to_string(&journal_report).unwrap();

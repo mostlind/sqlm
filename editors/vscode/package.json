@@ -65,6 +65,17 @@
           "sqlm.toml"
         ],
         "configuration": "./toml-language-configuration.json"
+      },
+      {
+        "id": "sqlm-lock",
+        "aliases": [
+          "sqlm.lock",
+          "sqlm Lockfile"
+        ],
+        "filenames": [
+          "sqlm.lock"
+        ],
+        "configuration": "./toml-language-configuration.json"
       }
     ],
     "grammars": [
@@ -75,6 +86,11 @@
       },
       {
         "language": "sqlm-toml",
+        "scopeName": "source.toml.sqlm",
+        "path": "./syntaxes/sqlm-toml.tmLanguage.json"
+      },
+      {
+        "language": "sqlm-lock",
         "scopeName": "source.toml.sqlm",
         "path": "./syntaxes/sqlm-toml.tmLanguage.json"
       }

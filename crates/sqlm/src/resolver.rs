@@ -6,6 +6,7 @@ use rowan::TextRange;
 use crate::ast::{DefKind, Definition, Module, lower_module};
 use crate::config::{DependencySpec, PackageMeta, ProjectConfig, load_config};
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::packages::{FetchPolicy, sync_project};
 use crate::parser::parse_sqlm;
 use crate::schema::Schema;
 
@@ -43,7 +44,7 @@ pub struct PackageId(pub usize);
 #[derive(Debug, Clone)]
 pub enum DepTarget {
     Package(PackageId),
-    UnfetchedGit { git: String, tag: String },
+    NotCachedGit { git: String, tag: String },
     Failed,
 }
 
@@ -180,6 +181,9 @@ struct Loader<'a> {
     overrides: &'a HashMap<PathBuf, String>,
     root_dialect: String,
     root_dir: Option<PathBuf>,
+    policy: FetchPolicy,
+    git_dep_dirs: HashMap<(PathBuf, String), PathBuf>,
+    git_package_roots: HashSet<PathBuf>,
     packages: Vec<PackageInfo>,
     packages_by_root: HashMap<PathBuf, PackageId>,
     loading_pkgs: Vec<PathBuf>,
@@ -194,7 +198,11 @@ struct Loader<'a> {
 }
 
 impl<'a> Loader<'a> {
-    fn new(config: Option<&ProjectConfig>, overrides: &'a HashMap<PathBuf, String>) -> Self {
+    fn new(
+        config: Option<&ProjectConfig>,
+        overrides: &'a HashMap<PathBuf, String>,
+        policy: FetchPolicy,
+    ) -> Self {
         let root_dir = config.map(|c| canonical_or_normalized(&c.root));
         let root_dialect = config
             .map(|c| c.dialect.clone())
@@ -217,10 +225,21 @@ impl<'a> Loader<'a> {
             packages_by_root.insert(rd.clone(), PackageId(0));
         }
 
+        let (git_dep_dirs, git_package_roots, sync_diags) = match config {
+            Some(cfg) if !cfg.dependencies.is_empty() => {
+                let (sync_res, diags) = sync_project(cfg, policy);
+                (sync_res.git_dep_dirs, sync_res.git_package_roots, diags)
+            }
+            _ => (HashMap::new(), HashSet::new(), Vec::new()),
+        };
+
         let mut loader = Self {
             overrides,
             root_dialect,
             root_dir,
+            policy,
+            git_dep_dirs,
+            git_package_roots,
             packages: vec![root_pkg],
             packages_by_root,
             loading_pkgs: Vec::new(),
@@ -230,13 +249,13 @@ impl<'a> Loader<'a> {
             visiting: Vec::new(),
             visited: HashSet::new(),
             load_order: Vec::new(),
-            diagnostics: Vec::new(),
+            diagnostics: sync_diags,
         };
 
         if let Some(cfg) = config {
             let root_canon = canonical_or_normalized(&cfg.root);
             loader.loading_pkgs.push(root_canon.clone());
-            let deps = loader.load_dependencies(&root_canon, &cfg.dependencies);
+            let deps = loader.load_dependencies(&root_canon, false, &cfg.dependencies);
             loader.packages[0].deps = deps;
             loader.loading_pkgs.pop();
         }
@@ -247,6 +266,7 @@ impl<'a> Loader<'a> {
     fn load_dependencies(
         &mut self,
         parent_root: &Path,
+        parent_is_git: bool,
         deps: &BTreeMap<String, DependencySpec>,
     ) -> BTreeMap<String, DepTarget> {
         let mut out = BTreeMap::new();
@@ -255,15 +275,81 @@ impl<'a> Loader<'a> {
         for (dep_key, spec) in deps {
             match spec {
                 DependencySpec::Git { git, tag } => {
-                    out.insert(
-                        dep_key.clone(),
-                        DepTarget::UnfetchedGit {
-                            git: git.clone(),
-                            tag: tag.clone(),
-                        },
-                    );
+                    let Some(canon_dir) = self
+                        .git_dep_dirs
+                        .get(&(parent_root.to_path_buf(), dep_key.clone()))
+                        .cloned()
+                    else {
+                        if self.policy == FetchPolicy::CacheOnly {
+                            out.insert(
+                                dep_key.clone(),
+                                DepTarget::NotCachedGit {
+                                    git: git.clone(),
+                                    tag: tag.clone(),
+                                },
+                            );
+                        } else {
+                            out.insert(dep_key.clone(), DepTarget::Failed);
+                        }
+                        continue;
+                    };
+
+                    if let Some(&existing_id) = self.packages_by_root.get(&canon_dir) {
+                        out.insert(dep_key.clone(), DepTarget::Package(existing_id));
+                        continue;
+                    }
+
+                    if self.loading_pkgs.contains(&canon_dir) {
+                        out.insert(dep_key.clone(), DepTarget::Failed);
+                        continue;
+                    }
+
+                    let manifest_path = canon_dir.join("sqlm.toml");
+                    let Ok(dep_cfg) = load_config(&manifest_path) else {
+                        out.insert(dep_key.clone(), DepTarget::Failed);
+                        continue;
+                    };
+                    let Some(meta) = dep_cfg.package.clone() else {
+                        out.insert(dep_key.clone(), DepTarget::Failed);
+                        continue;
+                    };
+
+                    if !dep_cfg.table_bindings.is_empty() {
+                        self.diagnostics.push(
+                            Diagnostic::warning(
+                                format!(
+                                    "Bindings ignored in a package: [table_bindings] in dependency '{dep_key}' is ignored; only the root project's apply"
+                                ),
+                                TextRange::default(),
+                            )
+                            .with_path(manifest_path),
+                        );
+                    }
+
+                    let pkg_id = PackageId(self.packages.len());
+                    self.packages.push(PackageInfo {
+                        id: pkg_id,
+                        root: Some(canon_dir.clone()),
+                        name: meta.name.clone(),
+                        is_dependency: true,
+                        meta: Some(meta),
+                        deps: BTreeMap::new(),
+                    });
+                    self.packages_by_root.insert(canon_dir.clone(), pkg_id);
+
+                    self.loading_pkgs.push(canon_dir.clone());
+                    let child_deps = self.load_dependencies(&canon_dir, true, &dep_cfg.dependencies);
+                    self.packages[pkg_id.0].deps = child_deps;
+                    self.loading_pkgs.pop();
+
+                    out.insert(dep_key.clone(), DepTarget::Package(pkg_id));
                 }
                 DependencySpec::Path { path } => {
+                    if parent_is_git || self.git_package_roots.contains(parent_root) {
+                        // Already diagnosed by sync_project as "Path dependency in a git package".
+                        out.insert(dep_key.clone(), DepTarget::Failed);
+                        continue;
+                    }
                     let raw_dir = if path.is_absolute() {
                         path.clone()
                     } else {
@@ -438,7 +524,7 @@ impl<'a> Loader<'a> {
                     self.packages_by_root.insert(canon_dir.clone(), pkg_id);
 
                     self.loading_pkgs.push(canon_dir.clone());
-                    let child_deps = self.load_dependencies(&canon_dir, &dep_cfg.dependencies);
+                    let child_deps = self.load_dependencies(&canon_dir, false, &dep_cfg.dependencies);
                     self.packages[pkg_id.0].deps = child_deps;
                     self.loading_pkgs.pop();
 
@@ -504,11 +590,11 @@ impl<'a> Loader<'a> {
                 let dep_target = self.packages[from_pkg_id.0].deps.get(package).cloned();
                 let dep_pkg_id = match dep_target {
                     Some(DepTarget::Package(id)) => id,
-                    Some(DepTarget::UnfetchedGit { git, tag }) => {
+                    Some(DepTarget::NotCachedGit { git, tag }) => {
                         self.diagnostics.push(
                             Diagnostic::error(
                                 format!(
-                                    "Git dependency '{package}' ({git} @ {tag}) is not fetched yet; git fetching is not yet implemented (use {{ path = \"...\" }} for local packages)"
+                                    "Git dependency '{package}' ({git} @ {tag}) is not downloaded locally; run 'sqlm sync' to fetch it"
                                 ),
                                 range,
                             )
@@ -748,7 +834,17 @@ pub fn resolve_project_with_config(
     config: Option<&ProjectConfig>,
     overrides: &HashMap<PathBuf, String>,
 ) -> (ResolvedProject, Vec<Diagnostic>) {
-    let mut loader = Loader::new(config, overrides);
+    resolve_project_with_options(entry_paths, schema, config, overrides, FetchPolicy::CacheOnly)
+}
+
+pub fn resolve_project_with_options(
+    entry_paths: &[PathBuf],
+    schema: Schema,
+    config: Option<&ProjectConfig>,
+    overrides: &HashMap<PathBuf, String>,
+    policy: FetchPolicy,
+) -> (ResolvedProject, Vec<Diagnostic>) {
+    let mut loader = Loader::new(config, overrides, policy);
     for entry in entry_paths {
         loader.load_module(entry, PackageId(0));
     }

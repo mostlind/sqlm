@@ -4,9 +4,10 @@ use std::process::ExitCode;
 
 use sqlm::term::Style;
 use sqlm::{
-    CodegenOptions, Compiler, Diagnostic, ProjectConfig, PullOptions, ResolvedProject, Severity,
-    TargetLang, TypeChecker, detect_defaults, find_config, generate, load_config, load_schema,
-    pull_schema, render_sqlm_toml, resolve_database_url, resolve_project_with_config,
+    CodegenOptions, Compiler, Diagnostic, FetchPolicy, ProjectConfig, PullOptions, ResolvedProject,
+    Severity, TargetLang, TypeChecker, detect_defaults, find_config, generate, load_config,
+    load_schema, pull_schema, render_sqlm_toml, resolve_database_url, resolve_project_with_options,
+    sync_project,
 };
 
 fn has_help_flag(args: &[String]) -> bool {
@@ -22,6 +23,7 @@ fn format_main_help(s: Style) -> String {
     let ver = env!("CARGO_PKG_VERSION");
     let commands = [
         ("init", "Initialize a new sqlm.toml project in the current directory"),
+        ("sync", "Fetch and verify git dependencies against sqlm.lock"),
         ("schema", "Manage database schema snapshots (pull from Postgres)"),
         ("check", "Type-check and validate .sqlm modules against your schema"),
         ("build", "Compile .sqlm queries and mutations into plain Postgres SQL"),
@@ -182,6 +184,16 @@ fn format_cmd_help(cmd: &str, sub: Option<&str>, s: Style) -> Option<String> {
             &[("-h, --help", "Print help")],
             &["sqlm lsp"],
         ),
+        ("sync", _) => (
+            "sqlm sync",
+            "Fetch missing git dependencies into the local cache, verify content hashes, and update sqlm.lock.",
+            "sqlm sync [options]",
+            &[
+                ("-c, --config <sqlm.toml>", "Path to sqlm.toml (auto-discovered by default)"),
+                ("-h, --help", "Print help"),
+            ],
+            &["sqlm sync", "sqlm sync --config path/to/sqlm.toml"],
+        ),
         _ => return None,
     };
 
@@ -302,7 +314,13 @@ fn resolve_or_report(
     schema: sqlm::Schema,
     cfg: Option<&ProjectConfig>,
 ) -> Option<ResolvedProject> {
-    let (project, diags) = resolve_project_with_config(files, schema, cfg, &HashMap::new());
+    let (project, diags) = resolve_project_with_options(
+        files,
+        schema,
+        cfg,
+        &HashMap::new(),
+        FetchPolicy::AutoFetch,
+    );
     if !diags.is_empty() {
         print_diagnostics(&diags);
     }
@@ -311,6 +329,73 @@ fn resolve_or_report(
     } else {
         Some(project)
     }
+}
+
+fn run_sync(args: &[String]) -> ExitCode {
+    if has_help_flag(args) {
+        print_cmd_help("sync", None, false);
+        return ExitCode::SUCCESS;
+    }
+
+    let mut config_flag: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                i += 1;
+                if i >= args.len() {
+                    eprint_err("Missing value for --config");
+                    return ExitCode::FAILURE;
+                }
+                config_flag = Some(PathBuf::from(&args[i]));
+            }
+            other => {
+                eprint_err(&format!("Unknown argument '{other}'"));
+                eprintln!("Run `sqlm sync --help` for usage.");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let cfg = match load_optional_config(config_flag.as_ref()) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            eprint_err("No sqlm.toml found in current or parent directories");
+            return ExitCode::FAILURE;
+        }
+        Err(msg) => {
+            eprint_err(&msg);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (res, diags) = sync_project(&cfg, FetchPolicy::AutoFetch);
+    if !diags.is_empty() {
+        print_diagnostics(&diags);
+    }
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        return ExitCode::FAILURE;
+    }
+
+    let git_count = res.packages.iter().filter(|p| p.commit.is_some()).count();
+    let s = Style::stdout();
+    if res.lockfile_written {
+        println!(
+            "{} Synced {} git package(s) and updated {}",
+            s.bold_green("✓"),
+            git_count,
+            s.cyan("sqlm.lock")
+        );
+    } else {
+        println!(
+            "{} Synced {} git package(s) {}",
+            s.bold_green("✓"),
+            git_count,
+            s.dim("(sqlm.lock up to date)")
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn parse_args(
@@ -1041,6 +1126,7 @@ fn main() -> ExitCode {
 
     match cmd {
         "init" => run_init(&args[1..]),
+        "sync" => run_sync(&args[1..]),
         "schema" => run_schema(&args[1..]),
         "check" => run_check(&args[1..]),
         "build" => run_build(&args[1..]),
