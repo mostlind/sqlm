@@ -178,6 +178,17 @@ pub fn lex(input: &str) -> Vec<Token<'_>> {
             continue;
         }
 
+        // Three-character operators
+        if pos + 2 < n && &input[pos..pos + 3] == "..." {
+            pos += 3;
+            tokens.push(Token {
+                kind: SyntaxKind::DOT_DOT_DOT,
+                text: "...",
+                offset: start,
+            });
+            continue;
+        }
+
         // Two-character operators
         if pos + 1 < n {
             let two = &input[pos..pos + 2];
@@ -215,6 +226,7 @@ pub fn lex(input: &str) -> Vec<Token<'_>> {
             b'*' => Some(SyntaxKind::STAR),
             b'?' => Some(SyntaxKind::QUESTION),
             b'!' => Some(SyntaxKind::BANG),
+            b':' => Some(SyntaxKind::COLON),
             b'=' => Some(SyntaxKind::EQ),
             b'<' => Some(SyntaxKind::LT),
             b'>' => Some(SyntaxKind::GT),

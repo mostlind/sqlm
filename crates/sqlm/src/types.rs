@@ -8,166 +8,23 @@ use crate::ast::{
     SelectItem, SelectStmt, SetOpStmt, Stmt, TableFactor, UpdateStmt, WithClause,
 };
 use crate::diagnostic::Diagnostic;
+use crate::dialect::{CallArgInfo, CallPosition, Dialect, RecordedExternCall};
 use crate::resolver::{ResolvedProject, is_postgres_srf};
 
 pub fn normalize_pg_type(raw: &str) -> String {
-    let cleaned = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-
-    // Peel off trailing array brackets (`[]`, `[][]`, ` []`) before stripping modifiers
-    let mut without_arrays = cleaned.as_str();
-    let mut array_dims = 0usize;
-    while let Some(before_close) = without_arrays.strip_suffix(']') {
-        let Some(before_open) = before_close.trim_end().strip_suffix('[') else {
-            break;
-        };
-        without_arrays = before_open.trim_end();
-        array_dims += 1;
-    }
-
-    // Strip parenthesized type modifiers while preserving trailing qualifiers
-    // (e.g. `varchar(255)` -> `varchar`, `timestamp(6) with time zone` -> `timestamp with time zone`)
-    let base = match without_arrays.find('(') {
-        Some(open) => {
-            let prefix = without_arrays[..open].trim();
-            match without_arrays[open + 1..].find(')') {
-                Some(rel_close) => {
-                    let suffix = without_arrays[open + 1 + rel_close + 1..].trim();
-                    if suffix.is_empty() {
-                        prefix.to_string()
-                    } else {
-                        format!("{prefix} {suffix}")
-                    }
-                }
-                None => prefix.to_string(),
-            }
-        }
-        None => without_arrays.to_string(),
-    };
-
-    let mapped = match base.as_str() {
-        "int8" | "bigint" => "bigint",
-        "int4" | "int" | "integer" => "integer",
-        "int2" | "smallint" => "smallint",
-        "decimal" | "numeric" => "numeric",
-        "float8" | "double precision" | "double" | "float" => "double precision",
-        "float4" | "real" => "real",
-        "text" | "varchar" | "character varying" | "char" | "character" => "text",
-        "bool" | "boolean" => "boolean",
-        "date" => "date",
-        "timestamptz" | "timestamp with time zone" => "timestamptz",
-        "timestamp" | "timestamp without time zone" => "timestamp",
-        "time" | "time without time zone" => "time",
-        "timetz" | "time with time zone" => "timetz",
-        "interval" => "interval",
-        "uuid" => "uuid",
-        "json" => "json",
-        "jsonb" => "jsonb",
-        "bytea" => "bytea",
-        other => other,
-    };
-
-    if array_dims == 0 {
-        mapped.to_string()
-    } else {
-        let mut out = String::with_capacity(mapped.len() + array_dims * 2);
-        out.push_str(mapped);
-        for _ in 0..array_dims {
-            out.push_str("[]");
-        }
-        out
-    }
-}
-
-fn numeric_rank(pg_type: &str) -> Option<u8> {
-    match pg_type {
-        "smallint" => Some(1),
-        "integer" => Some(2),
-        "bigint" => Some(3),
-        "numeric" => Some(4),
-        "real" => Some(5),
-        "double precision" => Some(6),
-        _ => None,
-    }
-}
-
-fn is_string_literal_coercible(pg_type: &str) -> bool {
-    matches!(
-        pg_type,
-        "date"
-            | "time"
-            | "timetz"
-            | "timestamp"
-            | "timestamptz"
-            | "interval"
-            | "uuid"
-            | "json"
-            | "jsonb"
-            | "numeric"
-            | "bigint"
-            | "integer"
-            | "smallint"
-            | "boolean"
-            | "bytea"
-    )
+    Dialect::builtin_pg().normalize_type(raw)
 }
 
 fn types_compatible(actual: &str, expected: &str, is_string_literal: bool) -> bool {
-    let a = normalize_pg_type(actual);
-    let e = normalize_pg_type(expected);
-    if a == e || a == "unknown" || e == "unknown" {
-        return true;
-    }
-    if is_string_literal && is_string_literal_coercible(&e) {
-        return true;
-    }
-    if let (Some(ra), Some(re)) = (numeric_rank(&a), numeric_rank(&e)) {
-        return ra <= re;
-    }
-    if a == "date" && matches!(e.as_str(), "timestamp" | "timestamptz") {
-        return true;
-    }
-    if a == "timestamp" && e == "timestamptz" {
-        return true;
-    }
-    false
+    Dialect::builtin_pg().types_compatible(actual, expected, is_string_literal)
 }
 
 fn promote_numeric(a: &str, b: &str) -> String {
-    let na = normalize_pg_type(a);
-    let nb = normalize_pg_type(b);
-    if na == nb {
-        return na;
-    }
-    if let (Some(ra), Some(rb)) = (numeric_rank(&na), numeric_rank(&nb)) {
-        return if ra >= rb { na } else { nb };
-    }
-    if na == "unknown" {
-        return nb;
-    }
-    if nb == "unknown" {
-        return na;
-    }
-    na
+    Dialect::builtin_pg().promote_numeric(a, b)
 }
 
 fn common_type(types: &[String]) -> String {
-    let concrete: Vec<String> = types
-        .iter()
-        .map(|t| normalize_pg_type(t))
-        .filter(|t| t != "unknown")
-        .collect();
-    if concrete.is_empty() {
-        return "unknown".to_string();
-    }
-    let mut acc = concrete[0].clone();
-    for t in &concrete[1..] {
-        acc = promote_numeric(&acc, t);
-    }
-    acc
+    Dialect::builtin_pg().common_type(types)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,6 +284,7 @@ pub struct TypeChecker<'a> {
     project: &'a ResolvedProject,
     cache: HashMap<(PathBuf, String), Signature>,
     in_progress: HashSet<(PathBuf, String)>,
+    recorded_extern_calls: Vec<RecordedExternCall>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -435,7 +293,78 @@ impl<'a> TypeChecker<'a> {
             project,
             cache: HashMap::new(),
             in_progress: HashSet::new(),
+            recorded_extern_calls: Vec::new(),
         }
+    }
+
+    pub fn recorded_extern_calls(&self) -> &[RecordedExternCall] {
+        &self.recorded_extern_calls
+    }
+
+    fn record_extern_call(
+        &mut self,
+        module_path: &Path,
+        position: CallPosition,
+        args: Vec<CallArgInfo>,
+        resolved: crate::dialect::ResolvedExternCall,
+    ) {
+        let pkg_name = self
+            .project
+            .package_for(module_path)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "<root>".to_string());
+        self.recorded_extern_calls.push(RecordedExternCall {
+            package_name: pkg_name,
+            extern_name: resolved.extern_name.clone(),
+            position,
+            args,
+            resolved,
+        });
+    }
+
+    fn infer_call_arg_infos(
+        &mut self,
+        args: &[Expr],
+        module_path: &Path,
+        scope: &Scope<'_>,
+        has_group_by: bool,
+    ) -> Result<Vec<CallArgInfo>, Vec<Diagnostic>> {
+        let mut out = Vec::with_capacity(args.len());
+        for arg in args {
+            if matches!(arg, Expr::Star { .. }) {
+                out.push(CallArgInfo {
+                    pg_type: "unknown".to_string(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: true,
+                });
+                continue;
+            }
+            let is_string_literal = matches!(
+                arg,
+                Expr::Literal {
+                    value: Literal::String(_),
+                    ..
+                }
+            );
+            let is_null_literal = matches!(
+                arg,
+                Expr::Literal {
+                    value: Literal::Null,
+                    ..
+                }
+            );
+            let vt = self.infer_expr(arg, module_path, scope, has_group_by)?;
+            out.push(CallArgInfo {
+                pg_type: vt.pg_type,
+                nullable: vt.nullable,
+                is_string_literal,
+                is_null_literal,
+                is_star: false,
+            });
+        }
+        Ok(out)
     }
 
     pub fn check_all(&mut self) -> Result<HashMap<(PathBuf, String), Signature>, Vec<Diagnostic>> {
@@ -896,6 +825,24 @@ impl<'a> TypeChecker<'a> {
                 sig.returns.unwrap_or_else(|| RowType::new(vec![]))
             };
             return Ok((sig.name, row));
+        }
+
+        if let Some((_, overloads)) = self.project.get_extern(module_path, &call.name) {
+            let owned_overloads: Vec<_> = overloads.into_iter().cloned().collect();
+            let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, false)?;
+            let pos = CallPosition::Table;
+            let resolved = self
+                .project
+                .dialect
+                .resolve_overload(&call.name, &owned_overloads, &arg_infos, pos)
+                .map_err(|msg| vec![Diagnostic::error(msg, call.range)])?;
+            let row = resolved
+                .return_row
+                .clone()
+                .unwrap_or_else(|| RowType::new(Vec::new()));
+            let alias = resolved.extern_name.clone();
+            self.record_extern_call(module_path, pos, arg_infos, resolved);
+            return Ok((alias, row));
         }
 
         if is_postgres_srf(&call.name) {
@@ -1749,123 +1696,41 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        let lower = call.name.to_ascii_lowercase();
-        match lower.as_str() {
-            "count" => {
-                for arg in &call.args {
-                    if !matches!(arg, Expr::Star { .. }) {
-                        self.infer_expr(arg, module_path, scope, false)?;
-                    }
-                }
-                Ok(ValueType {
-                    pg_type: "bigint".to_string(),
-                    nullable: false,
-                })
-            }
-            "sum" | "avg" | "min" | "max" => {
-                let inner = match call.args.first() {
-                    Some(arg) => self.infer_expr(arg, module_path, scope, false)?,
-                    None => ValueType {
-                        pg_type: "unknown".to_string(),
-                        nullable: true,
-                    },
-                };
-                let nullable = inner.nullable || !has_group_by || has_filter;
-                let pg_type = match lower.as_str() {
-                    "sum" => match inner.pg_type.as_str() {
-                        "smallint" | "integer" => "bigint".to_string(),
-                        "bigint" => "numeric".to_string(),
-                        _ => inner.pg_type,
-                    },
-                    "avg" => match inner.pg_type.as_str() {
-                        "smallint" | "integer" | "bigint" | "numeric" => "numeric".to_string(),
-                        _ => "double precision".to_string(),
-                    },
-                    _ => inner.pg_type,
-                };
-                Ok(ValueType { pg_type, nullable })
-            }
-            "coalesce" => {
-                let mut arg_types = Vec::new();
-                for arg in &call.args {
-                    arg_types.push(self.infer_expr(arg, module_path, scope, has_group_by)?);
-                }
-                let nullable = if arg_types.is_empty() {
-                    true
-                } else {
-                    arg_types.iter().all(|t| t.nullable)
-                };
-                let pg_type = common_type(
-                    &arg_types
-                        .iter()
-                        .map(|t| t.pg_type.clone())
-                        .collect::<Vec<_>>(),
-                );
-                Ok(ValueType { pg_type, nullable })
-            }
-            "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => {
-                Ok(ValueType {
-                    pg_type: "timestamptz".to_string(),
-                    nullable: false,
-                })
-            }
-            "date_trunc" => {
-                let mut arg_types = Vec::new();
-                for arg in &call.args {
-                    arg_types.push(self.infer_expr(arg, module_path, scope, has_group_by)?);
-                }
-                let nullable = arg_types.iter().any(|t| t.nullable);
-                let res_type = match arg_types.get(1).map(|t| t.pg_type.as_str()) {
-                    Some("timestamp") => "timestamp".to_string(),
-                    Some("interval") => "interval".to_string(),
-                    _ => "timestamptz".to_string(),
-                };
-                Ok(ValueType {
-                    pg_type: res_type,
-                    nullable,
-                })
-            }
-            "random" => Ok(ValueType {
-                pg_type: "double precision".to_string(),
-                nullable: false,
-            }),
-            "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "concat" | "substring" => {
-                let mut nullable = false;
-                for arg in &call.args {
-                    nullable |= self
-                        .infer_expr(arg, module_path, scope, has_group_by)?
-                        .nullable;
-                }
-                Ok(ValueType {
-                    pg_type: "text".to_string(),
-                    nullable,
-                })
-            }
-            "length" | "char_length" => {
-                let mut nullable = false;
-                for arg in &call.args {
-                    nullable |= self
-                        .infer_expr(arg, module_path, scope, has_group_by)?
-                        .nullable;
-                }
-                Ok(ValueType {
-                    pg_type: "integer".to_string(),
-                    nullable,
-                })
-            }
-            _ => {
-                let mut nullable = false;
-                for arg in &call.args {
-                    nullable |= self
-                        .infer_expr(arg, module_path, scope, has_group_by)?
-                        .nullable;
-                }
-                Ok(ValueType {
-                    pg_type: "unknown".to_string(),
-                    nullable,
-                })
-            }
+        if let Some((_, overloads)) = self.project.get_extern(module_path, &call.name) {
+            let owned_overloads: Vec<_> = overloads.into_iter().cloned().collect();
+            let arg_infos =
+                self.infer_call_arg_infos(&call.args, module_path, scope, has_group_by)?;
+            let pos = CallPosition::Scalar {
+                has_group_by,
+                has_filter,
+            };
+            let resolved = self
+                .project
+                .dialect
+                .resolve_overload(&call.name, &owned_overloads, &arg_infos, pos)
+                .map_err(|msg| vec![Diagnostic::error(msg, call.range)])?;
+            let vt = resolved.return_value.clone().unwrap_or(ValueType {
+                pg_type: "unknown".to_string(),
+                nullable: true,
+            });
+            self.record_extern_call(module_path, pos, arg_infos, resolved);
+            return Ok(vt);
         }
+
+        let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, false)?;
+        if let Some(vt) = self.project.dialect.infer_legacy_scalar_builtin(
+            &call.name,
+            &arg_infos,
+            has_group_by,
+            has_filter,
+        ) {
+            return Ok(vt);
+        }
+
+        Ok(ValueType {
+            pg_type: "unknown".to_string(),
+            nullable: arg_infos.iter().any(|a| a.nullable),
+        })
     }
 
     fn infer_window_expr(
@@ -1887,112 +1752,37 @@ impl<'a> TypeChecker<'a> {
             other => return self.infer_expr(other, module_path, scope, false),
         };
 
-        let lower = call.name.to_ascii_lowercase();
-        match lower.as_str() {
-            "row_number" | "rank" | "dense_rank" => Ok(ValueType {
-                pg_type: "bigint".to_string(),
-                nullable: false,
-            }),
-            "ntile" => {
-                for a in &call.args {
-                    self.infer_expr(a, module_path, scope, false)?;
-                }
-                Ok(ValueType {
-                    pg_type: "integer".to_string(),
-                    nullable: false,
-                })
-            }
-            "percent_rank" | "cume_dist" => Ok(ValueType {
-                pg_type: "double precision".to_string(),
-                nullable: false,
-            }),
-            "lag" | "lead" => {
-                let first = match call.args.first() {
-                    Some(a) => self.infer_expr(a, module_path, scope, false)?,
-                    None => ValueType {
-                        pg_type: "unknown".to_string(),
-                        nullable: true,
-                    },
-                };
-                if let Some(offset_arg) = call.args.get(1) {
-                    self.infer_expr(offset_arg, module_path, scope, false)?;
-                }
-                let nullable = if let Some(default_arg) = call.args.get(2) {
-                    let dt = self.infer_expr(default_arg, module_path, scope, false)?;
-                    first.nullable || dt.nullable
-                } else {
-                    true
-                };
-                Ok(ValueType {
-                    pg_type: first.pg_type,
-                    nullable,
-                })
-            }
-            "first_value" | "last_value" => {
-                let first = match call.args.first() {
-                    Some(a) => self.infer_expr(a, module_path, scope, false)?,
-                    None => ValueType {
-                        pg_type: "unknown".to_string(),
-                        nullable: true,
-                    },
-                };
-                Ok(ValueType {
-                    pg_type: first.pg_type,
-                    nullable: first.nullable || has_frame,
-                })
-            }
-            "nth_value" => {
-                let first = match call.args.first() {
-                    Some(a) => self.infer_expr(a, module_path, scope, false)?,
-                    None => ValueType {
-                        pg_type: "unknown".to_string(),
-                        nullable: true,
-                    },
-                };
-                if let Some(n_arg) = call.args.get(1) {
-                    self.infer_expr(n_arg, module_path, scope, false)?;
-                }
-                Ok(ValueType {
-                    pg_type: first.pg_type,
-                    nullable: true,
-                })
-            }
-            "count" => {
-                for a in &call.args {
-                    if !matches!(a, Expr::Star { .. }) {
-                        self.infer_expr(a, module_path, scope, false)?;
-                    }
-                }
-                Ok(ValueType {
-                    pg_type: "bigint".to_string(),
-                    nullable: false,
-                })
-            }
-            "sum" | "avg" | "min" | "max" => {
-                let inner = match call.args.first() {
-                    Some(a) => self.infer_expr(a, module_path, scope, false)?,
-                    None => ValueType {
-                        pg_type: "unknown".to_string(),
-                        nullable: true,
-                    },
-                };
-                let nullable = inner.nullable || has_filter || has_frame;
-                let pg_type = match lower.as_str() {
-                    "sum" => match inner.pg_type.as_str() {
-                        "smallint" | "integer" => "bigint".to_string(),
-                        "bigint" => "numeric".to_string(),
-                        _ => inner.pg_type,
-                    },
-                    "avg" => match inner.pg_type.as_str() {
-                        "smallint" | "integer" | "bigint" | "numeric" => "numeric".to_string(),
-                        _ => "double precision".to_string(),
-                    },
-                    _ => inner.pg_type,
-                };
-                Ok(ValueType { pg_type, nullable })
-            }
-            _ => self.infer_call_expr(call, module_path, scope, false, has_filter),
+        if let Some((_, overloads)) = self.project.get_extern(module_path, &call.name) {
+            let owned_overloads: Vec<_> = overloads.into_iter().cloned().collect();
+            let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, false)?;
+            let pos = CallPosition::Window {
+                has_filter,
+                has_frame,
+            };
+            let resolved = self
+                .project
+                .dialect
+                .resolve_overload(&call.name, &owned_overloads, &arg_infos, pos)
+                .map_err(|msg| vec![Diagnostic::error(msg, call.range)])?;
+            let vt = resolved.return_value.clone().unwrap_or(ValueType {
+                pg_type: "unknown".to_string(),
+                nullable: true,
+            });
+            self.record_extern_call(module_path, pos, arg_infos, resolved);
+            return Ok(vt);
         }
+
+        let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, false)?;
+        if let Some(vt) = self.project.dialect.infer_legacy_window_builtin(
+            &call.name,
+            &arg_infos,
+            has_filter,
+            has_frame,
+        ) {
+            return Ok(vt);
+        }
+
+        self.infer_call_expr(call, module_path, scope, false, has_filter)
     }
 }
 

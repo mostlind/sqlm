@@ -6,36 +6,13 @@ use rowan::TextRange;
 use crate::ast::{DefKind, Definition, Module, lower_module};
 use crate::config::{DependencySpec, PackageMeta, ProjectConfig, load_config};
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::dialect::{Dialect, ExternDecl};
 use crate::packages::{FetchPolicy, sync_project};
 use crate::parser::parse_sqlm;
 use crate::schema::Schema;
 
-pub const POSTGRES_SRFS: &[&str] = &[
-    "unnest",
-    "generate_series",
-    "generate_subscripts",
-    "json_each",
-    "json_each_text",
-    "jsonb_each",
-    "jsonb_each_text",
-    "json_array_elements",
-    "json_array_elements_text",
-    "jsonb_array_elements",
-    "jsonb_array_elements_text",
-    "json_object_keys",
-    "jsonb_object_keys",
-    "json_to_recordset",
-    "jsonb_to_recordset",
-    "json_populate_recordset",
-    "jsonb_populate_recordset",
-    "regexp_matches",
-    "regexp_split_to_table",
-    "string_to_table",
-];
-
 pub fn is_postgres_srf(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    POSTGRES_SRFS.contains(&lower.as_str())
+    Dialect::builtin_pg().is_srf_builtin(name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,12 +42,23 @@ pub struct ResolvedFn {
     pub fn_name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedExternSet {
+    pub module_path: PathBuf,
+    pub extern_name: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedProject {
     pub schema: Schema,
+    pub dialect: Dialect,
     pub modules: BTreeMap<PathBuf, Module>,
     pub fn_env: HashMap<PathBuf, HashMap<String, ResolvedFn>>,
     pub exports_env: HashMap<PathBuf, HashMap<String, ResolvedFn>>,
+    pub extern_env: HashMap<PathBuf, HashMap<String, ResolvedExternSet>>,
+    pub extern_exports_env: HashMap<PathBuf, HashMap<String, ResolvedExternSet>>,
+    pub extern_types: HashSet<String>,
+    pub extern_type_exports: HashMap<PathBuf, HashSet<String>>,
     pub packages: Vec<PackageInfo>,
     pub module_package: HashMap<PathBuf, PackageId>,
 }
@@ -81,6 +69,32 @@ impl ResolvedProject {
         let module = self.modules.get(&resolved.module_path)?;
         let def = module.get_def(&resolved.fn_name)?;
         Some((&resolved.module_path, def))
+    }
+
+    pub fn get_extern(
+        &self,
+        module_path: &Path,
+        name: &str,
+    ) -> Option<(&PathBuf, Vec<&ExternDecl>)> {
+        let resolved = self.extern_env.get(module_path)?.get(name)?;
+        let module = self.modules.get(&resolved.module_path)?;
+        let decls: Vec<&ExternDecl> = module
+            .externs
+            .iter()
+            .filter(|e| e.name == resolved.extern_name)
+            .collect();
+        if decls.is_empty() {
+            None
+        } else {
+            Some((&resolved.module_path, decls))
+        }
+    }
+
+    pub fn get_extern_original_name(&self, module_path: &Path, name: &str) -> Option<&str> {
+        self.extern_env
+            .get(module_path)?
+            .get(name)
+            .map(|r| r.extern_name.as_str())
     }
 
     pub fn package_for(&self, module_path: &Path) -> Option<&PackageInfo> {
@@ -781,6 +795,18 @@ impl<'a> Loader<'a> {
                 );
             }
         }
+        // Multiple `extern` declarations may share a name (overloads), but cannot collide with a non-extern definition.
+        for ext in &module.externs {
+            if seen_defs.contains(&ext.name) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        format!("Extern '{}' collides with definition '{}'", ext.name, ext.name),
+                        ext.range,
+                    )
+                    .with_path(canonical.clone()),
+                );
+            }
+        }
 
         let imports = module.imports.clone();
         let reexports = module.reexports.clone();
@@ -855,14 +881,22 @@ pub fn resolve_project_with_options(
     let resolved_edges = loader.resolved_edges;
     let mut diagnostics = loader.diagnostics;
 
-    // 1. Build per-module exports table in post-order so transitive re-exports
-    //    collapse directly to the original definition ("one definition, many paths").
+    // 1. Build per-module exports tables (fn/expr, extern overload sets, and extern types)
+    //    in post-order so transitive re-exports collapse directly to the original definition.
     let mut exports_env: HashMap<PathBuf, HashMap<String, ResolvedFn>> = HashMap::new();
+    let mut extern_exports_env: HashMap<PathBuf, HashMap<String, ResolvedExternSet>> =
+        HashMap::new();
+    let mut extern_type_exports: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut extern_types: HashSet<String> = HashSet::new();
+    let dialect = Dialect::builtin_pg();
+
     for mod_path in &loader.load_order {
         let Some(module) = modules.get(mod_path) else {
             continue;
         };
         let mut exports: HashMap<String, ResolvedFn> = HashMap::new();
+        let mut ext_exports: HashMap<String, ResolvedExternSet> = HashMap::new();
+        let mut type_exports: HashSet<String> = HashSet::new();
 
         for def in &module.definitions {
             if def.exported && matches!(def.kind, DefKind::Fn | DefKind::Expr) {
@@ -876,53 +910,111 @@ pub fn resolve_project_with_options(
             }
         }
 
+        for ext in &module.externs {
+            if ext.exported {
+                ext_exports.entry(ext.name.clone()).or_insert_with(|| ResolvedExternSet {
+                    module_path: mod_path.clone(),
+                    extern_name: ext.name.clone(),
+                });
+            }
+        }
+
+        for et in &module.extern_types {
+            let norm = dialect.normalize_type(&et.name);
+            extern_types.insert(norm.clone());
+            if et.exported {
+                type_exports.insert(norm);
+            }
+        }
+
         for reexp in &module.reexports {
             let Some(target_path) = resolved_edges.get(&(mod_path.clone(), reexp.source.clone()))
             else {
                 continue;
             };
             let target_exports = exports_env.get(target_path);
+            let target_ext_exports = extern_exports_env.get(target_path);
+            let target_type_exports = extern_type_exports.get(target_path);
             let target_mod = modules.get(target_path);
 
             for item in &reexp.items {
-                let resolved = target_exports.and_then(|e| e.get(&item.name)).cloned();
-                let Some(orig) = resolved else {
-                    let msg = if target_mod.and_then(|m| m.get_def(&item.name)).is_some() {
-                        format!(
-                            "'{}' is not an exported fn or expr in '{}'",
-                            item.name, reexp.source
-                        )
-                    } else {
-                        format!("'{}' is not defined in '{}'", item.name, reexp.source)
-                    };
-                    diagnostics
-                        .push(Diagnostic::error(msg, item.range).with_path(mod_path.clone()));
-                    continue;
-                };
                 let exported_name = item.local_name().to_string();
-                if exports.contains_key(&exported_name) {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            format!("Duplicate export name '{exported_name}'"),
-                            item.range,
-                        )
-                        .with_path(mod_path.clone()),
-                    );
-                } else {
-                    exports.insert(exported_name, orig);
+                let dup = exports.contains_key(&exported_name)
+                    || ext_exports.contains_key(&exported_name)
+                    || type_exports.contains(&exported_name);
+
+                if let Some(orig) = target_exports.and_then(|e| e.get(&item.name)).cloned() {
+                    if dup {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("Duplicate export name '{exported_name}'"),
+                                item.range,
+                            )
+                            .with_path(mod_path.clone()),
+                        );
+                    } else {
+                        exports.insert(exported_name, orig);
+                    }
+                    continue;
                 }
+
+                if let Some(orig_ext) = target_ext_exports.and_then(|e| e.get(&item.name)).cloned()
+                {
+                    if dup {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("Duplicate export name '{exported_name}'"),
+                                item.range,
+                            )
+                            .with_path(mod_path.clone()),
+                        );
+                    } else {
+                        ext_exports.insert(exported_name, orig_ext);
+                    }
+                    continue;
+                }
+
+                if target_type_exports.is_some_and(|s| s.contains(&item.name)) {
+                    if dup {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("Duplicate export name '{exported_name}'"),
+                                item.range,
+                            )
+                            .with_path(mod_path.clone()),
+                        );
+                    } else {
+                        type_exports.insert(exported_name);
+                    }
+                    continue;
+                }
+
+                let msg = if target_mod.and_then(|m| m.get_def(&item.name)).is_some()
+                    || target_mod.is_some_and(|m| m.externs.iter().any(|e| e.name == item.name))
+                {
+                    format!(
+                        "'{}' is not an exported fn, expr, or extern in '{}'",
+                        item.name, reexp.source
+                    )
+                } else {
+                    format!("'{}' is not defined in '{}'", item.name, reexp.source)
+                };
+                diagnostics.push(Diagnostic::error(msg, item.range).with_path(mod_path.clone()));
             }
         }
 
         exports_env.insert(mod_path.clone(), exports);
+        extern_exports_env.insert(mod_path.clone(), ext_exports);
+        extern_type_exports.insert(mod_path.clone(), type_exports);
     }
 
-    // 2. Build per-module fn_env and validate imports / collisions (even if there were parse
-    //    errors, so LSP hover / goto-def still work on the valid parts of the file).
+    // 2. Build per-module fn_env and extern_env and validate imports / collisions
     let mut fn_env: HashMap<PathBuf, HashMap<String, ResolvedFn>> = HashMap::new();
+    let mut extern_env: HashMap<PathBuf, HashMap<String, ResolvedExternSet>> = HashMap::new();
 
     for (mod_path, module) in &modules {
         let mut env: HashMap<String, ResolvedFn> = HashMap::new();
+        let mut ext_env: HashMap<String, ResolvedExternSet> = HashMap::new();
         let is_dep = module_package
             .get(mod_path)
             .and_then(|id| packages.get(id.0))
@@ -949,69 +1041,117 @@ pub fn resolve_project_with_options(
             }
         }
 
+        for ext in &module.externs {
+            ext_env
+                .entry(ext.name.clone())
+                .or_insert_with(|| ResolvedExternSet {
+                    module_path: mod_path.clone(),
+                    extern_name: ext.name.clone(),
+                });
+        }
+
         for imp in &module.imports {
             let Some(target_path) = resolved_edges.get(&(mod_path.clone(), imp.source.clone()))
             else {
                 continue;
             };
             let target_exports = exports_env.get(target_path);
+            let target_ext_exports = extern_exports_env.get(target_path);
+            let target_type_exports = extern_type_exports.get(target_path);
             let target_mod = modules.get(target_path);
 
             for item in &imp.items {
-                let Some(orig) = target_exports.and_then(|e| e.get(&item.name)).cloned() else {
-                    let msg = if target_mod.and_then(|m| m.get_def(&item.name)).is_some() {
-                        format!(
-                            "'{}' is not an exported fn or expr in '{}'",
-                            item.name, imp.source
-                        )
-                    } else {
-                        format!("'{}' is not defined in '{}'", item.name, imp.source)
-                    };
-                    diagnostics
-                        .push(Diagnostic::error(msg, item.range).with_path(mod_path.clone()));
-                    continue;
-                };
-
-                let orig_kind = modules
-                    .get(&orig.module_path)
-                    .and_then(|m| m.get_def(&orig.fn_name))
-                    .map(|d| d.kind);
-
                 let local = item.local_name().to_string();
-                if !is_dep && orig_kind == Some(DefKind::Fn) && schema.tables.contains_key(&local) {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            format!(
-                                "Imported fn '{}' collides with schema table '{}'",
-                                local, local
-                            ),
-                            item.range,
-                        )
-                        .with_path(mod_path.clone()),
-                    );
+
+                if let Some(orig) = target_exports.and_then(|e| e.get(&item.name)).cloned() {
+                    let orig_kind = modules
+                        .get(&orig.module_path)
+                        .and_then(|m| m.get_def(&orig.fn_name))
+                        .map(|d| d.kind);
+
+                    if !is_dep
+                        && orig_kind == Some(DefKind::Fn)
+                        && schema.tables.contains_key(&local)
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!(
+                                    "Imported fn '{}' collides with schema table '{}'",
+                                    local, local
+                                ),
+                                item.range,
+                            )
+                            .with_path(mod_path.clone()),
+                        );
+                    }
+                    if env.contains_key(&local)
+                        || ext_env.contains_key(&local)
+                        || module.get_def(&local).is_some()
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("Name '{}' is already defined or imported", local),
+                                item.range,
+                            )
+                            .with_path(mod_path.clone()),
+                        );
+                    }
+                    env.insert(local, orig);
+                    continue;
                 }
-                if env.contains_key(&local) || module.get_def(&local).is_some() {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            format!("Name '{}' is already defined or imported", local),
-                            item.range,
-                        )
-                        .with_path(mod_path.clone()),
-                    );
+
+                if let Some(orig_ext) = target_ext_exports.and_then(|e| e.get(&item.name)).cloned()
+                {
+                    if env.contains_key(&local)
+                        || ext_env.contains_key(&local)
+                        || module.get_def(&local).is_some()
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("Name '{}' is already defined or imported", local),
+                                item.range,
+                            )
+                            .with_path(mod_path.clone()),
+                        );
+                    }
+                    ext_env.insert(local, orig_ext);
+                    continue;
                 }
-                env.insert(local, orig);
+
+                if target_type_exports.is_some_and(|s| s.contains(&item.name)) {
+                    extern_types.insert(dialect.normalize_type(&item.name));
+                    continue;
+                }
+
+                let msg = if target_mod.and_then(|m| m.get_def(&item.name)).is_some()
+                    || target_mod.is_some_and(|m| m.externs.iter().any(|e| e.name == item.name))
+                {
+                    format!(
+                        "'{}' is not an exported fn, expr, or extern in '{}'",
+                        item.name, imp.source
+                    )
+                } else {
+                    format!("'{}' is not defined in '{}'", item.name, imp.source)
+                };
+                diagnostics.push(Diagnostic::error(msg, item.range).with_path(mod_path.clone()));
             }
         }
 
         fn_env.insert(mod_path.clone(), env);
+        extern_env.insert(mod_path.clone(), ext_env);
     }
 
     (
         ResolvedProject {
             schema,
+            dialect,
             modules,
             fn_env,
             exports_env,
+            extern_env,
+            extern_exports_env,
+            extern_types,
+            extern_type_exports,
             packages,
             module_package,
         },

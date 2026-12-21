@@ -5,6 +5,7 @@ pub mod compiler;
 pub mod config;
 pub mod db;
 pub mod diagnostic;
+pub mod dialect;
 pub mod init;
 pub mod lexer;
 pub mod lsp;
@@ -29,6 +30,11 @@ pub use config::{
 };
 pub use db::{PullOptions, PullResult, pull_schema, pull_schema_async};
 pub use diagnostic::{Diagnostic, Severity};
+pub use dialect::{
+    BaseTypeInfo, CallArgInfo, CallPosition, Dialect, ExternDecl, ExternKind, ExternParam,
+    ExternReturn, ExternTableCol, ExternTypeDecl, RecordedExternCall, ResolvedExternCall,
+    ReturnNullability, TypeCategory, TypeExpr, TypeParam, TypeParamConstraint, Volatility,
+};
 pub use init::{InitOptions, detect_defaults, render_sqlm_toml};
 pub use packages::{
     FetchPolicy, LOCKFILE_VERSION, LockPackage, Lockfile, SyncResult, compute_content_hash,
@@ -37,9 +43,9 @@ pub use packages::{
 };
 pub use parser::{ParseResult, parse_schema_sql, parse_sqlm};
 pub use resolver::{
-    ImportSpecifier, PackageId, PackageInfo, ResolvedFn, ResolvedProject, parse_import_specifier,
-    resolve_project, resolve_project_with_config, resolve_project_with_options,
-    resolve_project_with_overrides,
+    ImportSpecifier, PackageId, PackageInfo, ResolvedExternSet, ResolvedFn, ResolvedProject,
+    parse_import_specifier, resolve_project, resolve_project_with_config,
+    resolve_project_with_options, resolve_project_with_overrides,
 };
 pub use schema::{ColumnSchema, Schema, TableSchema, load_schema, parse_schema};
 pub use types::{ColumnType, RowType, Signature, TypeChecker, ValueType, normalize_pg_type};

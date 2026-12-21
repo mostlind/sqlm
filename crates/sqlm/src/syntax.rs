@@ -27,9 +27,11 @@ pub enum SyntaxKind {
     SEMI,
     DOT,
     DOT_DOT,     // ..
+    DOT_DOT_DOT, // ...
     STAR,
     QUESTION,
     BANG,        // !
+    COLON,       // :
     COLON_COLON, // ::
     EQ,
     NEQ,         // <> or !=
@@ -46,6 +48,15 @@ pub enum SyntaxKind {
     // Module keywords
     IMPORT_KW,
     EXPORT_KW,
+    EXTERN_KW,
+    STRICT_KW,
+    IMMUTABLE_KW,
+    STABLE_KW,
+    VOLATILE_KW,
+    AGG_KW,
+    WINDOW_KW,
+    RETURNS_KW,
+    TYPE_KW,
     FN_KW,
     EXPR_KW,
     QUERY_KW,
@@ -138,6 +149,11 @@ pub enum SyntaxKind {
     IMPORT_STMT,
     IMPORT_ITEM,
     DEF_ITEM,
+    EXTERN_ITEM,
+    EXTERN_TYPE_ITEM,
+    TYPE_PARAM_LIST,
+    TYPE_PARAM,
+    EXTERN_RETURN,
     PARAM_LIST,
     PARAM_DEF,
     TYPE_REF,
@@ -220,6 +236,15 @@ impl SyntaxKind {
         Some(match upper.as_str() {
             "IMPORT" => SyntaxKind::IMPORT_KW,
             "EXPORT" => SyntaxKind::EXPORT_KW,
+            "EXTERN" => SyntaxKind::EXTERN_KW,
+            "STRICT" => SyntaxKind::STRICT_KW,
+            "IMMUTABLE" => SyntaxKind::IMMUTABLE_KW,
+            "STABLE" => SyntaxKind::STABLE_KW,
+            "VOLATILE" => SyntaxKind::VOLATILE_KW,
+            "AGG" => SyntaxKind::AGG_KW,
+            "WINDOW" => SyntaxKind::WINDOW_KW,
+            "RETURNS" => SyntaxKind::RETURNS_KW,
+            "TYPE" => SyntaxKind::TYPE_KW,
             "EXPR" => SyntaxKind::EXPR_KW,
             "FN" => SyntaxKind::FN_KW,
             "QUERY" => SyntaxKind::QUERY_KW,
@@ -321,6 +346,15 @@ impl SyntaxKind {
                 | SyntaxKind::MUT_KW
                 | SyntaxKind::EXPORT_KW
                 | SyntaxKind::IMPORT_KW
+                | SyntaxKind::EXTERN_KW
+                | SyntaxKind::STRICT_KW
+                | SyntaxKind::IMMUTABLE_KW
+                | SyntaxKind::STABLE_KW
+                | SyntaxKind::VOLATILE_KW
+                | SyntaxKind::AGG_KW
+                | SyntaxKind::WINDOW_KW
+                | SyntaxKind::RETURNS_KW
+                | SyntaxKind::TYPE_KW
                 | SyntaxKind::MATERIALIZED_KW
                 | SyntaxKind::KEY_KW
                 | SyntaxKind::FIRST_KW

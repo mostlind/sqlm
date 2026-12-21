@@ -3,6 +3,10 @@ use std::path::PathBuf;
 use rowan::{NodeOrToken, TextRange};
 
 use crate::diagnostic::Diagnostic;
+use crate::dialect::{
+    Dialect, ExternDecl, ExternKind, ExternParam, ExternReturn, ExternTableCol, ExternTypeDecl,
+    ReturnNullability, TypeExpr, TypeParam, TypeParamConstraint, Volatility,
+};
 use crate::syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
 #[derive(Debug, Clone)]
@@ -12,6 +16,8 @@ pub struct Module {
     pub imports: Vec<ImportStmt>,
     pub reexports: Vec<ImportStmt>,
     pub definitions: Vec<Definition>,
+    pub externs: Vec<ExternDecl>,
+    pub extern_types: Vec<ExternTypeDecl>,
 }
 
 impl Module {
@@ -441,6 +447,9 @@ pub fn lower_module(
     let mut imports = Vec::new();
     let mut reexports = Vec::new();
     let mut definitions = Vec::new();
+    let mut externs = Vec::new();
+    let mut extern_types = Vec::new();
+    let dialect = Dialect::builtin_pg();
 
     for child in root.children() {
         match child.kind() {
@@ -458,6 +467,16 @@ pub fn lower_module(
                     definitions.push(def);
                 }
             }
+            SyntaxKind::EXTERN_ITEM => {
+                if let Some(ext) = lower_extern(&child, &dialect, &mut errors) {
+                    externs.push(ext);
+                }
+            }
+            SyntaxKind::EXTERN_TYPE_ITEM => {
+                if let Some(et) = lower_extern_type(&child) {
+                    extern_types.push(et);
+                }
+            }
             _ => {}
         }
     }
@@ -469,6 +488,8 @@ pub fn lower_module(
             imports,
             reexports,
             definitions,
+            externs,
+            extern_types,
         },
         errors,
     )
@@ -556,6 +577,228 @@ fn lower_import(node: &SyntaxNode) -> Option<(ImportStmt, bool)> {
         },
         is_export,
     ))
+}
+
+fn lower_extern_type(node: &SyntaxNode) -> Option<ExternTypeDecl> {
+    let toks = non_trivia_tokens(node);
+    let mut idx = 0;
+    let mut exported = false;
+    if toks.get(idx).is_some_and(|t| t.kind() == SyntaxKind::EXPORT_KW) {
+        exported = true;
+        idx += 1;
+    }
+    if toks.get(idx).is_some_and(|t| t.kind() == SyntaxKind::EXTERN_KW) {
+        idx += 1;
+    }
+    if toks.get(idx).is_some_and(|t| t.kind() == SyntaxKind::TYPE_KW) {
+        idx += 1;
+    }
+    let name = toks.get(idx).map(ident_text)?;
+    Some(ExternTypeDecl {
+        name,
+        exported,
+        doc: extract_leading_doc(node),
+        range: node.text_range(),
+    })
+}
+
+fn lower_extern(
+    node: &SyntaxNode,
+    dialect: &Dialect,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<ExternDecl> {
+    let toks = non_trivia_tokens(node);
+    let mut idx = 0;
+    let mut exported = false;
+    if toks.get(idx).is_some_and(|t| t.kind() == SyntaxKind::EXPORT_KW) {
+        exported = true;
+        idx += 1;
+    }
+    if toks.get(idx).is_some_and(|t| t.kind() == SyntaxKind::EXTERN_KW) {
+        idx += 1;
+    }
+
+    let mut strict = false;
+    let mut volatility = Volatility::Immutable;
+    while let Some(tok) = toks.get(idx) {
+        match tok.kind() {
+            SyntaxKind::STRICT_KW => strict = true,
+            SyntaxKind::IMMUTABLE_KW => volatility = Volatility::Immutable,
+            SyntaxKind::STABLE_KW => volatility = Volatility::Stable,
+            SyntaxKind::VOLATILE_KW => volatility = Volatility::Volatile,
+            _ => break,
+        }
+        idx += 1;
+    }
+
+    let kind = match toks.get(idx).map(|t| t.kind()) {
+        Some(SyntaxKind::EXPR_KW) => ExternKind::Expr,
+        Some(SyntaxKind::AGG_KW) => ExternKind::Agg,
+        Some(SyntaxKind::WINDOW_KW) => ExternKind::Window,
+        Some(SyntaxKind::FN_KW) => ExternKind::Fn,
+        _ => return None,
+    };
+    idx += 1;
+
+    let name = toks.get(idx).map(ident_text)?;
+
+    // Type parameters
+    let mut type_params = Vec::new();
+    if let Some(tp_list) = node
+        .children()
+        .find(|c| c.kind() == SyntaxKind::TYPE_PARAM_LIST)
+    {
+        for tp_node in tp_list.children() {
+            if tp_node.kind() != SyntaxKind::TYPE_PARAM {
+                continue;
+            }
+            let tp_toks = non_trivia_tokens(&tp_node);
+            let Some(tp_name_tok) = tp_toks.first() else {
+                continue;
+            };
+            // Preserve type variable name casing (e.g. `T`, `C`)
+            let tp_name = tp_name_tok.text().to_string();
+            let constraint = if tp_toks.len() >= 3 && tp_toks[1].kind() == SyntaxKind::COLON {
+                match tp_toks[2].text().to_ascii_lowercase().as_str() {
+                    "nonarray" => TypeParamConstraint::NonArray,
+                    "compatible" => TypeParamConstraint::Compatible,
+                    other => {
+                        errors.push(Diagnostic::error(
+                            format!(
+                                "Unknown type parameter constraint '{other}' (supported: nonarray, compatible)"
+                            ),
+                            tp_toks[2].text_range(),
+                        ));
+                        TypeParamConstraint::Any
+                    }
+                }
+            } else {
+                TypeParamConstraint::Any
+            };
+            type_params.push(TypeParam {
+                name: tp_name,
+                constraint,
+            });
+        }
+    }
+
+    // Parameters
+    let mut params = Vec::new();
+    if let Some(param_list) = node.children().find(|c| c.kind() == SyntaxKind::PARAM_LIST) {
+        let param_nodes: Vec<SyntaxNode> = param_list
+            .children()
+            .filter(|c| c.kind() == SyntaxKind::PARAM_DEF)
+            .collect();
+        let last_idx = param_nodes.len().saturating_sub(1);
+        for (pi, pnode) in param_nodes.iter().enumerate() {
+            let ptoks = non_trivia_tokens(pnode);
+            let variadic = ptoks.iter().any(|t| t.kind() == SyntaxKind::DOT_DOT_DOT);
+            if variadic && pi != last_idx {
+                errors.push(Diagnostic::error(
+                    "Variadic parameter '...' must be the last parameter",
+                    pnode.text_range(),
+                ));
+            }
+            let Some(raw_name) = ptoks
+                .iter()
+                .find(|t| t.kind() == SyntaxKind::PARAM)
+                .map(|t| t.text())
+            else {
+                continue;
+            };
+            let param_name = raw_name.trim_start_matches('$').to_string();
+            let raw_ty = pnode
+                .children()
+                .find(|c| c.kind() == SyntaxKind::TYPE_REF)
+                .map(|c| c.text().to_string().trim().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let ty = TypeExpr::parse(&raw_ty, &type_params, dialect);
+            params.push(ExternParam {
+                name: param_name,
+                ty,
+                variadic,
+                range: pnode.text_range(),
+            });
+        }
+    }
+
+    // Return type
+    let ret_node = node
+        .children()
+        .find(|c| c.kind() == SyntaxKind::EXTERN_RETURN)?;
+    let returns = if let Some(tbl_node) = ret_node
+        .children()
+        .find(|c| c.kind() == SyntaxKind::TABLE_TYPE_REF)
+    {
+        if kind != ExternKind::Fn {
+            errors.push(Diagnostic::error(
+                format!(
+                    "'returns table {{ ... }}' is only valid on 'extern fn', not 'extern {}'",
+                    kind.as_str()
+                ),
+                ret_node.text_range(),
+            ));
+        }
+        let mut cols = Vec::new();
+        for col_node in tbl_node.children() {
+            if col_node.kind() != SyntaxKind::TABLE_TYPE_COL {
+                continue;
+            }
+            let ctoks = non_trivia_tokens(&col_node);
+            let Some(col_name) = ctoks.first().map(ident_text) else {
+                continue;
+            };
+            let raw_ty = col_node
+                .children()
+                .find(|c| c.kind() == SyntaxKind::TYPE_REF)
+                .map(|c| c.text().to_string().trim().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let ty = TypeExpr::parse(&raw_ty, &type_params, dialect);
+            let nullable = ctoks.iter().any(|t| t.kind() == SyntaxKind::QUESTION);
+            cols.push(ExternTableCol {
+                name: col_name,
+                ty,
+                nullable,
+                range: col_node.text_range(),
+            });
+        }
+        ExternReturn::Table(cols)
+    } else {
+        let rtoks = non_trivia_tokens(&ret_node);
+        let nullability = if rtoks.iter().any(|t| t.kind() == SyntaxKind::BANG) {
+            ReturnNullability::NonNull
+        } else if rtoks.iter().any(|t| t.kind() == SyntaxKind::QUESTION) {
+            ReturnNullability::Nullable
+        } else {
+            ReturnNullability::Default
+        };
+        let raw_ty = ret_node
+            .children()
+            .find(|c| c.kind() == SyntaxKind::TYPE_REF)
+            .map(|c| c.text().to_string().trim().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let ty = TypeExpr::parse(&raw_ty, &type_params, dialect);
+        if kind == ExternKind::Fn {
+            errors.push(Diagnostic::error(
+                format!("'extern fn {name}' must return 'table {{ ... }}'"),
+                ret_node.text_range(),
+            ));
+        }
+        ExternReturn::Scalar { ty, nullability }
+    };
+
+    Some(ExternDecl {
+        name,
+        kind,
+        exported,
+        strict,
+        volatility,
+        type_params,
+        params,
+        returns,
+        doc: extract_leading_doc(node),
+        range: node.text_range(),
+    })
 }
 
 fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definition> {

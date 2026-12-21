@@ -202,6 +202,14 @@ impl<'a> Parser<'a> {
                     }
                     self.parse_import_stmt();
                 }
+                Some(SyntaxKind::EXTERN_KW) => {
+                    seen_def = true;
+                    self.parse_extern_item();
+                }
+                Some(SyntaxKind::EXPORT_KW) if self.peek() == Some(SyntaxKind::EXTERN_KW) => {
+                    seen_def = true;
+                    self.parse_extern_item();
+                }
                 Some(
                     SyntaxKind::EXPORT_KW
                     | SyntaxKind::FN_KW
@@ -269,6 +277,105 @@ impl<'a> Parser<'a> {
         }
 
         self.expect(SyntaxKind::SEMI, "';'");
+        self.builder.finish_node();
+    }
+
+    fn parse_extern_item(&mut self) {
+        self.skip_trivia();
+        let after_extern = if self.at(SyntaxKind::EXPORT_KW) {
+            self.peek_nth_non_trivia(2).map(|t| t.kind)
+        } else {
+            self.peek()
+        };
+
+        if after_extern == Some(SyntaxKind::TYPE_KW) {
+            self.builder.start_node(SyntaxKind::EXTERN_TYPE_ITEM.into());
+            self.eat(SyntaxKind::EXPORT_KW);
+            self.expect(SyntaxKind::EXTERN_KW, "'extern'");
+            self.expect(SyntaxKind::TYPE_KW, "'type'");
+            self.expect_ident("extern type name");
+            self.expect(SyntaxKind::SEMI, "';'");
+            self.builder.finish_node();
+            return;
+        }
+
+        self.builder.start_node(SyntaxKind::EXTERN_ITEM.into());
+        self.eat(SyntaxKind::EXPORT_KW);
+        self.expect(SyntaxKind::EXTERN_KW, "'extern'");
+
+        // Optional modifiers: strict, immutable | stable | volatile
+        while matches!(
+            self.current(),
+            Some(
+                SyntaxKind::STRICT_KW
+                    | SyntaxKind::IMMUTABLE_KW
+                    | SyntaxKind::STABLE_KW
+                    | SyntaxKind::VOLATILE_KW
+            )
+        ) {
+            self.bump();
+        }
+
+        match self.current() {
+            Some(
+                SyntaxKind::EXPR_KW
+                | SyntaxKind::AGG_KW
+                | SyntaxKind::WINDOW_KW
+                | SyntaxKind::FN_KW,
+            ) => self.bump(),
+            _ => self.error("Expected 'expr', 'agg', 'window', or 'fn' in extern declaration"),
+        }
+
+        self.expect_ident("extern function name");
+
+        // Optional type parameter list: <T, U: nonarray, C: compatible>
+        if self.at(SyntaxKind::LT) {
+            self.parse_type_param_list();
+        }
+
+        self.parse_param_list();
+        self.expect(SyntaxKind::RETURNS_KW, "'returns'");
+        self.parse_extern_return();
+        self.expect(SyntaxKind::SEMI, "';'");
+        self.builder.finish_node();
+    }
+
+    fn parse_type_param_list(&mut self) {
+        self.skip_trivia();
+        self.builder.start_node(SyntaxKind::TYPE_PARAM_LIST.into());
+        self.expect(SyntaxKind::LT, "'<'");
+        if !self.at(SyntaxKind::GT) && !self.at_eof() {
+            loop {
+                self.skip_trivia();
+                self.builder.start_node(SyntaxKind::TYPE_PARAM.into());
+                if self.expect_ident("type parameter name") {
+                    if self.eat(SyntaxKind::COLON) {
+                        self.expect_ident("type parameter constraint");
+                    }
+                } else if !self.at(SyntaxKind::COMMA) && !self.at(SyntaxKind::GT) && !self.at_eof() {
+                    self.bump();
+                }
+                self.builder.finish_node();
+                if !self.eat(SyntaxKind::COMMA) {
+                    break;
+                }
+            }
+        }
+        self.expect(SyntaxKind::GT, "'>'");
+        self.builder.finish_node();
+    }
+
+    fn parse_extern_return(&mut self) {
+        self.skip_trivia();
+        self.builder.start_node(SyntaxKind::EXTERN_RETURN.into());
+        if self.at(SyntaxKind::TABLE_KW) {
+            self.parse_table_type_ref();
+        } else {
+            self.parse_type_ref();
+            if !self.eat(SyntaxKind::BANG) {
+                self.eat(SyntaxKind::QUESTION);
+            }
+        }
         self.builder.finish_node();
     }
 
@@ -352,6 +459,7 @@ impl<'a> Parser<'a> {
     fn parse_param_def(&mut self) {
         self.skip_trivia();
         self.builder.start_node(SyntaxKind::PARAM_DEF.into());
+        self.eat(SyntaxKind::DOT_DOT_DOT);
         if self.expect(SyntaxKind::PARAM, "parameter name starting with '$'") {
             if self.at(SyntaxKind::TABLE_KW) {
                 self.parse_table_type_ref();

@@ -719,6 +719,7 @@ fn run_gen(args: &[String]) -> ExitCode {
             let opts = CodegenOptions {
                 lang: target,
                 type_overrides: merged_overrides,
+                extern_types: project.extern_types.clone(),
             };
             let code = match generate(&compiled, &opts) {
                 Ok(code) => code,
@@ -747,6 +748,7 @@ fn run_gen(args: &[String]) -> ExitCode {
     let opts = CodegenOptions {
         lang: target,
         type_overrides: overrides,
+        extern_types: project.extern_types.clone(),
     };
     let code = match generate(&compiled, &opts) {
         Ok(c) => c,

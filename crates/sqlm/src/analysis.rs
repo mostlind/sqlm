@@ -298,7 +298,7 @@ impl Analysis {
             }
         }
 
-        // 3. Call expression in table or CTE position: `spend_by_user(...)`
+        // 3. Call expression in table or CTE position: `spend_by_user(...)` or extern built-in
         if parent.kind() == SyntaxKind::CALL_EXPR {
             if let Some((target_path, target_def)) = self.project.get_fn(&canonical, name) {
                 let sig = checker
@@ -308,6 +308,15 @@ impl Analysis {
                     range: token.text_range(),
                     contents: format_def_hover(&sig.format(), target_def),
                     doc: target_def.doc.clone(),
+                });
+            }
+            if let Some((_, overloads)) = self.project.get_extern(&canonical, name) {
+                let sigs: Vec<String> = overloads.iter().map(|e| e.format_signature()).collect();
+                let doc = overloads.iter().find_map(|e| e.doc.clone());
+                return Some(HoverInfo {
+                    range: token.text_range(),
+                    contents: sigs.join("\n"),
+                    doc,
                 });
             }
         }
@@ -456,13 +465,21 @@ impl Analysis {
         let name = name.as_str();
         let parent = token.parent()?;
 
-        // 1. Function call or import/re-export item -> jump to target fn definition
+        // 1. Function call or import/re-export item -> jump to target fn or extern definition
         if parent.kind() == SyntaxKind::CALL_EXPR {
             if let Some((target_path, target_def)) = self.project.get_fn(&canonical, name) {
                 return Some(GotoTarget {
                     path: target_path.clone(),
                     range: target_def.range,
                 });
+            }
+            if let Some((target_path, overloads)) = self.project.get_extern(&canonical, name) {
+                if let Some(first) = overloads.first() {
+                    return Some(GotoTarget {
+                        path: target_path.clone(),
+                        range: first.range,
+                    });
+                }
             }
         }
         if parent.kind() == SyntaxKind::IMPORT_ITEM {
@@ -1215,7 +1232,7 @@ impl Analysis {
             let mut checker = TypeChecker::new(proj);
             let mut names: Vec<&String> = exports.keys().collect();
             names.sort();
-            let items = names
+            let mut items: Vec<CompletionEntry> = names
                 .into_iter()
                 .filter_map(|export_name| {
                     let resolved = &exports[export_name];
@@ -1237,6 +1254,49 @@ impl Analysis {
                     })
                 })
                 .collect();
+
+            if let Some(ext_exports) = proj.extern_exports_env.get(&canonical) {
+                let mut ext_names: Vec<&String> = ext_exports.keys().collect();
+                ext_names.sort();
+                for export_name in ext_names {
+                    let resolved = &ext_exports[export_name];
+                    let Some(ext_mod) = proj.modules.get(&resolved.module_path) else {
+                        continue;
+                    };
+                    let overloads: Vec<_> = ext_mod
+                        .externs
+                        .iter()
+                        .filter(|e| e.name == resolved.extern_name)
+                        .collect();
+                    let detail = match overloads.as_slice() {
+                        [] => "extern".to_string(),
+                        [one] => one.format_signature(),
+                        many => format!(
+                            "{} (+{} overloads)",
+                            many[0].format_signature(),
+                            many.len() - 1
+                        ),
+                    };
+                    items.push(CompletionEntry {
+                        label: export_name.clone(),
+                        detail,
+                        kind: CompletionKind::Function,
+                    });
+                }
+            }
+
+            if let Some(type_exports) = proj.extern_type_exports.get(&canonical) {
+                let mut tnames: Vec<&String> = type_exports.iter().collect();
+                tnames.sort();
+                for tname in tnames {
+                    items.push(CompletionEntry {
+                        label: tname.clone(),
+                        detail: "extern type".to_string(),
+                        kind: CompletionKind::Table,
+                    });
+                }
+            }
+
             Some(items)
         };
 

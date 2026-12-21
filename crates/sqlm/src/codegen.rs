@@ -4,7 +4,8 @@ use rowan::TextRange;
 
 use crate::compiler::CompiledEntryPoint;
 use crate::diagnostic::Diagnostic;
-use crate::types::{RowType, normalize_pg_type};
+use crate::dialect::Dialect;
+use crate::types::RowType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetLang {
@@ -27,6 +28,7 @@ impl TargetLang {
 pub struct CodegenOptions {
     pub lang: TargetLang,
     pub type_overrides: HashMap<String, String>,
+    pub extern_types: HashSet<String>,
 }
 
 impl CodegenOptions {
@@ -34,6 +36,7 @@ impl CodegenOptions {
         Self {
             lang,
             type_overrides: HashMap::new(),
+            extern_types: HashSet::new(),
         }
     }
 }
@@ -64,8 +67,12 @@ pub fn generate(
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(match opts.lang {
-        TargetLang::PythonAsyncpg => generate_python_asyncpg(&sorted, &opts.type_overrides),
-        TargetLang::TypeScriptPg => generate_typescript_pg(&sorted, &opts.type_overrides),
+        TargetLang::PythonAsyncpg => {
+            generate_python_asyncpg(&sorted, &opts.type_overrides, &opts.extern_types)
+        }
+        TargetLang::TypeScriptPg => {
+            generate_typescript_pg(&sorted, &opts.type_overrides, &opts.extern_types)
+        }
     })
 }
 
@@ -105,51 +112,11 @@ fn to_camel_case(name: &str) -> String {
 fn python_type(
     pg_type: &str,
     nullable: bool,
+    extern_types: &HashSet<String>,
     overrides: &HashMap<String, String>,
     imports: &mut BTreeSet<&'static str>,
 ) -> String {
-    let norm = normalize_pg_type(pg_type);
-    let base = if let Some(custom) = overrides.get(&norm) {
-        custom.clone()
-    } else {
-        match norm.as_str() {
-            "bigint" | "integer" | "smallint" => "int".to_string(),
-            "numeric" => {
-                imports.insert("from decimal import Decimal");
-                "Decimal".to_string()
-            }
-            "real" | "double precision" => "float".to_string(),
-            "text" => "str".to_string(),
-            "boolean" => "bool".to_string(),
-            "date" => {
-                imports.insert("from datetime import date");
-                "date".to_string()
-            }
-            "timestamptz" | "timestamp" => {
-                imports.insert("from datetime import datetime");
-                "datetime".to_string()
-            }
-            "time" | "timetz" => {
-                imports.insert("from datetime import time");
-                "time".to_string()
-            }
-            "interval" => {
-                imports.insert("from datetime import timedelta");
-                "timedelta".to_string()
-            }
-            "uuid" => {
-                imports.insert("from uuid import UUID");
-                "UUID".to_string()
-            }
-            "bytea" => "bytes".to_string(),
-            "json" | "jsonb" | _ => "Any".to_string(),
-        }
-    };
-    if nullable {
-        format!("{base} | None")
-    } else {
-        base
-    }
+    Dialect::builtin_pg().python_type(pg_type, nullable, extern_types, overrides, imports)
 }
 
 fn escape_py_triple_quoted(sql: &str) -> String {
@@ -159,6 +126,7 @@ fn escape_py_triple_quoted(sql: &str) -> String {
 fn generate_python_asyncpg(
     entries: &[&CompiledEntryPoint],
     overrides: &HashMap<String, String>,
+    extern_types: &HashSet<String>,
 ) -> String {
     let mut extra_imports: BTreeSet<&'static str> = BTreeSet::new();
     let mut body = String::new();
@@ -173,7 +141,13 @@ fn generate_python_asyncpg(
             body.push_str("@dataclass(frozen=True)\n");
             body.push_str(&format!("class {row_class}:\n"));
             for col in columns {
-                let ty = python_type(&col.pg_type, col.nullable, overrides, &mut extra_imports);
+                let ty = python_type(
+                    &col.pg_type,
+                    col.nullable,
+                    extern_types,
+                    overrides,
+                    &mut extra_imports,
+                );
                 body.push_str(&format!("    {}: {ty}\n", col.name));
             }
             body.push_str("\n\n");
@@ -182,7 +156,13 @@ fn generate_python_asyncpg(
         let mut param_sigs = vec!["conn: AsyncConnection".to_string()];
         let mut param_names = Vec::new();
         for p in &sig.params {
-            let ty = python_type(&p.type_sql, p.nullable, overrides, &mut extra_imports);
+            let ty = python_type(
+                &p.type_sql,
+                p.nullable,
+                extern_types,
+                overrides,
+                &mut extra_imports,
+            );
             param_sigs.push(format!("{}: {ty}", p.name));
             param_names.push(p.name.clone());
         }
@@ -246,27 +226,13 @@ fn generate_python_asyncpg(
 // TypeScript (node-postgres / pg) codegen
 // =============================================================================
 
-fn ts_type(pg_type: &str, nullable: bool, overrides: &HashMap<String, String>) -> String {
-    let norm = normalize_pg_type(pg_type);
-    let base = if let Some(custom) = overrides.get(&norm) {
-        custom.clone()
-    } else {
-        match norm.as_str() {
-            "bigint" => "string".to_string(),
-            "integer" | "smallint" | "real" | "double precision" => "number".to_string(),
-            "numeric" => "string".to_string(),
-            "text" | "uuid" | "time" | "timetz" | "interval" => "string".to_string(),
-            "boolean" => "boolean".to_string(),
-            "date" | "timestamptz" | "timestamp" => "Date".to_string(),
-            "bytea" => "Uint8Array".to_string(),
-            "json" | "jsonb" | _ => "unknown".to_string(),
-        }
-    };
-    if nullable {
-        format!("{base} | null")
-    } else {
-        base
-    }
+fn ts_type(
+    pg_type: &str,
+    nullable: bool,
+    extern_types: &HashSet<String>,
+    overrides: &HashMap<String, String>,
+) -> String {
+    Dialect::builtin_pg().ts_type(pg_type, nullable, extern_types, overrides)
 }
 
 fn escape_ts_template(sql: &str) -> String {
@@ -278,6 +244,7 @@ fn escape_ts_template(sql: &str) -> String {
 fn generate_typescript_pg(
     entries: &[&CompiledEntryPoint],
     overrides: &HashMap<String, String>,
+    extern_types: &HashSet<String>,
 ) -> String {
     let mut out = String::new();
     out.push_str("// Code generated by sqlm. DO NOT EDIT.\n\n");
@@ -297,7 +264,7 @@ fn generate_typescript_pg(
             out.push_str(&format!("export interface {row_iface} {{\n"));
             for col in columns {
                 let field = to_camel_case(&col.name);
-                let ty = ts_type(&col.pg_type, col.nullable, overrides);
+                let ty = ts_type(&col.pg_type, col.nullable, extern_types, overrides);
                 out.push_str(&format!("  {field}: {ty};\n"));
             }
             out.push_str("}\n\n");
@@ -311,7 +278,7 @@ fn generate_typescript_pg(
                 .iter()
                 .map(|p| {
                     let field = to_camel_case(&p.name);
-                    let ty = ts_type(&p.type_sql, p.nullable, overrides);
+                    let ty = ts_type(&p.type_sql, p.nullable, extern_types, overrides);
                     format!("{field}: {ty}")
                 })
                 .collect::<Vec<_>>()
@@ -351,7 +318,7 @@ fn generate_typescript_pg(
             out.push_str("  return res.rows.map((row) => ({\n");
             for col in columns {
                 let field = to_camel_case(&col.name);
-                let ty = ts_type(&col.pg_type, col.nullable, overrides);
+                let ty = ts_type(&col.pg_type, col.nullable, extern_types, overrides);
                 out.push_str(&format!("    {field}: row[\"{}\"] as {ty},\n", col.name));
             }
             out.push_str("  }));\n");

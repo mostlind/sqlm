@@ -9,42 +9,84 @@ use crate::ast::{
     TableFactor, UpdateStmt, WithClause, sql_ident,
 };
 use crate::diagnostic::Diagnostic;
+use crate::dialect::{Dialect, Volatility};
 use crate::resolver::{ResolvedProject, is_postgres_srf};
 use crate::types::{Signature, TypeChecker, normalize_pg_type};
 
-const VOLATILE_FUNCTIONS: &[&str] = &[
-    "random",
-    "setseed",
-    "nextval",
-    "currval",
-    "lastval",
-    "setval",
-    "clock_timestamp",
-    "timeofday",
-    "gen_random_uuid",
-    "txid_current",
-    "pg_current_xact_id",
-];
-
-fn is_volatile_expr(expr: &Expr) -> bool {
+fn is_volatile_expr_in(
+    expr: &Expr,
+    project: &ResolvedProject,
+    module_path: &Path,
+    visiting: &mut HashSet<(PathBuf, String)>,
+) -> bool {
     match expr {
         Expr::Call(c) => {
-            let lower = c.name.to_ascii_lowercase();
-            if VOLATILE_FUNCTIONS.contains(&lower.as_str()) {
+            if let Some((_, overloads)) = project.get_extern(module_path, &c.name) {
+                if overloads.iter().any(|e| e.volatility == Volatility::Volatile) {
+                    return true;
+                }
+            } else if let Some((target_path, def)) = project.get_fn(module_path, &c.name) {
+                let key = (target_path.clone(), def.name.clone());
+                if visiting.insert(key) {
+                    let body_volatile = def.expr_body.as_ref().is_some_and(|b| {
+                        is_volatile_expr_in(b, project, target_path, visiting)
+                    }) || def.body.as_ref().is_some_and(|s| {
+                        is_volatile_stmt_in(s, project, target_path, visiting)
+                    });
+                    if body_volatile {
+                        return true;
+                    }
+                }
+            } else if project.dialect.is_volatile_builtin(&c.name) {
                 return true;
             }
-            c.args.iter().any(is_volatile_expr)
+            c.args
+                .iter()
+                .any(|a| is_volatile_expr_in(a, project, module_path, visiting))
         }
-        Expr::Paren { inner, .. } | Expr::Unary { expr: inner, .. } | Expr::Cast { expr: inner, .. } => {
-            is_volatile_expr(inner)
+        Expr::Paren { inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. } => {
+            is_volatile_expr_in(inner, project, module_path, visiting)
         }
-        Expr::Binary { left, right, .. } => is_volatile_expr(left) || is_volatile_expr(right),
-        Expr::IsNull { expr, .. } => is_volatile_expr(expr),
+        Expr::Binary { left, right, .. } => {
+            is_volatile_expr_in(left, project, module_path, visiting)
+                || is_volatile_expr_in(right, project, module_path, visiting)
+        }
+        Expr::IsNull { expr, .. } => is_volatile_expr_in(expr, project, module_path, visiting),
         Expr::InList { expr, list, .. } => {
-            is_volatile_expr(expr) || list.iter().any(is_volatile_expr)
+            is_volatile_expr_in(expr, project, module_path, visiting)
+                || list
+                    .iter()
+                    .any(|e| is_volatile_expr_in(e, project, module_path, visiting))
         }
-        Expr::Filter { agg, where_expr, .. } => {
-            is_volatile_expr(agg) || is_volatile_expr(where_expr)
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            is_volatile_expr_in(expr, project, module_path, visiting)
+                || is_volatile_expr_in(low, project, module_path, visiting)
+                || is_volatile_expr_in(high, project, module_path, visiting)
+        }
+        Expr::Filter {
+            agg, where_expr, ..
+        } => {
+            is_volatile_expr_in(agg, project, module_path, visiting)
+                || is_volatile_expr_in(where_expr, project, module_path, visiting)
+        }
+        Expr::Over {
+            expr,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            is_volatile_expr_in(expr, project, module_path, visiting)
+                || partition_by
+                    .iter()
+                    .any(|e| is_volatile_expr_in(e, project, module_path, visiting))
+                || order_by
+                    .iter()
+                    .any(|o| is_volatile_expr_in(&o.expr, project, module_path, visiting))
         }
         Expr::Case {
             operand,
@@ -52,11 +94,98 @@ fn is_volatile_expr(expr: &Expr) -> bool {
             else_expr,
             ..
         } => {
-            operand.as_deref().is_some_and(is_volatile_expr)
-                || whens
+            operand
+                .as_deref()
+                .is_some_and(|e| is_volatile_expr_in(e, project, module_path, visiting))
+                || whens.iter().any(|(c, t)| {
+                    is_volatile_expr_in(c, project, module_path, visiting)
+                        || is_volatile_expr_in(t, project, module_path, visiting)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| is_volatile_expr_in(e, project, module_path, visiting))
+        }
+        Expr::Exists { stmt, .. } | Expr::Subquery { stmt, .. } => {
+            is_volatile_stmt_in(stmt, project, module_path, visiting)
+        }
+        _ => false,
+    }
+}
+
+fn is_volatile_tf_in(
+    tf: &TableFactor,
+    project: &ResolvedProject,
+    module_path: &Path,
+    visiting: &mut HashSet<(PathBuf, String)>,
+) -> bool {
+    match tf {
+        TableFactor::FnCall { call, .. } => {
+            is_volatile_expr_in(&Expr::Call(call.clone()), project, module_path, visiting)
+        }
+        TableFactor::Subquery { stmt, .. } => {
+            is_volatile_stmt_in(stmt, project, module_path, visiting)
+        }
+        TableFactor::Table { .. } | TableFactor::Param { .. } => false,
+    }
+}
+
+fn is_volatile_stmt_in(
+    stmt: &Stmt,
+    project: &ResolvedProject,
+    module_path: &Path,
+    visiting: &mut HashSet<(PathBuf, String)>,
+) -> bool {
+    match stmt {
+        Stmt::SetOp(so) => {
+            is_volatile_stmt_in(&so.left, project, module_path, visiting)
+                || is_volatile_stmt_in(&so.right, project, module_path, visiting)
+        }
+        Stmt::Select(s) => {
+            if let Some(w) = &s.with {
+                for cte in &w.ctes {
+                    let v = match &cte.body {
+                        CteBody::Stmt(inner) => {
+                            is_volatile_stmt_in(inner, project, module_path, visiting)
+                        }
+                        CteBody::Call(c) => is_volatile_expr_in(
+                            &Expr::Call(c.clone()),
+                            project,
+                            module_path,
+                            visiting,
+                        ),
+                    };
+                    if v {
+                        return true;
+                    }
+                }
+            }
+            s.projection.iter().any(|si| match si {
+                SelectItem::Expr { expr, .. } => {
+                    is_volatile_expr_in(expr, project, module_path, visiting)
+                }
+                _ => false,
+            }) || s
+                .from
+                .iter()
+                .any(|tf| is_volatile_tf_in(tf, project, module_path, visiting))
+                || s.joins.iter().any(|j| {
+                    is_volatile_tf_in(&j.table, project, module_path, visiting)
+                        || j.on
+                            .as_ref()
+                            .is_some_and(|e| is_volatile_expr_in(e, project, module_path, visiting))
+                })
+                || s.selection
+                    .as_ref()
+                    .is_some_and(|e| is_volatile_expr_in(e, project, module_path, visiting))
+                || s.group_by
                     .iter()
-                    .any(|(c, t)| is_volatile_expr(c) || is_volatile_expr(t))
-                || else_expr.as_deref().is_some_and(is_volatile_expr)
+                    .any(|e| is_volatile_expr_in(e, project, module_path, visiting))
+                || s.having
+                    .as_ref()
+                    .is_some_and(|e| is_volatile_expr_in(e, project, module_path, visiting))
+                || s.order_by
+                    .iter()
+                    .any(|o| is_volatile_expr_in(&o.expr, project, module_path, visiting))
         }
         _ => false,
     }
@@ -97,25 +226,9 @@ fn coerce_arg(arg: &Expr, param: &Param) -> Expr {
         range,
     } = arg
     {
-        let norm = normalize_pg_type(&param.type_sql);
-        if matches!(
-            norm.as_str(),
-            "date"
-                | "time"
-                | "timetz"
-                | "timestamp"
-                | "timestamptz"
-                | "interval"
-                | "uuid"
-                | "json"
-                | "jsonb"
-                | "numeric"
-                | "bigint"
-                | "integer"
-                | "smallint"
-                | "boolean"
-                | "bytea"
-        ) {
+        let dialect = Dialect::builtin_pg();
+        let norm = dialect.normalize_type(&param.type_sql);
+        if norm != "text" && dialect.is_string_literal_coercible(&norm) {
             return Expr::TypedLiteral {
                 type_sql: norm,
                 value: s.clone(),
@@ -1054,7 +1167,9 @@ impl<'a> Compiler<'a> {
         module_path: &Path,
     ) -> Result<Option<(CallKey, &PathBuf, &Definition)>, Vec<Diagnostic>> {
         let Some((target_path, fn_def)) = self.project.get_fn(module_path, &call.name) else {
-            if is_postgres_srf(&call.name) {
+            if self.project.get_extern(module_path, &call.name).is_some()
+                || is_postgres_srf(&call.name)
+            {
                 return Ok(None);
             }
             return Err(vec![Diagnostic::error(
@@ -1075,7 +1190,19 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        if call.args.iter().any(is_volatile_expr) {
+        let mut visiting = HashSet::new();
+        if call
+            .args
+            .iter()
+            .any(|a| is_volatile_expr_in(a, self.project, module_path, &mut visiting))
+        {
+            return Ok(None);
+        }
+        if fn_def
+            .body
+            .as_ref()
+            .is_some_and(|s| is_volatile_stmt_in(s, self.project, target_path, &mut visiting))
+        {
             return Ok(None);
         }
 
@@ -1404,6 +1531,14 @@ impl<'a> Compiler<'a> {
                         }
                         *expr = inlined;
                     }
+                } else if let Some(orig) = self
+                    .project
+                    .get_extern_original_name(module_path, &call.name)
+                {
+                    if orig != call.name {
+                        call.name = orig.to_string();
+                        call.raw_name = sql_ident(orig);
+                    }
                 }
             }
             Expr::Paren { inner, .. }
@@ -1497,6 +1632,18 @@ impl<'a> Compiler<'a> {
             TableFactor::FnCall { call, alias, range } => {
                 let Some((target_path, fn_def)) = self.project.get_fn(module_path, &call.name)
                 else {
+                    for arg in &mut call.args {
+                        self.expand_expr_in_place(arg, module_path)?;
+                    }
+                    if let Some(orig) = self
+                        .project
+                        .get_extern_original_name(module_path, &call.name)
+                    {
+                        if orig != call.name {
+                            call.name = orig.to_string();
+                            call.raw_name = sql_ident(orig);
+                        }
+                    }
                     return Ok(());
                 };
                 if !table_arg_references_any(&call.args, &fn_def.params, shadowed) {
