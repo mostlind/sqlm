@@ -1,0 +1,1 @@
+from './revenue.sqlm' export succeeded_charges, revenue_by_day, revenue_by_customer;

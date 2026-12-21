@@ -202,6 +202,10 @@ impl<'a> Parser<'a> {
                     }
                     self.parse_import_stmt();
                 }
+                Some(SyntaxKind::REQUIRES_KW) => {
+                    seen_def = true;
+                    self.parse_requires_table_item();
+                }
                 Some(SyntaxKind::EXTERN_KW) => {
                     seen_def = true;
                     self.parse_extern_item();
@@ -276,6 +280,39 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.expect(SyntaxKind::SEMI, "';'");
+        self.builder.finish_node();
+    }
+
+    fn parse_requires_table_item(&mut self) {
+        self.skip_trivia();
+        self.builder
+            .start_node(SyntaxKind::REQUIRES_TABLE_ITEM.into());
+        self.expect(SyntaxKind::REQUIRES_KW, "'requires'");
+        self.expect(SyntaxKind::TABLE_KW, "'table'");
+        self.expect_ident("table name");
+        if self.eat(SyntaxKind::DOT) {
+            self.expect_ident("table name after '.'");
+        }
+        if self.expect(SyntaxKind::L_BRACE, "'{'") {
+            while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
+                self.skip_trivia();
+                self.builder.start_node(SyntaxKind::TABLE_TYPE_COL.into());
+                if self.expect_ident("column name") {
+                    self.parse_type_ref();
+                    if !self.eat(SyntaxKind::BANG) {
+                        self.eat(SyntaxKind::QUESTION);
+                    }
+                } else if !self.at(SyntaxKind::COMMA) && !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
+                    self.bump();
+                }
+                self.builder.finish_node();
+                if !self.eat(SyntaxKind::COMMA) {
+                    break;
+                }
+            }
+            self.expect(SyntaxKind::R_BRACE, "'}'");
+        }
         self.expect(SyntaxKind::SEMI, "';'");
         self.builder.finish_node();
     }
@@ -1573,14 +1610,38 @@ impl<'a> Parser<'a> {
         self.builder.start_node(SyntaxKind::SCHEMA_FILE.into());
         while !self.at_eof() {
             if self.at(SyntaxKind::CREATE_KW) {
-                self.parse_create_table_stmt();
+                if self.peek() == Some(SyntaxKind::DOMAIN_KW) {
+                    self.parse_create_domain_stmt();
+                } else {
+                    self.parse_create_table_stmt();
+                }
             } else if self.at(SyntaxKind::SEMI) {
                 self.bump();
             } else {
-                self.bump_error("Expected CREATE TABLE statement");
+                self.bump_error("Expected CREATE TABLE or CREATE DOMAIN statement");
             }
         }
         self.skip_trivia();
+        self.builder.finish_node();
+    }
+
+    fn parse_create_domain_stmt(&mut self) {
+        self.skip_trivia();
+        self.builder
+            .start_node(SyntaxKind::CREATE_DOMAIN_STMT.into());
+        self.bump(); // create
+        self.expect(SyntaxKind::DOMAIN_KW, "'domain'");
+        self.expect_ident("domain name");
+        if self.eat(SyntaxKind::DOT) {
+            self.expect_ident("domain name after '.'");
+        }
+        self.eat(SyntaxKind::AS_KW);
+        self.parse_type_ref();
+        // Skip optional domain constraints (`NOT NULL`, `DEFAULT ...`, `CHECK (...)`) until `;`
+        while !self.at(SyntaxKind::SEMI) && !self.at_eof() {
+            self.bump();
+        }
+        self.eat(SyntaxKind::SEMI);
         self.builder.finish_node();
     }
 

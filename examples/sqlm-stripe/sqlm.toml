@@ -1,0 +1,11 @@
+[package]
+name = "sqlm-stripe"
+version = "0.1.0"
+edition = "2026"
+license = "MIT"
+dialects = ["postgres"]
+requires = "src/requires.sqlm"
+
+[package.exports]
+"." = "src/lib.sqlm"
+"revenue" = "src/revenue.sqlm"

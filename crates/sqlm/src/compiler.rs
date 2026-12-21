@@ -6,11 +6,12 @@ use rowan::TextRange;
 use crate::ast::{
     CallExpr, Cte, CteBody, DefKind, Definition, DeleteStmt, Expr, InsertStmt, JoinClause,
     JoinKind, Literal, OrderItem, Param, SelectItem, SelectStmt, SetOpStmt, Stmt, TableAlias,
-    TableFactor, UpdateStmt, WithClause, sql_ident, sql_qualified_ident,
+    TableFactor, UpdateStmt, WithClause, sql_ident, sql_qualified_ident, table_default_alias,
 };
 use crate::diagnostic::Diagnostic;
 use crate::dialect::{Dialect, Volatility};
-use crate::resolver::{ResolvedProject, is_postgres_srf};
+use crate::resolver::{ResolvedProject, TableLookup, is_postgres_srf};
+use crate::schema::TableSchema;
 use crate::types::{Signature, TypeChecker, normalize_pg_type};
 
 fn is_volatile_expr_in(
@@ -943,6 +944,7 @@ impl<'a> Compiler<'a> {
         }
 
         let mut stmt = substitute_stmt(body, &bind_map, &HashMap::new());
+        self.rewrite_required_tables_stmt(&mut stmt, &canonical, &HashSet::new());
         normalize_ctes_stmt(&mut stmt);
         self.expand_statement(&mut stmt, &canonical)?;
 
@@ -977,6 +979,544 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn build_required_table_subquery(
+        &self,
+        decl: &TableSchema,
+        phys_name: &str,
+        alias: Option<TableAlias>,
+        orig_name: &str,
+        range: TextRange,
+    ) -> TableFactor {
+        let projection: Vec<SelectItem> = decl
+            .columns
+            .iter()
+            .map(|c| SelectItem::Expr {
+                expr: Expr::Column {
+                    table: None,
+                    name: c.name.clone(),
+                    range: TextRange::default(),
+                },
+                alias: None,
+                range: TextRange::default(),
+            })
+            .collect();
+        let inner = SelectStmt {
+            with: None,
+            distinct: false,
+            distinct_on: Vec::new(),
+            projection,
+            from: vec![TableFactor::Table {
+                name: phys_name.to_string(),
+                alias: None,
+                range,
+            }],
+            joins: Vec::new(),
+            selection: None,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            range,
+        };
+        let subq_alias = alias.unwrap_or_else(|| TableAlias {
+            name: table_default_alias(orig_name).to_string(),
+            columns: Vec::new(),
+        });
+        TableFactor::Subquery {
+            stmt: Box::new(Stmt::Select(inner)),
+            alias: Some(subq_alias),
+            range,
+        }
+    }
+
+    fn rewrite_required_tables_tf(
+        &self,
+        tf: &mut TableFactor,
+        module_path: &Path,
+        shadowed: &HashSet<String>,
+        qual_rewrites: &mut HashMap<String, String>,
+    ) {
+        match tf {
+            TableFactor::Table { name, alias, range } => {
+                if !shadowed.contains(name.as_str()) {
+                    if let Ok(TableLookup::Required {
+                        decl,
+                        bound_physical,
+                        ..
+                    }) = self.project.lookup_table(module_path, name)
+                    {
+                        let phys = bound_physical.unwrap_or(&decl.name);
+                        if alias.is_none() && name.contains('.') {
+                            qual_rewrites
+                                .insert(name.clone(), table_default_alias(name).to_string());
+                        }
+                        *tf = self.build_required_table_subquery(
+                            decl,
+                            phys,
+                            alias.clone(),
+                            name,
+                            *range,
+                        );
+                    }
+                }
+            }
+            TableFactor::Subquery { stmt, .. } => {
+                self.rewrite_required_tables_stmt(stmt, module_path, shadowed);
+            }
+            TableFactor::FnCall { call, .. } => {
+                let empty = HashMap::new();
+                for arg in &mut call.args {
+                    self.rewrite_required_tables_expr(arg, module_path, shadowed, &empty);
+                }
+            }
+            TableFactor::Param { .. } => {}
+        }
+    }
+
+    fn rewrite_required_tables_dml_target(
+        &self,
+        tf: &mut TableFactor,
+        module_path: &Path,
+        shadowed: &HashSet<String>,
+        qual_rewrites: &mut HashMap<String, String>,
+    ) {
+        if let TableFactor::Table { name, alias, .. } = tf {
+            if !shadowed.contains(name.as_str()) {
+                if let Ok(TableLookup::Required {
+                    decl,
+                    bound_physical,
+                    ..
+                }) = self.project.lookup_table(module_path, name)
+                {
+                    let phys = bound_physical.unwrap_or(&decl.name);
+                    if alias.is_none() && name != phys {
+                        qual_rewrites.insert(name.clone(), table_default_alias(phys).to_string());
+                        let old_bare = table_default_alias(name);
+                        let new_bare = table_default_alias(phys);
+                        if old_bare != new_bare {
+                            qual_rewrites.insert(old_bare.to_string(), new_bare.to_string());
+                        }
+                    }
+                    *name = phys.to_string();
+                }
+            }
+        }
+    }
+
+    fn rewrite_required_tables_stmt(
+        &self,
+        stmt: &mut Stmt,
+        module_path: &Path,
+        shadowed: &HashSet<String>,
+    ) {
+        let own_ctes = stmt_cte_names(stmt);
+        let next_shadowed: HashSet<String> = shadowed.union(&own_ctes).cloned().collect();
+
+        if let Stmt::SetOp(so) = stmt {
+            self.rewrite_required_tables_stmt(&mut so.left, module_path, shadowed);
+            self.rewrite_required_tables_stmt(&mut so.right, module_path, shadowed);
+            let empty = HashMap::new();
+            for o in &mut so.order_by {
+                self.rewrite_required_tables_expr(&mut o.expr, module_path, shadowed, &empty);
+            }
+            if let Some(e) = &mut so.limit {
+                self.rewrite_required_tables_expr(e, module_path, shadowed, &empty);
+            }
+            if let Some(e) = &mut so.offset {
+                self.rewrite_required_tables_expr(e, module_path, shadowed, &empty);
+            }
+            return;
+        }
+
+        let with_opt = match stmt {
+            Stmt::Select(s) => &mut s.with,
+            Stmt::Update(u) => &mut u.with,
+            Stmt::Delete(d) => &mut d.with,
+            Stmt::Insert(i) => &mut i.with,
+            Stmt::SetOp(_) => unreachable!(),
+        };
+        if let Some(w) = with_opt {
+            let mut cte_shadowed = shadowed.clone();
+            for cte in &mut w.ctes {
+                match &mut cte.body {
+                    CteBody::Stmt(inner) => {
+                        self.rewrite_required_tables_stmt(inner, module_path, &cte_shadowed);
+                    }
+                    CteBody::Call(call) => {
+                        let empty = HashMap::new();
+                        for arg in &mut call.args {
+                            self.rewrite_required_tables_expr(
+                                arg,
+                                module_path,
+                                &cte_shadowed,
+                                &empty,
+                            );
+                        }
+                    }
+                }
+                cte_shadowed.insert(cte.name.clone());
+            }
+        }
+
+        let mut qual_rewrites: HashMap<String, String> = HashMap::new();
+        match stmt {
+            Stmt::Select(s) => {
+                for tf in &mut s.from {
+                    self.rewrite_required_tables_tf(
+                        tf,
+                        module_path,
+                        &next_shadowed,
+                        &mut qual_rewrites,
+                    );
+                }
+                for j in &mut s.joins {
+                    self.rewrite_required_tables_tf(
+                        &mut j.table,
+                        module_path,
+                        &next_shadowed,
+                        &mut qual_rewrites,
+                    );
+                }
+                for j in &mut s.joins {
+                    if let Some(on) = &mut j.on {
+                        self.rewrite_required_tables_expr(
+                            on,
+                            module_path,
+                            &next_shadowed,
+                            &qual_rewrites,
+                        );
+                    }
+                }
+                for e in &mut s.distinct_on {
+                    self.rewrite_required_tables_expr(
+                        e,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+                for item in &mut s.projection {
+                    match item {
+                        SelectItem::QualifiedStar { table, .. } => {
+                            if let Some(new_q) = qual_rewrites.get(table.as_str()) {
+                                *table = new_q.clone();
+                            }
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            self.rewrite_required_tables_expr(
+                                expr,
+                                module_path,
+                                &next_shadowed,
+                                &qual_rewrites,
+                            );
+                        }
+                        SelectItem::Star { .. } => {}
+                    }
+                }
+                if let Some(sel) = &mut s.selection {
+                    self.rewrite_required_tables_expr(
+                        sel,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+                for g in &mut s.group_by {
+                    self.rewrite_required_tables_expr(
+                        g,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+                if let Some(h) = &mut s.having {
+                    self.rewrite_required_tables_expr(
+                        h,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+                for o in &mut s.order_by {
+                    self.rewrite_required_tables_expr(
+                        &mut o.expr,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+                if let Some(e) = &mut s.limit {
+                    self.rewrite_required_tables_expr(
+                        e,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+                if let Some(e) = &mut s.offset {
+                    self.rewrite_required_tables_expr(
+                        e,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+            }
+            Stmt::Update(u) => {
+                self.rewrite_required_tables_dml_target(
+                    &mut u.target,
+                    module_path,
+                    &next_shadowed,
+                    &mut qual_rewrites,
+                );
+                for tf in &mut u.from {
+                    self.rewrite_required_tables_tf(
+                        tf,
+                        module_path,
+                        &next_shadowed,
+                        &mut qual_rewrites,
+                    );
+                }
+                for j in &mut u.joins {
+                    self.rewrite_required_tables_tf(
+                        &mut j.table,
+                        module_path,
+                        &next_shadowed,
+                        &mut qual_rewrites,
+                    );
+                }
+                for j in &mut u.joins {
+                    if let Some(on) = &mut j.on {
+                        self.rewrite_required_tables_expr(
+                            on,
+                            module_path,
+                            &next_shadowed,
+                            &qual_rewrites,
+                        );
+                    }
+                }
+                for (_, val) in &mut u.assignments {
+                    self.rewrite_required_tables_expr(
+                        val,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+                if let Some(sel) = &mut u.selection {
+                    self.rewrite_required_tables_expr(
+                        sel,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+                for item in &mut u.returning {
+                    match item {
+                        SelectItem::QualifiedStar { table, .. } => {
+                            if let Some(new_q) = qual_rewrites.get(table.as_str()) {
+                                *table = new_q.clone();
+                            }
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            self.rewrite_required_tables_expr(
+                                expr,
+                                module_path,
+                                &next_shadowed,
+                                &qual_rewrites,
+                            );
+                        }
+                        SelectItem::Star { .. } => {}
+                    }
+                }
+            }
+            Stmt::Delete(d) => {
+                self.rewrite_required_tables_dml_target(
+                    &mut d.target,
+                    module_path,
+                    &next_shadowed,
+                    &mut qual_rewrites,
+                );
+                for tf in &mut d.using {
+                    self.rewrite_required_tables_tf(
+                        tf,
+                        module_path,
+                        &next_shadowed,
+                        &mut qual_rewrites,
+                    );
+                }
+                if let Some(sel) = &mut d.selection {
+                    self.rewrite_required_tables_expr(
+                        sel,
+                        module_path,
+                        &next_shadowed,
+                        &qual_rewrites,
+                    );
+                }
+                for item in &mut d.returning {
+                    match item {
+                        SelectItem::QualifiedStar { table, .. } => {
+                            if let Some(new_q) = qual_rewrites.get(table.as_str()) {
+                                *table = new_q.clone();
+                            }
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            self.rewrite_required_tables_expr(
+                                expr,
+                                module_path,
+                                &next_shadowed,
+                                &qual_rewrites,
+                            );
+                        }
+                        SelectItem::Star { .. } => {}
+                    }
+                }
+            }
+            Stmt::Insert(i) => {
+                self.rewrite_required_tables_dml_target(
+                    &mut i.target,
+                    module_path,
+                    &next_shadowed,
+                    &mut qual_rewrites,
+                );
+                for row in &mut i.values {
+                    for e in row {
+                        self.rewrite_required_tables_expr(
+                            e,
+                            module_path,
+                            &next_shadowed,
+                            &qual_rewrites,
+                        );
+                    }
+                }
+                if let Some(q) = &mut i.query {
+                    self.rewrite_required_tables_stmt(q, module_path, &next_shadowed);
+                }
+                for item in &mut i.returning {
+                    match item {
+                        SelectItem::QualifiedStar { table, .. } => {
+                            if let Some(new_q) = qual_rewrites.get(table.as_str()) {
+                                *table = new_q.clone();
+                            }
+                        }
+                        SelectItem::Expr { expr, .. } => {
+                            self.rewrite_required_tables_expr(
+                                expr,
+                                module_path,
+                                &next_shadowed,
+                                &qual_rewrites,
+                            );
+                        }
+                        SelectItem::Star { .. } => {}
+                    }
+                }
+            }
+            Stmt::SetOp(_) => unreachable!(),
+        }
+    }
+
+    fn rewrite_required_tables_expr(
+        &self,
+        expr: &mut Expr,
+        module_path: &Path,
+        shadowed: &HashSet<String>,
+        qual_rewrites: &HashMap<String, String>,
+    ) {
+        match expr {
+            Expr::Column {
+                table: Some(t), ..
+            } => {
+                if let Some(new_q) = qual_rewrites.get(t.as_str()) {
+                    *t = new_q.clone();
+                }
+            }
+            Expr::Call(c) => {
+                for arg in &mut c.args {
+                    self.rewrite_required_tables_expr(arg, module_path, shadowed, qual_rewrites);
+                }
+            }
+            Expr::Paren { inner, .. }
+            | Expr::Unary { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Extract { expr: inner, .. } => {
+                self.rewrite_required_tables_expr(inner, module_path, shadowed, qual_rewrites);
+            }
+            Expr::Binary { left, right, .. } => {
+                self.rewrite_required_tables_expr(left, module_path, shadowed, qual_rewrites);
+                self.rewrite_required_tables_expr(right, module_path, shadowed, qual_rewrites);
+            }
+            Expr::InList {
+                expr: inner, list, ..
+            } => {
+                self.rewrite_required_tables_expr(inner, module_path, shadowed, qual_rewrites);
+                for item in list {
+                    self.rewrite_required_tables_expr(item, module_path, shadowed, qual_rewrites);
+                }
+            }
+            Expr::Between {
+                expr: inner,
+                low,
+                high,
+                ..
+            } => {
+                self.rewrite_required_tables_expr(inner, module_path, shadowed, qual_rewrites);
+                self.rewrite_required_tables_expr(low, module_path, shadowed, qual_rewrites);
+                self.rewrite_required_tables_expr(high, module_path, shadowed, qual_rewrites);
+            }
+            Expr::Filter {
+                agg, where_expr, ..
+            } => {
+                self.rewrite_required_tables_expr(agg, module_path, shadowed, qual_rewrites);
+                self.rewrite_required_tables_expr(where_expr, module_path, shadowed, qual_rewrites);
+            }
+            Expr::Over {
+                expr: inner,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                self.rewrite_required_tables_expr(inner, module_path, shadowed, qual_rewrites);
+                for p in partition_by {
+                    self.rewrite_required_tables_expr(p, module_path, shadowed, qual_rewrites);
+                }
+                for o in order_by {
+                    self.rewrite_required_tables_expr(
+                        &mut o.expr,
+                        module_path,
+                        shadowed,
+                        qual_rewrites,
+                    );
+                }
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    self.rewrite_required_tables_expr(op, module_path, shadowed, qual_rewrites);
+                }
+                for (c, t) in whens {
+                    self.rewrite_required_tables_expr(c, module_path, shadowed, qual_rewrites);
+                    self.rewrite_required_tables_expr(t, module_path, shadowed, qual_rewrites);
+                }
+                if let Some(el) = else_expr {
+                    self.rewrite_required_tables_expr(el, module_path, shadowed, qual_rewrites);
+                }
+            }
+            Expr::Subquery { stmt, .. } | Expr::Exists { stmt, .. } => {
+                self.rewrite_required_tables_stmt(stmt, module_path, shadowed);
+                if !qual_rewrites.is_empty() {
+                    rewrite_outer_qualifiers_stmt(stmt, qual_rewrites);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn expand_relation_arg(
         &self,
         arg: &Expr,
@@ -988,20 +1528,49 @@ impl<'a> Compiler<'a> {
                 table: None,
                 name,
                 range,
-            } => Ok(TableFactor::Table {
-                name: name.clone(),
-                alias: None,
-                range: *range,
-            }),
+            } => {
+                if let Ok(TableLookup::Required {
+                    decl,
+                    bound_physical,
+                    ..
+                }) = self.project.lookup_table(caller_module_path, name)
+                {
+                    let phys = bound_physical.unwrap_or(&decl.name);
+                    return Ok(self.build_required_table_subquery(decl, phys, None, name, *range));
+                }
+                Ok(TableFactor::Table {
+                    name: name.clone(),
+                    alias: None,
+                    range: *range,
+                })
+            }
             Expr::Column {
                 table: Some(schema),
                 name,
                 range,
-            } => Ok(TableFactor::Table {
-                name: format!("{schema}.{name}"),
-                alias: None,
-                range: *range,
-            }),
+            } => {
+                let full_name = format!("{schema}.{name}");
+                if let Ok(TableLookup::Required {
+                    decl,
+                    bound_physical,
+                    ..
+                }) = self.project.lookup_table(caller_module_path, &full_name)
+                {
+                    let phys = bound_physical.unwrap_or(&decl.name);
+                    return Ok(self.build_required_table_subquery(
+                        decl,
+                        phys,
+                        None,
+                        &full_name,
+                        *range,
+                    ));
+                }
+                Ok(TableFactor::Table {
+                    name: full_name,
+                    alias: None,
+                    range: *range,
+                })
+            }
             Expr::Call(call) => {
                 if let Some((target_path, fn_def)) =
                     self.project.get_fn(caller_module_path, &call.name)
@@ -1072,13 +1641,18 @@ impl<'a> Compiler<'a> {
                 scalar_map.insert(param.name.clone(), coerced);
             }
         }
-        let body = fn_def.body.as_ref().ok_or_else(|| {
-            vec![Diagnostic::error(
-                format!("Missing body in fn '{}'", fn_def.name),
-                fn_def.range,
-            )]
-        })?;
-        let mut substituted = substitute_stmt(body, &scalar_map, &table_map);
+        let mut body_rewritten = fn_def
+            .body
+            .as_ref()
+            .ok_or_else(|| {
+                vec![Diagnostic::error(
+                    format!("Missing body in fn '{}'", fn_def.name),
+                    fn_def.range,
+                )]
+            })?
+            .clone();
+        self.rewrite_required_tables_stmt(&mut body_rewritten, target_path, &HashSet::new());
+        let mut substituted = substitute_stmt(&body_rewritten, &scalar_map, &table_map);
         normalize_ctes_stmt(&mut substituted);
         self.expand_statement(&mut substituted, target_path)?;
         Ok(substituted)
@@ -1104,7 +1678,11 @@ impl<'a> Compiler<'a> {
         )?;
 
         // 2. Lift any eligible call with count >= 2 into a CTE (applying the lift rule)
-        let mut used: HashSet<String> = self.project.schema.tables.keys().cloned().collect();
+        let mut used: HashSet<String> = HashSet::new();
+        for tbl_name in self.project.schema.tables.keys() {
+            used.insert(tbl_name.clone());
+            used.insert(table_default_alias(tbl_name).to_string());
+        }
         collect_used_names(stmt, &mut used);
 
         let mut lifted_before: Vec<Cte> = Vec::new();
@@ -1228,6 +1806,27 @@ impl<'a> Compiler<'a> {
             .zip(fn_def.params.iter())
             .map(|(a, p)| {
                 if p.is_table() {
+                    if let Expr::Column { table, name, .. } = a {
+                        let full_name = match table {
+                            Some(s) => format!("{s}.{name}"),
+                            None => name.clone(),
+                        };
+                        if let Ok(TableLookup::Required {
+                            decl,
+                            bound_physical,
+                            ..
+                        }) = self.project.lookup_table(module_path, &full_name)
+                        {
+                            let phys = bound_physical.unwrap_or(&decl.name);
+                            let cols = decl
+                                .columns
+                                .iter()
+                                .map(|c| c.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            return format!("__req({phys}:{cols})");
+                        }
+                    }
                     format_expr(a)
                 } else {
                     format_expr(&coerce_arg(a, p))
@@ -1530,6 +2129,12 @@ impl<'a> Compiler<'a> {
                             scalar_map.insert(param.name.clone(), coerce_arg(arg, param));
                         }
                         let mut inlined = substitute_expr(body, &scalar_map);
+                        self.rewrite_required_tables_expr(
+                            &mut inlined,
+                            target_path,
+                            &HashSet::new(),
+                            &HashMap::new(),
+                        );
                         self.expand_expr_in_place(&mut inlined, target_path)?;
                         if matches!(
                             inlined,
@@ -1706,6 +2311,144 @@ fn stmt_cte_names(stmt: &Stmt) -> HashSet<String> {
     with_opt
         .map(|w| w.ctes.iter().map(|c| c.name.clone()).collect())
         .unwrap_or_default()
+}
+
+fn rewrite_outer_qualifiers_expr(expr: &mut Expr, qual_rewrites: &HashMap<String, String>) {
+    match expr {
+        Expr::Column {
+            table: Some(t), ..
+        } => {
+            if let Some(new_q) = qual_rewrites.get(t.as_str()) {
+                *t = new_q.clone();
+            }
+        }
+        Expr::Call(c) => {
+            for arg in &mut c.args {
+                rewrite_outer_qualifiers_expr(arg, qual_rewrites);
+            }
+        }
+        Expr::Paren { inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. } => {
+            rewrite_outer_qualifiers_expr(inner, qual_rewrites);
+        }
+        Expr::Binary { left, right, .. } => {
+            rewrite_outer_qualifiers_expr(left, qual_rewrites);
+            rewrite_outer_qualifiers_expr(right, qual_rewrites);
+        }
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            rewrite_outer_qualifiers_expr(inner, qual_rewrites);
+            for item in list {
+                rewrite_outer_qualifiers_expr(item, qual_rewrites);
+            }
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            rewrite_outer_qualifiers_expr(inner, qual_rewrites);
+            rewrite_outer_qualifiers_expr(low, qual_rewrites);
+            rewrite_outer_qualifiers_expr(high, qual_rewrites);
+        }
+        Expr::Filter {
+            agg, where_expr, ..
+        } => {
+            rewrite_outer_qualifiers_expr(agg, qual_rewrites);
+            rewrite_outer_qualifiers_expr(where_expr, qual_rewrites);
+        }
+        Expr::Over {
+            expr: inner,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            rewrite_outer_qualifiers_expr(inner, qual_rewrites);
+            for p in partition_by {
+                rewrite_outer_qualifiers_expr(p, qual_rewrites);
+            }
+            for o in order_by {
+                rewrite_outer_qualifiers_expr(&mut o.expr, qual_rewrites);
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(op) = operand {
+                rewrite_outer_qualifiers_expr(op, qual_rewrites);
+            }
+            for (c, t) in whens {
+                rewrite_outer_qualifiers_expr(c, qual_rewrites);
+                rewrite_outer_qualifiers_expr(t, qual_rewrites);
+            }
+            if let Some(el) = else_expr {
+                rewrite_outer_qualifiers_expr(el, qual_rewrites);
+            }
+        }
+        Expr::Subquery { stmt, .. } | Expr::Exists { stmt, .. } => {
+            rewrite_outer_qualifiers_stmt(stmt, qual_rewrites);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_outer_qualifiers_stmt(stmt: &mut Stmt, qual_rewrites: &HashMap<String, String>) {
+    match stmt {
+        Stmt::Select(s) => {
+            for j in &mut s.joins {
+                if let Some(on) = &mut j.on {
+                    rewrite_outer_qualifiers_expr(on, qual_rewrites);
+                }
+            }
+            for e in &mut s.distinct_on {
+                rewrite_outer_qualifiers_expr(e, qual_rewrites);
+            }
+            for item in &mut s.projection {
+                match item {
+                    SelectItem::QualifiedStar { table, .. } => {
+                        if let Some(new_q) = qual_rewrites.get(table.as_str()) {
+                            *table = new_q.clone();
+                        }
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        rewrite_outer_qualifiers_expr(expr, qual_rewrites);
+                    }
+                    SelectItem::Star { .. } => {}
+                }
+            }
+            if let Some(sel) = &mut s.selection {
+                rewrite_outer_qualifiers_expr(sel, qual_rewrites);
+            }
+            for g in &mut s.group_by {
+                rewrite_outer_qualifiers_expr(g, qual_rewrites);
+            }
+            if let Some(h) = &mut s.having {
+                rewrite_outer_qualifiers_expr(h, qual_rewrites);
+            }
+            for o in &mut s.order_by {
+                rewrite_outer_qualifiers_expr(&mut o.expr, qual_rewrites);
+            }
+            if let Some(e) = &mut s.limit {
+                rewrite_outer_qualifiers_expr(e, qual_rewrites);
+            }
+            if let Some(e) = &mut s.offset {
+                rewrite_outer_qualifiers_expr(e, qual_rewrites);
+            }
+        }
+        Stmt::SetOp(so) => {
+            rewrite_outer_qualifiers_stmt(&mut so.left, qual_rewrites);
+            rewrite_outer_qualifiers_stmt(&mut so.right, qual_rewrites);
+        }
+        _ => {}
+    }
 }
 
 fn expr_references_any_table_name(expr: &Expr, names: &HashSet<String>) -> bool {

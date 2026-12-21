@@ -34,6 +34,8 @@ impl TableSchema {
 pub struct Schema {
     pub path: Option<PathBuf>,
     pub tables: BTreeMap<String, TableSchema>,
+    /// Postgres `CREATE DOMAIN <name> AS <base_type>` mappings (case-folded).
+    pub domains: BTreeMap<String, String>,
 }
 
 impl Schema {
@@ -55,6 +57,37 @@ impl Schema {
     pub fn contains_table(&self, name: &str) -> bool {
         self.get_table(name).is_some()
     }
+
+    /// Resolve a domain name (if declared via `CREATE DOMAIN`) to its underlying base type,
+    /// preserving any trailing array dimensions (e.g. `email[]` -> `text[]`).
+    pub fn resolve_domain(&self, raw_type: &str) -> String {
+        let (base, dims) = crate::dialect::split_array_suffix(raw_type);
+        let mut cur = base.trim().to_string();
+        for _ in 0..8 {
+            let key = cur.to_ascii_lowercase();
+            if let Some(next) = self.domains.get(&key) {
+                cur = next.clone();
+                continue;
+            }
+            if let Some(bare) = key.strip_prefix("public.") {
+                if let Some(next) = self.domains.get(bare) {
+                    cur = next.clone();
+                    continue;
+                }
+            } else if !key.contains('.') {
+                if let Some(next) = self.domains.get(&format!("public.{key}")) {
+                    cur = next.clone();
+                    continue;
+                }
+            }
+            break;
+        }
+        if dims == 0 {
+            cur
+        } else {
+            format!("{cur}{}", "[]".repeat(dims))
+        }
+    }
 }
 
 fn non_trivia_tokens(node: &SyntaxNode) -> Vec<SyntaxToken> {
@@ -73,9 +106,28 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
     }
 
     let mut tables = BTreeMap::new();
+    let mut domains = BTreeMap::new();
     let mut errors = Vec::new();
 
     for child in parsed.syntax.children() {
+        if child.kind() == SyntaxKind::CREATE_DOMAIN_STMT {
+            let toks = non_trivia_tokens(&child);
+            let domain_name = match (toks.get(2), toks.get(3), toks.get(4)) {
+                (Some(s), Some(dot), Some(t)) if dot.kind() == SyntaxKind::DOT => {
+                    format!("{}.{}", ident_text(s), ident_text(t))
+                }
+                (Some(t), _, _) => ident_text(t),
+                _ => continue,
+            };
+            if let Some(ty) = child
+                .children()
+                .find(|n| n.kind() == SyntaxKind::TYPE_REF)
+                .map(|n| n.text().to_string().trim().to_string())
+            {
+                domains.insert(domain_name, ty);
+            }
+            continue;
+        }
         if child.kind() != SyntaxKind::CREATE_TABLE_STMT {
             continue;
         }
@@ -164,7 +216,11 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
         return Err(errors);
     }
 
-    Ok(Schema { path: None, tables })
+    Ok(Schema {
+        path: None,
+        tables,
+        domains,
+    })
 }
 
 pub fn load_schema(path: &Path) -> Result<Schema, Vec<Diagnostic>> {

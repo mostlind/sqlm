@@ -57,6 +57,8 @@ pub enum SyntaxKind {
     WINDOW_KW,
     RETURNS_KW,
     TYPE_KW,
+    REQUIRES_KW,
+    DOMAIN_KW,
     FN_KW,
     EXPR_KW,
     QUERY_KW,
@@ -151,6 +153,7 @@ pub enum SyntaxKind {
     DEF_ITEM,
     EXTERN_ITEM,
     EXTERN_TYPE_ITEM,
+    REQUIRES_TABLE_ITEM,
     TYPE_PARAM_LIST,
     TYPE_PARAM,
     EXTERN_RETURN,
@@ -219,6 +222,7 @@ pub enum SyntaxKind {
     // Schema DDL nodes
     SCHEMA_FILE,
     CREATE_TABLE_STMT,
+    CREATE_DOMAIN_STMT,
     COLUMN_DEF,
     TABLE_CONSTRAINT,
 
@@ -245,6 +249,8 @@ impl SyntaxKind {
             "WINDOW" => SyntaxKind::WINDOW_KW,
             "RETURNS" => SyntaxKind::RETURNS_KW,
             "TYPE" => SyntaxKind::TYPE_KW,
+            "REQUIRES" => SyntaxKind::REQUIRES_KW,
+            "DOMAIN" => SyntaxKind::DOMAIN_KW,
             "EXPR" => SyntaxKind::EXPR_KW,
             "FN" => SyntaxKind::FN_KW,
             "QUERY" => SyntaxKind::QUERY_KW,
@@ -355,6 +361,8 @@ impl SyntaxKind {
                 | SyntaxKind::WINDOW_KW
                 | SyntaxKind::RETURNS_KW
                 | SyntaxKind::TYPE_KW
+                | SyntaxKind::REQUIRES_KW
+                | SyntaxKind::DOMAIN_KW
                 | SyntaxKind::MATERIALIZED_KW
                 | SyntaxKind::KEY_KW
                 | SyntaxKind::FIRST_KW

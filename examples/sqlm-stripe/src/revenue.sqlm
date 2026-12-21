@@ -1,0 +1,31 @@
+-- All succeeded charges. Only columns declared in `requires.sqlm` are visible
+-- here, even if the consumer's physical table has extra columns.
+export fn succeeded_charges() as (
+  from stripe.charges
+  where status = 'succeeded'
+  select *
+);
+
+-- Daily gross revenue grouped by day and currency since `$since`.
+export fn revenue_by_day($since date) as (
+  from succeeded_charges() c
+  where c.created >= $since
+  group by c.created::date, c.currency
+  select
+    c.created::date as day,
+    c.currency,
+    sum(c.amount) as gross_amount,
+    count(*) as charge_count
+);
+
+-- Lifetime succeeded charge totals per customer.
+export fn revenue_by_customer() as (
+  from succeeded_charges() c
+  left join stripe.customers cust on cust.id = c.customer
+  group by c.customer, cust.email, c.currency
+  select
+    c.customer as customer_id,
+    cust.email,
+    c.currency,
+    sum(c.amount) as total_amount
+);

@@ -11,7 +11,7 @@ use crate::compiler::Compiler;
 use crate::diagnostic::Diagnostic;
 use crate::parser::parse_sqlm;
 use crate::resolver::{
-    DepTarget, ImportSpecifier, ResolvedProject, parse_import_specifier,
+    DepTarget, ImportSpecifier, ResolvedProject, TableLookup, parse_import_specifier,
     resolve_project_with_config,
 };
 use crate::schema::{Schema, load_schema};
@@ -324,24 +324,45 @@ impl Analysis {
             }
         }
 
-        // 4. Schema table or CTE reference: `from users`, `from stripe.charges`, `from my_cte`
+        // 4. Schema table, required table, or CTE reference: `from users`, `from stripe.charges`, `from my_cte`
         if parent.kind() == SyntaxKind::TABLE_REF {
             let (tbl_name, tbl_range) = table_ref_name_and_range(&parent)
                 .unwrap_or_else(|| (name.to_string(), token.text_range()));
-            if let Some(tbl) = self.project.schema.get_table(&tbl_name) {
+            if let Ok(lookup) = self.project.lookup_table(&canonical, &tbl_name) {
+                let (tbl, resolve_domains, header) = match lookup {
+                    TableLookup::Physical(t) => (t, true, format!("table {}", t.name)),
+                    TableLookup::Required {
+                        decl,
+                        bound_physical,
+                        ..
+                    } => {
+                        let hdr = match bound_physical {
+                            Some(phys) => format!("requires table {} (bound to {phys})", decl.name),
+                            None => format!("requires table {}", decl.name),
+                        };
+                        (decl, false, hdr)
+                    }
+                };
                 let row = RowType::new(
                     tbl.columns
                         .iter()
-                        .map(|c| ColumnType {
-                            name: c.name.clone(),
-                            pg_type: normalize_pg_type(&c.type_sql),
-                            nullable: c.nullable,
+                        .map(|c| {
+                            let ty = if resolve_domains {
+                                self.project.schema.resolve_domain(&c.type_sql)
+                            } else {
+                                c.type_sql.clone()
+                            };
+                            ColumnType {
+                                name: c.name.clone(),
+                                pg_type: normalize_pg_type(&ty),
+                                nullable: c.nullable,
+                            }
                         })
                         .collect(),
                 );
                 return Some(HoverInfo {
                     range: tbl_range,
-                    contents: format!("table {} → {}", tbl.name, row.format()),
+                    contents: format!("{header} → {}", row.format()),
                     doc: None,
                 });
             }
@@ -351,6 +372,38 @@ impl Analysis {
                     range: tbl_range,
                     contents: format!("cte {tbl_name} → {}", row.format()),
                     doc: None,
+                });
+            }
+        }
+
+        // 4b. `requires table <name>` declaration header
+        if parent.kind() == SyntaxKind::REQUIRES_TABLE_ITEM {
+            if let Some(req) = module
+                .requires_tables
+                .iter()
+                .find(|r| r.name_range.contains_inclusive(offset))
+            {
+                let header = match self.project.lookup_table(&canonical, &req.name) {
+                    Ok(TableLookup::Required {
+                        bound_physical: Some(phys),
+                        ..
+                    }) => format!("requires table {} (bound to {phys})", req.name),
+                    _ => format!("requires table {}", req.name),
+                };
+                let row = RowType::new(
+                    req.columns
+                        .iter()
+                        .map(|c| ColumnType {
+                            name: c.name.clone(),
+                            pg_type: normalize_pg_type(&c.type_sql),
+                            nullable: c.nullable,
+                        })
+                        .collect(),
+                );
+                return Some(HoverInfo {
+                    range: req.name_range,
+                    contents: format!("{header} → {}", row.format()),
+                    doc: req.doc.clone(),
                 });
             }
         }
@@ -498,19 +551,31 @@ impl Analysis {
             }
         }
 
-        // 2. Table reference -> jump to CREATE TABLE in schema.sql
+        // 2. Table reference -> jump to CREATE TABLE in schema.sql or `requires table` in requires file
         if parent.kind() == SyntaxKind::TABLE_REF {
             let tbl_name = table_ref_name_and_range(&parent)
                 .map(|(n, _)| n)
                 .unwrap_or_else(|| name.to_string());
-            if let (Some(schema_path), Some(tbl)) = (
-                self.project.schema.path.as_ref(),
-                self.project.schema.get_table(&tbl_name),
-            ) {
-                return Some(GotoTarget {
-                    path: schema_path.clone(),
-                    range: tbl.name_range,
-                });
+            match self.project.lookup_table(&canonical, &tbl_name) {
+                Ok(TableLookup::Physical(tbl)) => {
+                    if let Some(schema_path) = self.project.schema.path.as_ref() {
+                        return Some(GotoTarget {
+                            path: schema_path.clone(),
+                            range: tbl.name_range,
+                        });
+                    }
+                }
+                Ok(TableLookup::Required {
+                    decl,
+                    decl_path: Some(dp),
+                    ..
+                }) => {
+                    return Some(GotoTarget {
+                        path: dp.clone(),
+                        range: decl.name_range,
+                    });
+                }
+                _ => {}
             }
         }
 
@@ -608,10 +673,14 @@ impl Analysis {
         // 4. Table / function position (after FROM, JOIN, USING, UPDATE, INTO)
         if is_table_position(prefix) {
             let mut items = Vec::new();
-            for tbl in self.project.schema.tables.values() {
+            for (tbl, bound_phys) in self.project.visible_tables(&canonical) {
+                let detail = match bound_phys {
+                    Some(phys) => format!("requires table (bound to {phys})"),
+                    None => "table".to_string(),
+                };
                 items.push(CompletionEntry {
                     label: tbl.name.clone(),
-                    detail: "table".to_string(),
+                    detail,
                     kind: CompletionKind::Table,
                 });
             }
@@ -662,8 +731,8 @@ impl Analysis {
                 }
             }
         } else {
-            // No FROM in scope yet: suggest schema columns qualified by table
-            for tbl in self.project.schema.tables.values() {
+            // No FROM in scope yet: suggest visible table columns qualified by table
+            for (tbl, _) in self.project.visible_tables(&canonical) {
                 for c in &tbl.columns {
                     let suffix = if c.nullable { "?" } else { "!" };
                     items.push(CompletionEntry {
@@ -1460,14 +1529,25 @@ impl Analysis {
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| table_default_alias(name).to_string());
                     let row = ctes.get(name).cloned().or_else(|| {
-                        self.project.schema.get_table(name).map(|tbl| {
+                        self.project.lookup_table(module_path, name).ok().map(|lookup| {
+                            let (tbl, resolve_domains) = match lookup {
+                                TableLookup::Physical(t) => (t, true),
+                                TableLookup::Required { decl, .. } => (decl, false),
+                            };
                             RowType::new(
                                 tbl.columns
                                     .iter()
-                                    .map(|c| ColumnType {
-                                        name: c.name.clone(),
-                                        pg_type: normalize_pg_type(&c.type_sql),
-                                        nullable: c.nullable,
+                                    .map(|c| {
+                                        let ty = if resolve_domains {
+                                            self.project.schema.resolve_domain(&c.type_sql)
+                                        } else {
+                                            c.type_sql.clone()
+                                        };
+                                        ColumnType {
+                                            name: c.name.clone(),
+                                            pg_type: normalize_pg_type(&ty),
+                                            nullable: c.nullable,
+                                        }
                                     })
                                     .collect(),
                             )

@@ -1,0 +1,16 @@
+-- Tables that any consumer of `sqlm-stripe` must provide (either by matching
+-- name in `schema.sql` or by mapping them under `[table_bindings]` in `sqlm.toml`).
+
+requires table stripe.charges {
+  id text,
+  customer text?,
+  amount bigint,
+  currency text,
+  status text,
+  created timestamptz
+};
+
+requires table stripe.customers {
+  id text,
+  email text?
+};

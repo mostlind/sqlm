@@ -5,6 +5,7 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#imports" },
+    { "include": "#requires" },
     { "include": "#definitions" },
     { "include": "#strings" },
     { "include": "#parameters" },
@@ -54,6 +55,31 @@
         },
         "5": { "name": "punctuation.terminator.statement.sqlm" }
       }
+    },
+    "requires": {
+      "begin": "(?i)\\b(requires)\\s+(table)\\s+([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?)\\s*(\\{)",
+      "beginCaptures": {
+        "1": { "name": "keyword.control.requires.sqlm" },
+        "2": { "name": "storage.type.table.sqlm" },
+        "3": { "name": "entity.name.type.sqlm" },
+        "4": { "name": "punctuation.section.braces.begin.sqlm" }
+      },
+      "end": "(\\})",
+      "endCaptures": {
+        "1": { "name": "punctuation.section.braces.end.sqlm" }
+      },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#types" },
+        {
+          "name": "keyword.operator.nullable.sqlm",
+          "match": "[?!]"
+        },
+        {
+          "name": "punctuation.separator.comma.sqlm",
+          "match": ","
+        }
+      ]
     },
     "definitions": {
       "begin": "(?i)\\b(?:(export)\\s+)?(fn|expr|query|mut)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",

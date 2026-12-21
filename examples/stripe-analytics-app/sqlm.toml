@@ -1,0 +1,10 @@
+schema = ".sqlm/schema.sql"
+dialect = "postgres"
+sources = ["src"]
+
+[dependencies]
+sqlm-stripe = { path = "../sqlm-stripe" }
+
+[table_bindings]
+"stripe.charges" = "fivetran_stripe.charge"
+"stripe.customers" = "fivetran_stripe.customer"

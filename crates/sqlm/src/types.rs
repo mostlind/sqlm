@@ -10,7 +10,7 @@ use crate::ast::{
 };
 use crate::diagnostic::Diagnostic;
 use crate::dialect::{CallArgInfo, CallPosition, Dialect, RecordedExternCall};
-use crate::resolver::{ResolvedProject, is_postgres_srf};
+use crate::resolver::{ResolvedProject, TableLookup, is_postgres_srf};
 
 pub fn normalize_pg_type(raw: &str) -> String {
     Dialect::builtin_pg().normalize_type(raw)
@@ -486,19 +486,34 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn schema_table_row(&self, name: &str, range: TextRange) -> Result<RowType, Diagnostic> {
-        let tbl = self
+    fn schema_table_row(
+        &self,
+        module_path: &Path,
+        name: &str,
+        range: TextRange,
+    ) -> Result<RowType, Diagnostic> {
+        let lookup = self
             .project
-            .schema
-            .get_table(name)
-            .ok_or_else(|| Diagnostic::error(format!("Unknown table '{name}'"), range))?;
+            .lookup_table(module_path, name)
+            .map_err(|msg| Diagnostic::error(msg, range))?;
+        let (tbl, resolve_domains) = match lookup {
+            TableLookup::Physical(t) => (t, true),
+            TableLookup::Required { decl, .. } => (decl, false),
+        };
         Ok(RowType::new(
             tbl.columns
                 .iter()
-                .map(|c| ColumnType {
-                    name: c.name.clone(),
-                    pg_type: normalize_pg_type(&c.type_sql),
-                    nullable: c.nullable,
+                .map(|c| {
+                    let type_str = if resolve_domains {
+                        self.project.schema.resolve_domain(&c.type_sql)
+                    } else {
+                        c.type_sql.clone()
+                    };
+                    ColumnType {
+                        name: c.name.clone(),
+                        pg_type: normalize_pg_type(&type_str),
+                        nullable: c.nullable,
+                    }
                 })
                 .collect(),
         ))
@@ -706,7 +721,8 @@ impl<'a> TypeChecker<'a> {
                 if let Some(cte_row) = scope.get_cte(name) {
                     Ok(cte_row.clone())
                 } else {
-                    self.schema_table_row(name, *range).map_err(|d| vec![d])
+                    self.schema_table_row(module_path, name, *range)
+                        .map_err(|d| vec![d])
                 }
             }
             Expr::Column {
@@ -715,7 +731,7 @@ impl<'a> TypeChecker<'a> {
                 range,
             } => {
                 let qualified = format!("{schema}.{name}");
-                self.schema_table_row(&qualified, *range)
+                self.schema_table_row(module_path, &qualified, *range)
                     .map_err(|d| vec![d])
             }
             Expr::Call(inner_call) => Ok(self.infer_fn_call(inner_call, module_path, scope)?.1),
@@ -921,7 +937,8 @@ impl<'a> TypeChecker<'a> {
                 let row = if let Some(cte_row) = scope.get_cte(name) {
                     cte_row.clone()
                 } else {
-                    self.schema_table_row(name, *range).map_err(|d| vec![d])?
+                    self.schema_table_row(module_path, name, *range)
+                        .map_err(|d| vec![d])?
                 };
                 Ok((rel_alias, row))
             }

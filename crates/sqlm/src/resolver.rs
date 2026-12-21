@@ -9,7 +9,7 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::dialect::{Dialect, ExternDecl};
 use crate::packages::{FetchPolicy, sync_project};
 use crate::parser::parse_sqlm;
-use crate::schema::Schema;
+use crate::schema::{ColumnSchema, Schema, TableSchema};
 
 pub fn is_postgres_srf(name: &str) -> bool {
     Dialect::builtin_pg().is_srf_builtin(name)
@@ -34,6 +34,90 @@ pub struct PackageInfo {
     pub is_dependency: bool,
     pub meta: Option<PackageMeta>,
     pub deps: BTreeMap<String, DepTarget>,
+    /// Canonical path to the package/project's configured `requires` file (if any).
+    pub requires_path: Option<PathBuf>,
+    /// Tables declared via `requires table` in `requires_path`.
+    pub required_tables: BTreeMap<String, TableSchema>,
+}
+
+impl PackageInfo {
+    /// Look up a required table by exact name, falling back across the default `public` schema
+    /// (`public.users` <-> `users`).
+    pub fn get_required_table(&self, name: &str) -> Option<&TableSchema> {
+        if let Some(tbl) = self.required_tables.get(name) {
+            return Some(tbl);
+        }
+        if let Some(bare) = name.strip_prefix("public.") {
+            return self.required_tables.get(bare);
+        }
+        if !name.contains('.') {
+            return self.required_tables.get(&format!("public.{name}"));
+        }
+        None
+    }
+
+    pub fn contains_required_table(&self, name: &str) -> bool {
+        self.get_required_table(name).is_some()
+    }
+}
+
+/// Fold a table name (optionally schema-qualified) from config (`[table_bindings]`)
+/// using Postgres identifier case-folding rules: unquoted segments fold to ASCII
+/// lowercase; double-quoted segments preserve exact case (with `""` unescaped to `"`).
+pub fn fold_table_name(raw: &str) -> String {
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if in_quotes && chars.peek() == Some(&'"') {
+                cur.push('"');
+                cur.push('"');
+                chars.next();
+            } else {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+        } else if ch == '.' && !in_quotes {
+            segments.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    segments.push(cur);
+
+    segments
+        .into_iter()
+        .map(|seg| {
+            let trimmed = seg.trim();
+            if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+                trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+            } else {
+                trimmed.to_ascii_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TableLookup<'a> {
+    Physical(&'a TableSchema),
+    Required {
+        decl: &'a TableSchema,
+        decl_path: Option<&'a PathBuf>,
+        bound_physical: Option<&'a str>,
+    },
+}
+
+impl<'a> TableLookup<'a> {
+    pub fn schema(self) -> &'a TableSchema {
+        match self {
+            TableLookup::Physical(t) => t,
+            TableLookup::Required { decl, .. } => decl,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +145,10 @@ pub struct ResolvedProject {
     pub extern_type_exports: HashMap<PathBuf, HashSet<String>>,
     pub packages: Vec<PackageInfo>,
     pub module_package: HashMap<PathBuf, PackageId>,
+    /// Case-folded root `[table_bindings]` from `sqlm.toml`.
+    pub table_bindings: BTreeMap<String, String>,
+    /// Resolved physical table name in root `schema.sql` for each bound `(PackageId, declared_table_name)`.
+    pub resolved_bindings: HashMap<(PackageId, String), String>,
 }
 
 impl ResolvedProject {
@@ -105,6 +193,61 @@ impl ResolvedProject {
     pub fn is_dependency_module(&self, module_path: &Path) -> bool {
         self.package_for(module_path)
             .is_some_and(|p| p.is_dependency)
+    }
+
+    /// Look up a table visible from `module_path`.
+    ///
+    /// - Dependency packages see **only** their own declared `requires table` entries.
+    /// - The root project sees its own `requires table` entries alongside `schema.sql`.
+    pub fn lookup_table(&self, module_path: &Path, name: &str) -> Result<TableLookup<'_>, String> {
+        if let Some(pkg) = self.package_for(module_path) {
+            if let Some(decl) = pkg.get_required_table(name) {
+                let bound_physical = self
+                    .resolved_bindings
+                    .get(&(pkg.id, decl.name.clone()))
+                    .map(String::as_str);
+                return Ok(TableLookup::Required {
+                    decl,
+                    decl_path: pkg.requires_path.as_ref(),
+                    bound_physical,
+                });
+            }
+            if pkg.is_dependency {
+                return Err(format!(
+                    "Undeclared table '{name}' in package '{}' (declare it in the package's requires file)",
+                    pkg.name
+                ));
+            }
+        }
+        if let Some(tbl) = self.schema.get_table(name) {
+            return Ok(TableLookup::Physical(tbl));
+        }
+        Err(format!("Unknown table '{name}'"))
+    }
+
+    /// List tables visible in `module_path` (for LSP completions).
+    pub fn visible_tables(&self, module_path: &Path) -> Vec<(&TableSchema, Option<&str>)> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        if let Some(pkg) = self.package_for(module_path) {
+            for decl in pkg.required_tables.values() {
+                let bound = self
+                    .resolved_bindings
+                    .get(&(pkg.id, decl.name.clone()))
+                    .map(String::as_str);
+                seen.insert(decl.name.as_str());
+                out.push((decl, bound));
+            }
+            if pkg.is_dependency {
+                return out;
+            }
+        }
+        for tbl in self.schema.tables.values() {
+            if seen.insert(tbl.name.as_str()) {
+                out.push((tbl, None));
+            }
+        }
+        out
     }
 }
 
@@ -232,6 +375,8 @@ impl<'a> Loader<'a> {
             is_dependency: false,
             meta: config.and_then(|c| c.package.clone()),
             deps: BTreeMap::new(),
+            requires_path: None,
+            required_tables: BTreeMap::new(),
         };
 
         let mut packages_by_root = HashMap::new();
@@ -268,6 +413,13 @@ impl<'a> Loader<'a> {
 
         if let Some(cfg) = config {
             let root_canon = canonical_or_normalized(&cfg.root);
+            if let Some(req_rel) = cfg
+                .requires
+                .as_ref()
+                .or_else(|| cfg.package.as_ref().and_then(|p| p.requires.as_ref()))
+            {
+                loader.load_package_requires(PackageId(0), &root_canon, req_rel);
+            }
             loader.loading_pkgs.push(root_canon.clone());
             let deps = loader.load_dependencies(&root_canon, false, &cfg.dependencies);
             loader.packages[0].deps = deps;
@@ -275,6 +427,104 @@ impl<'a> Loader<'a> {
         }
 
         loader
+    }
+
+    fn load_package_requires(&mut self, pkg_id: PackageId, pkg_root: &Path, rel_path: &Path) {
+        let manifest_path = pkg_root.join("sqlm.toml");
+        let target = if rel_path.is_absolute() {
+            rel_path.to_path_buf()
+        } else {
+            pkg_root.join(rel_path)
+        };
+        let target_canon = canonical_or_normalized(&target);
+
+        if !target_canon.starts_with(pkg_root) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    format!(
+                        "Import outside root: requires file '{}' escapes '{}'",
+                        rel_path.display(),
+                        pkg_root.display()
+                    ),
+                    TextRange::default(),
+                )
+                .with_path(manifest_path),
+            );
+            return;
+        }
+
+        self.packages[pkg_id.0].requires_path = Some(target_canon.clone());
+
+        let source = if let Some(s) = self.overrides.get(&target_canon) {
+            s.clone()
+        } else {
+            match std::fs::read_to_string(&target_canon) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            format!(
+                                "Requires file '{}' not found ({e})",
+                                rel_path.display()
+                            ),
+                            TextRange::default(),
+                        )
+                        .with_path(manifest_path),
+                    );
+                    return;
+                }
+            }
+        };
+
+        let parsed = parse_sqlm(&source);
+        for diag in parsed.errors {
+            self.diagnostics.push(diag.with_path(target_canon.clone()));
+        }
+        let (module, lower_errors) = lower_module(&parsed.syntax, target_canon.clone(), source);
+        for diag in lower_errors {
+            self.diagnostics.push(diag.with_path(target_canon.clone()));
+        }
+
+        let mut req_tables = BTreeMap::new();
+        for req in &module.requires_tables {
+            if req_tables.contains_key(&req.name) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        format!("Duplicate requires table '{}'", req.name),
+                        req.range,
+                    )
+                    .with_path(target_canon.clone()),
+                );
+                continue;
+            }
+            let columns = req
+                .columns
+                .iter()
+                .map(|c| ColumnSchema {
+                    name: c.name.clone(),
+                    type_sql: c.type_sql.clone(),
+                    nullable: c.nullable,
+                    primary_key: false,
+                })
+                .collect();
+            req_tables.insert(
+                req.name.clone(),
+                TableSchema {
+                    name: req.name.clone(),
+                    columns,
+                    range: req.range,
+                    name_range: req.name_range,
+                },
+            );
+        }
+
+        self.packages[pkg_id.0].required_tables = req_tables;
+        if !self.visited.contains(&target_canon) {
+            self.modules.insert(target_canon.clone(), module);
+            self.module_package.insert(target_canon.clone(), pkg_id);
+            self.visited.insert(target_canon.clone());
+            self.load_order.push(target_canon);
+        }
     }
 
     fn load_dependencies(
@@ -341,6 +591,7 @@ impl<'a> Loader<'a> {
                     }
 
                     let pkg_id = PackageId(self.packages.len());
+                    let dep_requires = meta.requires.clone();
                     self.packages.push(PackageInfo {
                         id: pkg_id,
                         root: Some(canon_dir.clone()),
@@ -348,8 +599,13 @@ impl<'a> Loader<'a> {
                         is_dependency: true,
                         meta: Some(meta),
                         deps: BTreeMap::new(),
+                        requires_path: None,
+                        required_tables: BTreeMap::new(),
                     });
                     self.packages_by_root.insert(canon_dir.clone(), pkg_id);
+                    if let Some(req_rel) = dep_requires {
+                        self.load_package_requires(pkg_id, &canon_dir, &req_rel);
+                    }
 
                     self.loading_pkgs.push(canon_dir.clone());
                     let child_deps = self.load_dependencies(&canon_dir, true, &dep_cfg.dependencies);
@@ -527,6 +783,7 @@ impl<'a> Loader<'a> {
                     }
 
                     let pkg_id = PackageId(self.packages.len());
+                    let dep_requires = meta.requires.clone();
                     self.packages.push(PackageInfo {
                         id: pkg_id,
                         root: Some(canon_dir.clone()),
@@ -534,8 +791,13 @@ impl<'a> Loader<'a> {
                         is_dependency: true,
                         meta: Some(meta),
                         deps: BTreeMap::new(),
+                        requires_path: None,
+                        required_tables: BTreeMap::new(),
                     });
                     self.packages_by_root.insert(canon_dir.clone(), pkg_id);
+                    if let Some(req_rel) = dep_requires {
+                        self.load_package_requires(pkg_id, &canon_dir, &req_rel);
+                    }
 
                     self.loading_pkgs.push(canon_dir.clone());
                     let child_deps = self.load_dependencies(&canon_dir, false, &dep_cfg.dependencies);
@@ -771,6 +1033,27 @@ impl<'a> Loader<'a> {
 
         let is_dep = self.packages[pkg_id.0].is_dependency;
         let pkg_name = self.packages[pkg_id.0].name.clone();
+
+        if !module.requires_tables.is_empty()
+            && self.packages[pkg_id.0].requires_path.as_ref() != Some(&canonical)
+        {
+            let hint = match &self.packages[pkg_id.0].requires_path {
+                Some(rp) => format!("move it to '{}'", rp.display()),
+                None => "configure 'requires = \"...\"' in sqlm.toml".to_string(),
+            };
+            for req in &module.requires_tables {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        format!(
+                            "Misplaced requires: 'requires table {}' is only allowed in the configured requires file ({hint})",
+                            req.name
+                        ),
+                        req.range,
+                    )
+                    .with_path(canonical.clone()),
+                );
+            }
+        }
 
         let mut seen_defs: HashSet<String> = HashSet::new();
         for def in &module.definitions {
@@ -1015,21 +1298,34 @@ pub fn resolve_project_with_options(
     for (mod_path, module) in &modules {
         let mut env: HashMap<String, ResolvedFn> = HashMap::new();
         let mut ext_env: HashMap<String, ResolvedExternSet> = HashMap::new();
-        let is_dep = module_package
+        let pkg_info = module_package
             .get(mod_path)
-            .and_then(|id| packages.get(id.0))
-            .is_some_and(|p| p.is_dependency);
+            .and_then(|id| packages.get(id.0));
+        let is_dep = pkg_info.is_some_and(|p| p.is_dependency);
 
         for def in &module.definitions {
             if matches!(def.kind, DefKind::Fn | DefKind::Expr) {
-                if !is_dep && def.kind == DefKind::Fn && schema.contains_table(&def.name) {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            format!("fn '{}' collides with schema table '{}'", def.name, def.name),
-                            def.range,
-                        )
-                        .with_path(mod_path.clone()),
-                    );
+                if def.kind == DefKind::Fn {
+                    if pkg_info.is_some_and(|p| p.contains_required_table(&def.name)) {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!(
+                                    "Fn shadows required table: fn '{}' collides with required table '{}'",
+                                    def.name, def.name
+                                ),
+                                def.range,
+                            )
+                            .with_path(mod_path.clone()),
+                        );
+                    } else if !is_dep && schema.contains_table(&def.name) {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("fn '{}' collides with schema table '{}'", def.name, def.name),
+                                def.range,
+                            )
+                            .with_path(mod_path.clone()),
+                        );
+                    }
                 }
                 env.insert(
                     def.name.clone(),
@@ -1069,20 +1365,30 @@ pub fn resolve_project_with_options(
                         .and_then(|m| m.get_def(&orig.fn_name))
                         .map(|d| d.kind);
 
-                    if !is_dep
-                        && orig_kind == Some(DefKind::Fn)
-                        && schema.contains_table(&local)
-                    {
-                        diagnostics.push(
-                            Diagnostic::error(
-                                format!(
-                                    "Imported fn '{}' collides with schema table '{}'",
-                                    local, local
-                                ),
-                                item.range,
-                            )
-                            .with_path(mod_path.clone()),
-                        );
+                    if orig_kind == Some(DefKind::Fn) {
+                        if pkg_info.is_some_and(|p| p.contains_required_table(&local)) {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "Fn shadows required table: imported fn '{}' collides with required table '{}'",
+                                        local, local
+                                    ),
+                                    item.range,
+                                )
+                                .with_path(mod_path.clone()),
+                            );
+                        } else if !is_dep && schema.contains_table(&local) {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "Imported fn '{}' collides with schema table '{}'",
+                                        local, local
+                                    ),
+                                    item.range,
+                                )
+                                .with_path(mod_path.clone()),
+                            );
+                        }
                     }
                     if env.contains_key(&local)
                         || ext_env.contains_key(&local)
@@ -1141,6 +1447,95 @@ pub fn resolve_project_with_options(
         extern_env.insert(mod_path.clone(), ext_env);
     }
 
+    // 3. Bubble up required tables across the dependency graph, bind to root schema.sql,
+    //    and validate column compatibility (diagnostics always point at root config / schema).
+    let table_bindings: BTreeMap<String, String> = config
+        .map(|cfg| {
+            cfg.table_bindings
+                .iter()
+                .map(|(k, v)| (fold_table_name(k), fold_table_name(v)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let root_manifest_path = config.map(|c| canonical_or_normalized(&c.root).join("sqlm.toml"));
+    let schema_diag_path = schema.path.clone().or_else(|| root_manifest_path.clone());
+    let config_diag_path = root_manifest_path.clone().or_else(|| schema.path.clone());
+
+    let mut resolved_bindings: HashMap<(PackageId, String), String> = HashMap::new();
+
+    // Collect every reachable dependency package with the dependency chain from root.
+    let mut dep_chains: Vec<(PackageId, Vec<PackageId>)> = Vec::new();
+    let mut seen_dep_pkgs: HashSet<PackageId> = HashSet::new();
+    fn collect_dep_chains(
+        packages: &[PackageInfo],
+        cur_id: PackageId,
+        chain: &mut Vec<PackageId>,
+        seen: &mut HashSet<PackageId>,
+        out: &mut Vec<(PackageId, Vec<PackageId>)>,
+    ) {
+        for target in packages[cur_id.0].deps.values() {
+            if let DepTarget::Package(child_id) = *target {
+                if seen.insert(child_id) {
+                    chain.push(child_id);
+                    out.push((child_id, chain.clone()));
+                    collect_dep_chains(packages, child_id, chain, seen, out);
+                    chain.pop();
+                }
+            }
+        }
+    }
+    if !packages.is_empty() {
+        let mut chain = Vec::new();
+        collect_dep_chains(&packages, PackageId(0), &mut chain, &mut seen_dep_pkgs, &mut dep_chains);
+    }
+
+    // Check dependency package requirements (every required table MUST be bound at root).
+    for (pkg_id, chain) in dep_chains {
+        let pkg = &packages[pkg_id.0];
+        if pkg.required_tables.is_empty() {
+            continue;
+        }
+        let chain_desc = format_requirement_chain(&packages, &chain);
+        for (req_name, decl) in &pkg.required_tables {
+            bind_and_check_required_table(
+                pkg_id,
+                req_name,
+                decl,
+                &chain_desc,
+                true,
+                &table_bindings,
+                &schema,
+                &dialect,
+                config_diag_path.as_ref(),
+                schema_diag_path.as_ref(),
+                &mut resolved_bindings,
+                &mut diagnostics,
+            );
+        }
+    }
+
+    // Check root project's own required tables when bound in [table_bindings] or matched in schema.sql.
+    if let Some(root_pkg) = packages.first() {
+        let chain_desc = format!("required by {}", format_pkg_label(root_pkg));
+        for (req_name, decl) in &root_pkg.required_tables {
+            bind_and_check_required_table(
+                PackageId(0),
+                req_name,
+                decl,
+                &chain_desc,
+                false,
+                &table_bindings,
+                &schema,
+                &dialect,
+                config_diag_path.as_ref(),
+                schema_diag_path.as_ref(),
+                &mut resolved_bindings,
+                &mut diagnostics,
+            );
+        }
+    }
+
     (
         ResolvedProject {
             schema,
@@ -1154,7 +1549,153 @@ pub fn resolve_project_with_options(
             extern_type_exports,
             packages,
             module_package,
+            table_bindings,
+            resolved_bindings,
         },
         diagnostics,
     )
+}
+
+fn format_pkg_label(pkg: &PackageInfo) -> String {
+    match pkg.meta.as_ref() {
+        Some(m) => format!("{} {}", m.name, m.version),
+        None => pkg.name.clone(),
+    }
+}
+
+fn format_requirement_chain(packages: &[PackageInfo], chain: &[PackageId]) -> String {
+    let Some((&leaf_id, ancestors)) = chain.split_last() else {
+        return String::new();
+    };
+    let leaf = format_pkg_label(&packages[leaf_id.0]);
+    if ancestors.is_empty() {
+        format!("required by {leaf}")
+    } else {
+        let via = ancestors
+            .iter()
+            .rev()
+            .map(|id| format_pkg_label(&packages[id.0]))
+            .collect::<Vec<_>>()
+            .join(" via ");
+        format!("required by {leaf} via {via}")
+    }
+}
+
+fn lookup_table_binding<'a>(
+    bindings: &'a BTreeMap<String, String>,
+    req_name: &str,
+) -> Option<&'a str> {
+    if let Some(v) = bindings.get(req_name) {
+        return Some(v.as_str());
+    }
+    if let Some(bare) = req_name.strip_prefix("public.") {
+        return bindings.get(bare).map(String::as_str);
+    }
+    if !req_name.contains('.') {
+        return bindings.get(&format!("public.{req_name}")).map(String::as_str);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_and_check_required_table(
+    pkg_id: PackageId,
+    req_name: &str,
+    decl: &TableSchema,
+    chain_desc: &str,
+    must_bind: bool,
+    table_bindings: &BTreeMap<String, String>,
+    schema: &Schema,
+    dialect: &Dialect,
+    config_diag_path: Option<&PathBuf>,
+    schema_diag_path: Option<&PathBuf>,
+    resolved_bindings: &mut HashMap<(PackageId, String), String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let actual_tbl = if let Some(phys_target) = lookup_table_binding(table_bindings, req_name) {
+        match schema.get_table(phys_target) {
+            Some(tbl) => tbl,
+            None => {
+                let mut d = Diagnostic::error(
+                    format!(
+                        "Unbound required table: '{req_name}' ({chain_desc}) is mapped to '{phys_target}' in [table_bindings], which does not exist in schema.sql"
+                    ),
+                    TextRange::default(),
+                );
+                if let Some(p) = config_diag_path {
+                    d = d.with_path(p.clone());
+                }
+                diagnostics.push(d);
+                return;
+            }
+        }
+    } else if let Some(tbl) = schema.get_table(req_name) {
+        tbl
+    } else {
+        if must_bind {
+            let mut d = Diagnostic::error(
+                format!(
+                    "Unbound required table: '{req_name}' ({chain_desc}); add it to schema.sql or map it in [table_bindings] in sqlm.toml"
+                ),
+                TextRange::default(),
+            );
+            if let Some(p) = config_diag_path {
+                d = d.with_path(p.clone());
+            }
+            diagnostics.push(d);
+        }
+        return;
+    };
+
+    resolved_bindings.insert((pkg_id, decl.name.clone()), actual_tbl.name.clone());
+
+    for req_col in &decl.columns {
+        let req_norm = dialect.normalize_type(&req_col.type_sql);
+        let req_suffix = if req_col.nullable { "?" } else { "!" };
+        match actual_tbl.get_column(&req_col.name) {
+            None => {
+                let mut d = Diagnostic::error(
+                    format!(
+                        "Incompatible required table: '{req_name}' ({chain_desc}) requires column '{} {}{}', which is missing from physical table '{}'",
+                        req_col.name, req_norm, req_suffix, actual_tbl.name
+                    ),
+                    actual_tbl.name_range,
+                );
+                if let Some(p) = schema_diag_path {
+                    d = d.with_path(p.clone());
+                }
+                diagnostics.push(d);
+            }
+            Some(actual_col) => {
+                let actual_resolved = schema.resolve_domain(&actual_col.type_sql);
+                let actual_norm = dialect.normalize_type(&actual_resolved);
+                if actual_norm != req_norm {
+                    let mut d = Diagnostic::error(
+                        format!(
+                            "Incompatible required table: column '{}' of '{req_name}' ({chain_desc}) expects type '{}', but physical table '{}' has '{}' (normalized: '{}')",
+                            req_col.name, req_norm, actual_tbl.name, actual_col.type_sql, actual_norm
+                        ),
+                        actual_tbl.name_range,
+                    );
+                    if let Some(p) = schema_diag_path {
+                        d = d.with_path(p.clone());
+                    }
+                    diagnostics.push(d);
+                }
+                if actual_col.nullable && !req_col.nullable {
+                    let mut d = Diagnostic::error(
+                        format!(
+                            "Incompatible required table: column '{}' of '{req_name}' ({chain_desc}) requires non-null ({req_norm}!), but physical table '{}' has nullable column",
+                            req_col.name, actual_tbl.name
+                        ),
+                        actual_tbl.name_range,
+                    );
+                    if let Some(p) = schema_diag_path {
+                        d = d.with_path(p.clone());
+                    }
+                    diagnostics.push(d);
+                }
+            }
+        }
+    }
 }

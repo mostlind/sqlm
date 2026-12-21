@@ -466,11 +466,19 @@ fn run_check(args: &[String]) -> ExitCode {
         }
     };
 
-    let schema = match load_schema(&schema_path) {
-        Ok(s) => s,
-        Err(diags) => {
-            print_diagnostics(&diags);
-            return ExitCode::FAILURE;
+    let explicit_schema = args.iter().any(|a| a == "--schema" || a == "-s");
+    let schema = if !explicit_schema
+        && !schema_path.exists()
+        && cfg.as_ref().is_some_and(|c| c.is_package())
+    {
+        sqlm::Schema::default()
+    } else {
+        match load_schema(&schema_path) {
+            Ok(s) => s,
+            Err(diags) => {
+                print_diagnostics(&diags);
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -515,11 +523,19 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     };
 
-    let schema = match load_schema(&schema_path) {
-        Ok(s) => s,
-        Err(diags) => {
-            print_diagnostics(&diags);
-            return ExitCode::FAILURE;
+    let explicit_schema = args.iter().any(|a| a == "--schema" || a == "-s");
+    let schema = if !explicit_schema
+        && !schema_path.exists()
+        && cfg.as_ref().is_some_and(|c| c.is_package())
+    {
+        sqlm::Schema::default()
+    } else {
+        match load_schema(&schema_path) {
+            Ok(s) => s,
+            Err(diags) => {
+                print_diagnostics(&diags);
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -673,11 +689,19 @@ fn run_gen(args: &[String]) -> ExitCode {
     let schema_path = schema_path
         .or_else(|| cfg.as_ref().map(ProjectConfig::schema_path))
         .unwrap_or_else(default_schema_path);
-    let schema = match load_schema(&schema_path) {
-        Ok(s) => s,
-        Err(diags) => {
-            print_diagnostics(&diags);
-            return ExitCode::FAILURE;
+    let explicit_schema = args.iter().any(|a| a == "--schema" || a == "-s");
+    let schema = if !explicit_schema
+        && !schema_path.exists()
+        && cfg.as_ref().is_some_and(|c| c.is_package())
+    {
+        sqlm::Schema::default()
+    } else {
+        match load_schema(&schema_path) {
+            Ok(s) => s,
+            Err(diags) => {
+                print_diagnostics(&diags);
+                return ExitCode::FAILURE;
+            }
         }
     };
 

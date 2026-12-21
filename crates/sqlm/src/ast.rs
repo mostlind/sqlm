@@ -10,6 +10,15 @@ use crate::dialect::{
 use crate::syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
 #[derive(Debug, Clone)]
+pub struct RequiresTableDecl {
+    pub name: String,
+    pub name_range: TextRange,
+    pub columns: Vec<TableParamCol>,
+    pub doc: Option<String>,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
 pub struct Module {
     pub path: PathBuf,
     pub source: String,
@@ -18,6 +27,7 @@ pub struct Module {
     pub definitions: Vec<Definition>,
     pub externs: Vec<ExternDecl>,
     pub extern_types: Vec<ExternTypeDecl>,
+    pub requires_tables: Vec<RequiresTableDecl>,
 }
 
 impl Module {
@@ -449,6 +459,7 @@ pub fn lower_module(
     let mut definitions = Vec::new();
     let mut externs = Vec::new();
     let mut extern_types = Vec::new();
+    let mut requires_tables = Vec::new();
     let dialect = Dialect::builtin_pg();
 
     for child in root.children() {
@@ -477,6 +488,11 @@ pub fn lower_module(
                     extern_types.push(et);
                 }
             }
+            SyntaxKind::REQUIRES_TABLE_ITEM => {
+                if let Some(req) = lower_requires_table(&child) {
+                    requires_tables.push(req);
+                }
+            }
             _ => {}
         }
     }
@@ -490,6 +506,7 @@ pub fn lower_module(
             definitions,
             externs,
             extern_types,
+            requires_tables,
         },
         errors,
     )
@@ -608,6 +625,50 @@ fn lower_import(node: &SyntaxNode) -> Option<(ImportStmt, bool)> {
         },
         is_export,
     ))
+}
+
+fn lower_requires_table(node: &SyntaxNode) -> Option<RequiresTableDecl> {
+    let toks = non_trivia_tokens(node);
+    // requires table [<schema>.]<name> { ... }
+    let (name, name_range) = match (toks.get(2), toks.get(3), toks.get(4)) {
+        (Some(s), Some(dot), Some(t)) if dot.kind() == SyntaxKind::DOT => (
+            format!("{}.{}", ident_text(s), ident_text(t)),
+            TextRange::new(s.text_range().start(), t.text_range().end()),
+        ),
+        (Some(t), _, _) => (ident_text(t), t.text_range()),
+        _ => return None,
+    };
+
+    let mut columns = Vec::new();
+    for col_node in node.children() {
+        if col_node.kind() != SyntaxKind::TABLE_TYPE_COL {
+            continue;
+        }
+        let ctoks = non_trivia_tokens(&col_node);
+        let Some(col_name) = ctoks.first().map(ident_text) else {
+            continue;
+        };
+        let col_type = col_node
+            .children()
+            .find(|c| c.kind() == SyntaxKind::TYPE_REF)
+            .map(|c| c.text().to_string().trim().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let nullable = ctoks.iter().any(|t| t.kind() == SyntaxKind::QUESTION);
+        columns.push(TableParamCol {
+            name: col_name,
+            type_sql: col_type,
+            nullable,
+            range: col_node.text_range(),
+        });
+    }
+
+    Some(RequiresTableDecl {
+        name,
+        name_range,
+        columns,
+        doc: extract_leading_doc(node),
+        range: node.text_range(),
+    })
 }
 
 fn lower_extern_type(node: &SyntaxNode) -> Option<ExternTypeDecl> {

@@ -44,8 +44,8 @@ pub use packages::{
 pub use parser::{ParseResult, parse_schema_sql, parse_sqlm};
 pub use resolver::{
     ImportSpecifier, PackageId, PackageInfo, ResolvedExternSet, ResolvedFn, ResolvedProject,
-    parse_import_specifier, resolve_project, resolve_project_with_config,
-    resolve_project_with_options, resolve_project_with_overrides,
+    TableLookup, fold_table_name, parse_import_specifier, resolve_project,
+    resolve_project_with_config, resolve_project_with_options, resolve_project_with_overrides,
 };
 pub use schema::{ColumnSchema, Schema, TableSchema, load_schema, parse_schema};
 pub use types::{ColumnType, RowType, Signature, TypeChecker, ValueType, normalize_pg_type};

@@ -1,0 +1,21 @@
+from 'sqlm-stripe' import succeeded_charges, revenue_by_day, revenue_by_customer;
+
+query daily_revenue($since date) as (
+  from revenue_by_day($since)
+  select day, currency, gross_amount, charge_count
+  order by day desc, currency asc
+);
+
+query top_customers($limit bigint) as (
+  from revenue_by_customer()
+  select customer_id, email, currency, total_amount
+  order by total_amount desc
+  limit $limit
+);
+
+query recent_succeeded_charges() as (
+  from succeeded_charges()
+  select *
+  order by created desc
+  limit 100
+);
