@@ -302,6 +302,19 @@ impl LanguageServer for Backend {
                 } else {
                     None
                 };
+                let additional_text_edits = if e.additional_edits.is_empty() {
+                    None
+                } else {
+                    Some(
+                        e.additional_edits
+                            .into_iter()
+                            .map(|te| TextEdit {
+                                range: text_range_to_lsp(&source, te.range),
+                                new_text: te.new_text,
+                            })
+                            .collect(),
+                    )
+                };
                 CompletionItem {
                     label: e.label,
                     detail: Some(e.detail),
@@ -316,6 +329,7 @@ impl LanguageServer for Backend {
                         CompletionKind::Keyword => CompletionItemKind::KEYWORD,
                     }),
                     text_edit,
+                    additional_text_edits,
                     ..CompletionItem::default()
                 }
             })

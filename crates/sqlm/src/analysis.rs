@@ -48,6 +48,23 @@ pub struct CompletionEntry {
     pub label: String,
     pub detail: String,
     pub kind: CompletionKind,
+    pub additional_edits: Vec<TextEditInfo>,
+}
+
+impl CompletionEntry {
+    fn new(label: impl Into<String>, detail: impl Into<String>, kind: CompletionKind) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            kind,
+            additional_edits: Vec::new(),
+        }
+    }
+
+    fn with_edit(mut self, edit: TextEditInfo) -> Self {
+        self.additional_edits.push(edit);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +314,15 @@ impl Analysis {
                     range: token.text_range(),
                     contents: format_def_hover(&sig.format(), target_def),
                     doc: target_def.doc.clone(),
+                });
+            }
+            if let Some((_, overloads)) = self.project.get_extern(&canonical, name) {
+                let sigs: Vec<String> = overloads.iter().map(|e| e.format_signature()).collect();
+                let doc = overloads.iter().find_map(|e| e.doc.clone());
+                return Some(HoverInfo {
+                    range: token.text_range(),
+                    contents: sigs.join("\n"),
+                    doc,
                 });
             }
         }
@@ -632,10 +658,12 @@ impl Analysis {
                 return def
                     .params
                     .iter()
-                    .map(|p| CompletionEntry {
-                        label: format!("${}", p.name),
-                        detail: crate::types::format_param_type(p),
-                        kind: CompletionKind::Param,
+                    .map(|p| {
+                        CompletionEntry::new(
+                            format!("${}", p.name),
+                            crate::types::format_param_type(p),
+                            CompletionKind::Param,
+                        )
                     })
                     .collect();
             }
@@ -649,10 +677,12 @@ impl Analysis {
                 return row
                     .columns
                     .iter()
-                    .map(|c| CompletionEntry {
-                        label: c.name.clone(),
-                        detail: c.value_type().format(),
-                        kind: CompletionKind::Column,
+                    .map(|c| {
+                        CompletionEntry::new(
+                            c.name.clone(),
+                            c.value_type().format(),
+                            CompletionKind::Column,
+                        )
                     })
                     .collect();
             }
@@ -670,19 +700,22 @@ impl Analysis {
             return top_level_keyword_completions(prefix);
         }
 
+        let typed_prefix = ident_prefix_before(prefix);
+
         // 4. Table / function position (after FROM, JOIN, USING, UPDATE, INTO)
         if is_table_position(prefix) {
             let mut items = Vec::new();
+            let mut seen_fns: HashSet<String> = HashSet::new();
             for (tbl, bound_phys) in self.project.visible_tables(&canonical) {
                 let detail = match bound_phys {
                     Some(phys) => format!("requires table (bound to {phys})"),
                     None => "table".to_string(),
                 };
-                items.push(CompletionEntry {
-                    label: tbl.name.clone(),
+                items.push(CompletionEntry::new(
+                    tbl.name.clone(),
                     detail,
-                    kind: CompletionKind::Table,
-                });
+                    CompletionKind::Table,
+                ));
             }
             let mut checker = TypeChecker::new(&self.project);
             if let Some(env) = self.project.fn_env.get(&canonical) {
@@ -694,18 +727,56 @@ impl Analysis {
                         .infer_definition(&resolved.module_path, &resolved.fn_name)
                         .map(|s| s.format())
                         .unwrap_or_else(|_| "fn".to_string());
-                    items.push(CompletionEntry {
-                        label: local_name.clone(),
+                    seen_fns.insert(local_name.clone());
+                    items.push(CompletionEntry::new(
+                        local_name.clone(),
                         detail,
-                        kind: CompletionKind::Function,
-                    });
+                        CompletionKind::Function,
+                    ));
                 }
+            }
+
+            // Global safe Postgres set-returning functions (`extern fn`)
+            if typed_prefix.len() >= 2 {
+                for (name, decls) in self
+                    .project
+                    .matching_global_dialect_externs(&canonical, typed_prefix)
+                {
+                    if decls.iter().any(|d| d.kind == crate::dialect::ExternKind::Fn)
+                        && seen_fns.insert(name.to_string())
+                    {
+                        items.push(CompletionEntry::new(
+                            name,
+                            format_extern_completion_detail(&decls),
+                            CompletionKind::Function,
+                        ));
+                    }
+                }
+            }
+
+            // Auto-import table `fn`s from declared dependencies (preferring `.` root export)
+            for (name, spec, detail) in self.auto_import_dep_candidates(
+                &canonical,
+                typed_prefix,
+                DefKind::Fn,
+                &seen_fns,
+            ) {
+                let edit = import_insert_edit(src, &spec, &name);
+                items.push(
+                    CompletionEntry::new(
+                        name,
+                        format!("auto-import from '{spec}' — {detail}"),
+                        CompletionKind::Function,
+                    )
+                    .with_edit(edit),
+                );
             }
             return items;
         }
 
-        // 4. General expression/projection position: in-scope columns, params, fns
+        // 5. General expression/projection position: in-scope columns, params, fns, global built-ins, auto-imports
         let mut items = Vec::new();
+        let mut seen_fns: HashSet<String> = HashSet::new();
         let relations = self.relations_in_scope(&canonical, &parsed.syntax, offset);
         if !relations.is_empty() {
             let mut col_counts: HashMap<&str, usize> = HashMap::new();
@@ -723,11 +794,11 @@ impl Analysis {
                     } else {
                         c.name.clone()
                     };
-                    items.push(CompletionEntry {
+                    items.push(CompletionEntry::new(
                         label,
-                        detail: c.value_type().format(),
-                        kind: CompletionKind::Column,
-                    });
+                        c.value_type().format(),
+                        CompletionKind::Column,
+                    ));
                 }
             }
         } else {
@@ -735,22 +806,22 @@ impl Analysis {
             for (tbl, _) in self.project.visible_tables(&canonical) {
                 for c in &tbl.columns {
                     let suffix = if c.nullable { "?" } else { "!" };
-                    items.push(CompletionEntry {
-                        label: format!("{}.{}", tbl.name, c.name),
-                        detail: format!("{}{suffix}", normalize_pg_type(&c.type_sql)),
-                        kind: CompletionKind::Column,
-                    });
+                    items.push(CompletionEntry::new(
+                        format!("{}.{}", tbl.name, c.name),
+                        format!("{}{suffix}", normalize_pg_type(&c.type_sql)),
+                        CompletionKind::Column,
+                    ));
                 }
             }
         }
 
         if let Some(def) = enclosing_def(module, offset) {
             for p in &def.params {
-                items.push(CompletionEntry {
-                    label: format!("${}", p.name),
-                    detail: crate::types::format_param_type(p),
-                    kind: CompletionKind::Param,
-                });
+                items.push(CompletionEntry::new(
+                    format!("${}", p.name),
+                    crate::types::format_param_type(p),
+                    CompletionKind::Param,
+                ));
             }
         }
 
@@ -764,11 +835,92 @@ impl Analysis {
                     .infer_definition(&resolved.module_path, &resolved.fn_name)
                     .map(|s| s.format())
                     .unwrap_or_else(|_| "fn".to_string());
-                items.push(CompletionEntry {
-                    label: local_name.clone(),
+                seen_fns.insert(local_name.clone());
+                items.push(CompletionEntry::new(
+                    local_name.clone(),
                     detail,
-                    kind: CompletionKind::Function,
-                });
+                    CompletionKind::Function,
+                ));
+            }
+        }
+
+        if let Some(ext_env) = self.project.extern_env.get(&canonical) {
+            for local_name in ext_env.keys() {
+                seen_fns.insert(local_name.clone());
+            }
+        }
+
+        // Global safe dialect built-ins + `pg/unsafe` auto-imports + dependency `expr` auto-imports
+        if typed_prefix.len() >= 2 {
+            let lower_pref = typed_prefix.to_ascii_lowercase();
+            for (syn_name, syn_detail) in [
+                ("coalesce", "SQL syntax: coalesce(a, b, ...)"),
+                ("nullif", "SQL syntax: nullif(a, b)"),
+                ("greatest", "SQL syntax: greatest(a, b, ...)"),
+                ("least", "SQL syntax: least(a, b, ...)"),
+                ("trim", "SQL syntax: trim(text)"),
+            ] {
+                if syn_name.starts_with(&lower_pref) && seen_fns.insert(syn_name.to_string()) {
+                    items.push(CompletionEntry::new(
+                        syn_name,
+                        syn_detail,
+                        CompletionKind::Function,
+                    ));
+                }
+            }
+
+            for (name, decls) in self
+                .project
+                .matching_global_dialect_externs(&canonical, typed_prefix)
+            {
+                if decls.iter().any(|d| d.kind != crate::dialect::ExternKind::Fn)
+                    && seen_fns.insert(name.to_string())
+                {
+                    items.push(CompletionEntry::new(
+                        name,
+                        format_extern_completion_detail(&decls),
+                        CompletionKind::Function,
+                    ));
+                }
+            }
+
+            // `pg/unsafe` auto-import completions
+            for (name, decls) in self
+                .project
+                .matching_unsafe_dialect_externs(&canonical, typed_prefix)
+            {
+                if seen_fns.insert(name.to_string()) {
+                    let edit = import_insert_edit(src, "pg/unsafe", name);
+                    items.push(
+                        CompletionEntry::new(
+                            name,
+                            format!(
+                                "auto-import from 'pg/unsafe' — {}",
+                                format_extern_completion_detail(&decls)
+                            ),
+                            CompletionKind::Function,
+                        )
+                        .with_edit(edit),
+                    );
+                }
+            }
+
+            // Dependency `expr` auto-import completions (preferring `.` root export)
+            for (name, spec, detail) in self.auto_import_dep_candidates(
+                &canonical,
+                typed_prefix,
+                DefKind::Expr,
+                &seen_fns,
+            ) {
+                let edit = import_insert_edit(src, &spec, &name);
+                items.push(
+                    CompletionEntry::new(
+                        name,
+                        format!("auto-import from '{spec}' — {detail}"),
+                        CompletionKind::Function,
+                    )
+                    .with_edit(edit),
+                );
             }
         }
 
@@ -1196,14 +1348,20 @@ impl Analysis {
                             {
                                 for subpath in meta.exports.keys() {
                                     if subpath != "." {
-                                        items.push(CompletionEntry {
-                                            label: subpath.clone(),
-                                            detail: format!("package export ({pkg_key})"),
-                                            kind: CompletionKind::Module,
-                                        });
+                                        items.push(CompletionEntry::new(
+                                            subpath.clone(),
+                                            format!("package export ({pkg_key})"),
+                                            CompletionKind::Module,
+                                        ));
                                     }
                                 }
                             }
+                        } else if pkg_key == "pg" && self.project.bundled_pg.is_some() {
+                            items.push(CompletionEntry::new(
+                                "unsafe",
+                                "bundled pg unsafe built-ins",
+                                CompletionKind::Module,
+                            ));
                         }
                     }
                     items.sort_by(|a, b| a.label.cmp(&b.label));
@@ -1230,21 +1388,21 @@ impl Analysis {
                     ) {
                         continue;
                     }
-                    items.push(CompletionEntry {
-                        label: format!("{name}/"),
-                        detail: "directory".to_string(),
-                        kind: CompletionKind::Folder,
-                    });
+                    items.push(CompletionEntry::new(
+                        format!("{name}/"),
+                        "directory",
+                        CompletionKind::Folder,
+                    ));
                 } else if p.extension().is_some_and(|e| e == "sqlm") {
                     let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
                     if canon == current_path {
                         continue;
                     }
-                    items.push(CompletionEntry {
-                        label: name.to_string(),
-                        detail: "sqlm module".to_string(),
-                        kind: CompletionKind::File,
-                    });
+                    items.push(CompletionEntry::new(
+                        name.to_string(),
+                        "sqlm module",
+                        CompletionKind::File,
+                    ));
                 }
             }
             return items;
@@ -1266,19 +1424,34 @@ impl Analysis {
                 };
                 for subpath in meta.exports.keys() {
                     if subpath == "." {
-                        items.push(CompletionEntry {
-                            label: dep_key.clone(),
-                            detail: format!("package {} {}", meta.name, meta.version),
-                            kind: CompletionKind::Module,
-                        });
+                        items.push(CompletionEntry::new(
+                            dep_key.clone(),
+                            format!("package {} {}", meta.name, meta.version),
+                            CompletionKind::Module,
+                        ));
                     } else {
-                        items.push(CompletionEntry {
-                            label: format!("{dep_key}/{subpath}"),
-                            detail: format!("package {} {}", meta.name, meta.version),
-                            kind: CompletionKind::Module,
-                        });
+                        items.push(CompletionEntry::new(
+                            format!("{dep_key}/{subpath}"),
+                            format!("package {} {}", meta.name, meta.version),
+                            CompletionKind::Module,
+                        ));
                     }
                 }
+            }
+        }
+
+        if let Some(snap) = self.project.bundled_pg {
+            if !pkg.is_some_and(|p| p.deps.contains_key("pg")) {
+                items.push(CompletionEntry::new(
+                    "pg",
+                    format!("bundled pg {}", snap.version),
+                    CompletionKind::Module,
+                ));
+                items.push(CompletionEntry::new(
+                    "pg/unsafe",
+                    format!("bundled pg {} unsafe built-ins", snap.version),
+                    CompletionKind::Module,
+                ));
             }
         }
 
@@ -1292,11 +1465,11 @@ impl Analysis {
                 continue;
             }
             if let Some(rel) = relative_path(base_dir, &file) {
-                items.push(CompletionEntry {
-                    label: rel,
-                    detail: "sqlm module".to_string(),
-                    kind: CompletionKind::File,
-                });
+                items.push(CompletionEntry::new(
+                    rel,
+                    "sqlm module",
+                    CompletionKind::File,
+                ));
             }
         }
         items.sort_by(|a, b| a.label.cmp(&b.label));
@@ -1330,11 +1503,11 @@ impl Analysis {
                     if resolved.module_path != canonical || resolved.fn_name != *export_name {
                         detail.push_str(" (re-export)");
                     }
-                    Some(CompletionEntry {
-                        label: export_name.clone(),
+                    Some(CompletionEntry::new(
+                        export_name.clone(),
                         detail,
-                        kind: CompletionKind::Function,
-                    })
+                        CompletionKind::Function,
+                    ))
                 })
                 .collect();
 
@@ -1360,11 +1533,11 @@ impl Analysis {
                             many.len() - 1
                         ),
                     };
-                    items.push(CompletionEntry {
-                        label: export_name.clone(),
+                    items.push(CompletionEntry::new(
+                        export_name.clone(),
                         detail,
-                        kind: CompletionKind::Function,
-                    });
+                        CompletionKind::Function,
+                    ));
                 }
             }
 
@@ -1372,11 +1545,11 @@ impl Analysis {
                 let mut tnames: Vec<&String> = type_exports.iter().collect();
                 tnames.sort();
                 for tname in tnames {
-                    items.push(CompletionEntry {
-                        label: tname.clone(),
-                        detail: "extern type".to_string(),
-                        kind: CompletionKind::Table,
-                    });
+                    items.push(CompletionEntry::new(
+                        tname.clone(),
+                        "extern type",
+                        CompletionKind::Table,
+                    ));
                 }
             }
 
@@ -1401,6 +1574,127 @@ impl Analysis {
             &HashMap::new(),
         );
         collect_from_project(&tmp_proj).unwrap_or_default()
+    }
+
+    /// Collect auto-importable `fn` or `expr` exports from declared dependencies of `current_path`'s
+    /// package, preferring the `"."` root export over subpaths when a symbol is exported by both.
+    fn auto_import_dep_candidates(
+        &self,
+        current_path: &Path,
+        typed_prefix: &str,
+        want_kind: DefKind,
+        already_in_scope: &HashSet<String>,
+    ) -> Vec<(String, String, String)> {
+        let Some(pkg) = self.project.package_for(current_path) else {
+            return Vec::new();
+        };
+        let lower_prefix = typed_prefix.to_ascii_lowercase();
+        let mut results: Vec<(String, String, String)> = Vec::new();
+        let mut seen_names: HashSet<String> = already_in_scope.clone();
+
+        for (dep_key, target) in &pkg.deps {
+            let DepTarget::Package(dep_id) = target else {
+                continue;
+            };
+            let Some(dep_pkg) = self.project.packages.get(dep_id.0) else {
+                continue;
+            };
+            if dep_pkg.name == "pg" {
+                continue;
+            }
+            let (Some(dep_root), Some(meta)) = (&dep_pkg.root, &dep_pkg.meta) else {
+                continue;
+            };
+
+            // Visit `.` root export FIRST so root specifier always wins over subpaths.
+            let mut ordered_subpaths: Vec<(&String, &PathBuf)> = Vec::new();
+            if let Some(root_rel) = meta.exports.get(".") {
+                if let Some((k, _)) = meta.exports.get_key_value(".") {
+                    ordered_subpaths.push((k, root_rel));
+                }
+            }
+            for (sub, rel) in &meta.exports {
+                if sub != "." {
+                    ordered_subpaths.push((sub, rel));
+                }
+            }
+
+            let dep_cfg = load_optional_dep_config(dep_root);
+            for (subpath, rel_file) in ordered_subpaths {
+                let target_file = dep_root.join(rel_file);
+                let canon = target_file
+                    .canonicalize()
+                    .unwrap_or_else(|_| target_file.clone());
+                if !canon.is_file() {
+                    continue;
+                }
+                let spec = if subpath == "." {
+                    dep_key.clone()
+                } else {
+                    format!("{dep_key}/{subpath}")
+                };
+
+                // Reuse already-loaded exports if available, else resolve that export module.
+                let exports_list: Vec<(String, DefKind)> =
+                    if let Some(exports) = self.project.exports_env.get(&canon) {
+                        exports
+                            .iter()
+                            .filter_map(|(name, res)| {
+                                let k = self
+                                    .project
+                                    .modules
+                                    .get(&res.module_path)?
+                                    .get_def(&res.fn_name)?
+                                    .kind;
+                                Some((name.clone(), k))
+                            })
+                            .collect()
+                    } else {
+                        let (tmp, _) = resolve_project_with_config(
+                            &[canon.clone()],
+                            self.project.schema.clone(),
+                            dep_cfg.as_ref(),
+                            &HashMap::new(),
+                        );
+                        tmp.exports_env
+                            .get(&canon)
+                            .map(|exports| {
+                                exports
+                                    .iter()
+                                    .filter_map(|(name, res)| {
+                                        let k = tmp
+                                            .modules
+                                            .get(&res.module_path)?
+                                            .get_def(&res.fn_name)?
+                                            .kind;
+                                        Some((name.clone(), k))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+
+                for (export_name, kind) in exports_list {
+                    if kind != want_kind {
+                        continue;
+                    }
+                    if !lower_prefix.is_empty()
+                        && !export_name.to_ascii_lowercase().starts_with(&lower_prefix)
+                    {
+                        continue;
+                    }
+                    if seen_names.insert(export_name.clone()) {
+                        results.push((
+                            export_name,
+                            spec.clone(),
+                            format!("export {}", kind.as_str()),
+                        ));
+                    }
+                }
+            }
+        }
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        results
     }
 
     fn symbol_at(&self, canonical: &Path, offset: TextSize) -> Option<SymbolKind> {
@@ -1829,17 +2123,17 @@ fn top_level_keyword_completions(prefix: &str) -> Vec<CompletionEntry> {
                 let spec = &rest[1..1 + close_idx];
                 let after = rest[1 + close_idx + 1..].trim_start();
                 if !after.contains(char::is_whitespace) {
-                    let mut out = vec![CompletionEntry {
-                        label: "import".to_string(),
-                        detail: "import exported functions from module".to_string(),
-                        kind: CompletionKind::Keyword,
-                    }];
+                    let mut out = vec![CompletionEntry::new(
+                        "import",
+                        "import exported functions from module",
+                        CompletionKind::Keyword,
+                    )];
                     if matches!(parse_import_specifier(spec), ImportSpecifier::Relative(_)) {
-                        out.push(CompletionEntry {
-                            label: "export".to_string(),
-                            detail: "re-export functions from relative module".to_string(),
-                            kind: CompletionKind::Keyword,
-                        });
+                        out.push(CompletionEntry::new(
+                            "export",
+                            "re-export functions from relative module",
+                            CompletionKind::Keyword,
+                        ));
                     }
                     return out;
                 }
@@ -1857,16 +2151,8 @@ fn top_level_keyword_completions(prefix: &str) -> Vec<CompletionEntry> {
 
     if prev_word == "export" {
         return vec![
-            CompletionEntry {
-                label: "fn".to_string(),
-                detail: "exported reusable SQL table function".to_string(),
-                kind: CompletionKind::Keyword,
-            },
-            CompletionEntry {
-                label: "expr".to_string(),
-                detail: "exported reusable SQL scalar/window expression".to_string(),
-                kind: CompletionKind::Keyword,
-            },
+            CompletionEntry::new("fn", "exported reusable SQL table function", CompletionKind::Keyword),
+            CompletionEntry::new("expr", "exported reusable SQL scalar/window expression", CompletionKind::Keyword),
         ];
     }
 
@@ -1879,14 +2165,11 @@ fn top_level_keyword_completions(prefix: &str) -> Vec<CompletionEntry> {
         ("expr", "private reusable SQL scalar/window expression"),
         ("query", "read-only entry point for build and codegen"),
         ("mut", "data-modifying entry point for build and codegen"),
+        ("requires table", "declare a required table contract"),
     ];
     keywords
         .into_iter()
-        .map(|(label, detail)| CompletionEntry {
-            label: label.to_string(),
-            detail: detail.to_string(),
-            kind: CompletionKind::Keyword,
-        })
+        .map(|(label, detail)| CompletionEntry::new(label, detail, CompletionKind::Keyword))
         .collect()
 }
 
@@ -1925,12 +2208,66 @@ fn sql_body_keyword_completions() -> Vec<CompletionEntry> {
     ];
     keywords
         .into_iter()
-        .map(|kw| CompletionEntry {
-            label: kw.to_string(),
-            detail: "keyword".to_string(),
-            kind: CompletionKind::Keyword,
-        })
+        .map(|kw| CompletionEntry::new(kw, "keyword", CompletionKind::Keyword))
         .collect()
+}
+
+fn ident_prefix_before(prefix: &str) -> &str {
+    let start = prefix
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    &prefix[start..]
+}
+
+fn format_extern_completion_detail(decls: &[&crate::dialect::ExternDecl]) -> String {
+    match decls {
+        [] => "extern".to_string(),
+        [one] => one.format_signature(),
+        many => format!(
+            "{} (+{} overloads)",
+            many[0].format_signature(),
+            many.len() - 1
+        ),
+    }
+}
+
+fn import_insert_edit(source: &str, spec: &str, item: &str) -> TextEditInfo {
+    // Insert right after the last top-level `from ... import/export ...;` statement,
+    // or at offset 0 if there are no imports yet.
+    let parsed = parse_sqlm(source);
+    let insert_offset = parsed
+        .syntax
+        .children()
+        .filter(|n| n.kind() == SyntaxKind::IMPORT_STMT)
+        .last()
+        .map(|n| {
+            let end = usize::from(n.text_range().end());
+            if source.as_bytes().get(end) == Some(&b'\n') {
+                end + 1
+            } else {
+                end
+            }
+        })
+        .unwrap_or(0);
+    let needs_leading_nl = insert_offset > 0
+        && source.as_bytes().get(insert_offset - 1) != Some(&b'\n');
+    let prefix_nl = if needs_leading_nl { "\n" } else { "" };
+    let new_text = format!("{prefix_nl}from '{spec}' import {item};\n");
+    let pos = TextSize::from(insert_offset as u32);
+    TextEditInfo {
+        range: TextRange::new(pos, pos),
+        new_text,
+    }
+}
+
+fn load_optional_dep_config(dep_root: &Path) -> Option<crate::config::ProjectConfig> {
+    let manifest = dep_root.join("sqlm.toml");
+    if manifest.is_file() {
+        crate::config::load_config(&manifest).ok()
+    } else {
+        None
+    }
 }
 
 /// Scan forward to `prefix` to find the innermost unclosed `fn_name(` call and

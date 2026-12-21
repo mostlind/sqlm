@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 
 use rowan::TextRange;
 
@@ -13,6 +14,21 @@ use crate::pg_snapshots::{
     ParsedPgSnapshot, default_bundled_pg, parse_major_version, select_bundled_pg,
 };
 use crate::schema::{ColumnSchema, Schema, TableSchema};
+
+/// Process-wide cache of parsed `.sqlm` modules from immutable git-locked packages
+/// (under `~/.cache/sqlm/packages/<commit>/`). Bundled `pg` snapshots are cached
+/// separately in `pg_snapshots.rs`.
+fn immutable_module_cache() -> &'static RwLock<HashMap<PathBuf, Module>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, Module>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn immutable_module_cache_len() -> usize {
+    immutable_module_cache()
+        .read()
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
 
 pub fn is_postgres_srf(name: &str) -> bool {
     Dialect::builtin_pg().is_srf_builtin(name)
@@ -232,6 +248,115 @@ impl ResolvedProject {
             }
         }
         None
+    }
+
+    /// Iterate over safe dialect built-ins matching a case-insensitive prefix for `module_path`.
+    pub fn matching_global_dialect_externs<'a>(
+        &'a self,
+        module_path: &Path,
+        prefix: &str,
+    ) -> Vec<(&'a str, Vec<&'a ExternDecl>)> {
+        let lower_prefix = prefix.to_ascii_lowercase();
+        let pkg = self.package_for(module_path).or_else(|| self.packages.first());
+        let mut out: Vec<(&'a str, Vec<&'a ExternDecl>)> = Vec::new();
+
+        if let Some(pkg) = pkg {
+            if let Some(ref safe_path) = pkg.active_pg_safe_path {
+                if let Some(exports) = self.extern_exports_env.get(safe_path) {
+                    for (name, resolved) in exports {
+                        if !name.starts_with(&lower_prefix) {
+                            continue;
+                        }
+                        if let Some(m) = self.modules.get(&resolved.module_path) {
+                            let decls: Vec<&ExternDecl> = m
+                                .externs
+                                .iter()
+                                .filter(|e| e.name == resolved.extern_name)
+                                .collect();
+                            if !decls.is_empty() {
+                                out.push((name.as_str(), decls));
+                            }
+                        }
+                    }
+                }
+                out.sort_by_key(|(n, _)| *n);
+                return out;
+            }
+            if let Some(snap) = pkg.bundled_pg {
+                for (name, decls) in &snap.safe_by_name {
+                    if name.starts_with(&lower_prefix) {
+                        out.push((name.as_str(), decls.iter().collect()));
+                    }
+                }
+                out.sort_by_key(|(n, _)| *n);
+                return out;
+            }
+        }
+        if let Some(snap) = self.bundled_pg {
+            for (name, decls) in &snap.safe_by_name {
+                if name.starts_with(&lower_prefix) {
+                    out.push((name.as_str(), decls.iter().collect()));
+                }
+            }
+            out.sort_by_key(|(n, _)| *n);
+        }
+        out
+    }
+
+    /// Iterate over `pg/unsafe` built-ins matching a case-insensitive prefix for `module_path`.
+    pub fn matching_unsafe_dialect_externs<'a>(
+        &'a self,
+        module_path: &Path,
+        prefix: &str,
+    ) -> Vec<(&'a str, Vec<&'a ExternDecl>)> {
+        let lower_prefix = prefix.to_ascii_lowercase();
+        let pkg = self.package_for(module_path).or_else(|| self.packages.first());
+        let mut out: Vec<(&'a str, Vec<&'a ExternDecl>)> = Vec::new();
+
+        if let Some(pkg) = pkg {
+            if let Some(ref unsafe_path) = pkg.active_pg_unsafe_path {
+                if let Some(exports) = self.extern_exports_env.get(unsafe_path) {
+                    for (name, resolved) in exports {
+                        if !name.starts_with(&lower_prefix) {
+                            continue;
+                        }
+                        if let Some(m) = self.modules.get(&resolved.module_path) {
+                            let decls: Vec<&ExternDecl> = m
+                                .externs
+                                .iter()
+                                .filter(|e| e.name == resolved.extern_name)
+                                .collect();
+                            if !decls.is_empty() {
+                                out.push((name.as_str(), decls));
+                            }
+                        }
+                    }
+                }
+                out.sort_by_key(|(n, _)| *n);
+                return out;
+            }
+            if pkg.active_pg_safe_path.is_some() {
+                return out;
+            }
+            if let Some(snap) = pkg.bundled_pg {
+                for (name, decls) in &snap.unsafe_by_name {
+                    if name.starts_with(&lower_prefix) {
+                        out.push((name.as_str(), decls.iter().collect()));
+                    }
+                }
+                out.sort_by_key(|(n, _)| *n);
+                return out;
+            }
+        }
+        if let Some(snap) = self.bundled_pg {
+            for (name, decls) in &snap.unsafe_by_name {
+                if name.starts_with(&lower_prefix) {
+                    out.push((name.as_str(), decls.iter().collect()));
+                }
+            }
+            out.sort_by_key(|(n, _)| *n);
+        }
+        out
     }
 
     /// True if `name` is declared in `pg/unsafe` for `module_path`'s active `pg` package.
@@ -1305,33 +1430,61 @@ impl<'a> Loader<'a> {
             return;
         }
 
-        let source = if let Some(s) = self.overrides.get(&canonical) {
-            s.clone()
+        let is_immutable_git = !self.overrides.contains_key(&canonical)
+            && self
+                .git_package_roots
+                .iter()
+                .any(|root| canonical.starts_with(root));
+
+        let cached_mod = if is_immutable_git {
+            immutable_module_cache()
+                .read()
+                .ok()
+                .and_then(|map| map.get(&canonical).cloned())
         } else {
-            match std::fs::read_to_string(&canonical) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            format!("Failed to read '{}': {e}", canonical.display()),
-                            TextRange::default(),
-                        )
-                        .with_path(canonical),
-                    );
-                    return;
-                }
-            }
+            None
         };
 
-        let parsed = parse_sqlm(&source);
-        for diag in parsed.errors {
-            self.diagnostics.push(diag.with_path(canonical.clone()));
-        }
+        let module = if let Some(m) = cached_mod {
+            m
+        } else {
+            let source = if let Some(s) = self.overrides.get(&canonical) {
+                s.clone()
+            } else {
+                match std::fs::read_to_string(&canonical) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!("Failed to read '{}': {e}", canonical.display()),
+                                TextRange::default(),
+                            )
+                            .with_path(canonical),
+                        );
+                        return;
+                    }
+                }
+            };
 
-        let (module, lower_errors) = lower_module(&parsed.syntax, canonical.clone(), source);
-        for diag in lower_errors {
-            self.diagnostics.push(diag.with_path(canonical.clone()));
-        }
+            let parsed = parse_sqlm(&source);
+            let had_parse_errors = !parsed.errors.is_empty();
+            for diag in parsed.errors {
+                self.diagnostics.push(diag.with_path(canonical.clone()));
+            }
+
+            let (module, lower_errors) = lower_module(&parsed.syntax, canonical.clone(), source);
+            let had_lower_errors = !lower_errors.is_empty();
+            for diag in lower_errors {
+                self.diagnostics.push(diag.with_path(canonical.clone()));
+            }
+
+            if is_immutable_git && !had_parse_errors && !had_lower_errors {
+                if let Ok(mut map) = immutable_module_cache().write() {
+                    map.insert(canonical.clone(), module.clone());
+                }
+            }
+            module
+        };
 
         let is_dep = self.packages[pkg_id.0].is_dependency;
         let pkg_name = self.packages[pkg_id.0].name.clone();

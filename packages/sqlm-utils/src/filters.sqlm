@@ -1,0 +1,5 @@
+-- Filter out soft-deleted rows where `deleted_at` is not null.
+export fn exclude_soft_deleted($t table { deleted_at timestamptz?, .. }) as (
+  from $t
+  where deleted_at is null
+);

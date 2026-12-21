@@ -1,0 +1,5 @@
+-- Generate a contiguous daily calendar spine from `$start` through `$end` (inclusive).
+export fn date_spine($start date, $end date) as (
+  from generate_series($start::timestamptz, $end::timestamptz, interval '1 day') gs
+  select gs.generate_series::date as day
+);

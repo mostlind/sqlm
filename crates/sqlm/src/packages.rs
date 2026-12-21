@@ -894,6 +894,497 @@ pub fn sync_project_with_cache(
 }
 
 // =============================================================================
+// Manifest editing and CLI package operations (add / remove / update)
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct AddDepResult {
+    pub name: String,
+    pub version: String,
+    pub spec_summary: String,
+    pub unsafe_imports: Vec<PathBuf>,
+    pub sync: SyncResult,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateDepResult {
+    pub name: String,
+    pub old_tag: String,
+    pub new_tag: String,
+    pub version: String,
+    pub unsafe_imports: Vec<PathBuf>,
+    pub sync: SyncResult,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoveDepResult {
+    pub name: String,
+    pub sync: SyncResult,
+}
+
+fn format_toml_key(key: &str) -> String {
+    if key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        key.to_string()
+    } else {
+        format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+fn toml_quote_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn line_dep_key(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+        return None;
+    }
+    let (lhs, _) = trimmed.split_once('=')?;
+    let lhs = lhs.trim();
+    if lhs.len() >= 2 && lhs.starts_with('"') && lhs.ends_with('"') {
+        Some(lhs[1..lhs.len() - 1].to_string())
+    } else if lhs.len() >= 2 && lhs.starts_with('\'') && lhs.ends_with('\'') {
+        Some(lhs[1..lhs.len() - 1].to_string())
+    } else {
+        Some(lhs.to_string())
+    }
+}
+
+/// Insert or replace `<dep_key> = <value_toml>` under `[dependencies]` in `sqlm.toml`,
+/// preserving surrounding formatting and comments.
+pub fn upsert_manifest_dependency(
+    manifest_path: &Path,
+    dep_key: &str,
+    value_toml: &str,
+) -> Result<(), String> {
+    let content = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("Failed to read '{}': {e}", manifest_path.display()))?;
+    let entry_line = format!("{} = {value_toml}", format_toml_key(dep_key));
+
+    let lines: Vec<&str> = content.lines().collect();
+    let mut deps_header_idx: Option<usize> = None;
+    let mut deps_end_idx: usize = lines.len();
+    let mut existing_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed == "[dependencies]" {
+            deps_header_idx = Some(idx);
+            continue;
+        }
+        if deps_header_idx.is_some() {
+            if trimmed.starts_with('[') {
+                deps_end_idx = idx;
+                break;
+            }
+            if line_dep_key(line).as_deref() == Some(dep_key) {
+                existing_idx = Some(idx);
+            }
+        }
+    }
+
+    let mut out_lines: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
+    if let Some(ei) = existing_idx {
+        out_lines[ei] = entry_line;
+    } else if let Some(hi) = deps_header_idx {
+        // Insert before trailing blank lines at the end of `[dependencies]`
+        let mut insert_at = deps_end_idx;
+        while insert_at > hi + 1 && out_lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        out_lines.insert(insert_at, entry_line);
+    } else {
+        if !out_lines.is_empty() && !out_lines.last().unwrap().trim().is_empty() {
+            out_lines.push(String::new());
+        }
+        out_lines.push("[dependencies]".to_string());
+        out_lines.push(entry_line);
+    }
+
+    let mut rendered = out_lines.join("\n");
+    rendered.push('\n');
+    std::fs::write(manifest_path, rendered)
+        .map_err(|e| format!("Failed to write '{}': {e}", manifest_path.display()))
+}
+
+/// Remove `<dep_key>` from `[dependencies]` in `sqlm.toml`. Returns `Ok(true)` if removed.
+pub fn remove_manifest_dependency(manifest_path: &Path, dep_key: &str) -> Result<bool, String> {
+    let content = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("Failed to read '{}': {e}", manifest_path.display()))?;
+
+    let mut in_deps = false;
+    let mut removed = false;
+    let mut out_lines: Vec<&str> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[dependencies]" {
+            in_deps = true;
+            out_lines.push(line);
+            continue;
+        }
+        if in_deps && trimmed.starts_with('[') {
+            in_deps = false;
+        }
+        if in_deps && line_dep_key(line).as_deref() == Some(dep_key) {
+            removed = true;
+            continue;
+        }
+        out_lines.push(line);
+    }
+
+    if removed {
+        let mut rendered = out_lines.join("\n");
+        rendered.push('\n');
+        std::fs::write(manifest_path, rendered)
+            .map_err(|e| format!("Failed to write '{}': {e}", manifest_path.display()))?;
+    }
+    Ok(removed)
+}
+
+/// Scan `.sqlm` files inside a package directory for explicit `from 'pg/unsafe' import ...` statements.
+pub fn detect_unsafe_imports_in_package(pkg_dir: &Path) -> Vec<PathBuf> {
+    let mut hits = Vec::new();
+    fn walk(dir: &Path, hits: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if matches!(name, ".git" | "target" | "node_modules") {
+                    continue;
+                }
+                walk(&p, hits);
+            } else if p.extension().is_some_and(|e| e == "sqlm") {
+                if let Ok(src) = std::fs::read_to_string(&p) {
+                    let parsed = crate::parser::parse_sqlm(&src);
+                    let (module, _) = crate::ast::lower_module(&parsed.syntax, p.clone(), src);
+                    if module.imports.iter().any(|imp| imp.source == "pg/unsafe") {
+                        hits.push(p);
+                    }
+                }
+            }
+        }
+    }
+    walk(pkg_dir, &mut hits);
+    hits
+}
+
+/// Add a git dependency (`sqlm add <git-url> --tag <tag>`) to `sqlm.toml`, fetch it,
+/// validate it, and update `sqlm.lock`.
+pub fn add_git_dependency_with_cache(
+    manifest_path: &Path,
+    git_url: &str,
+    tag: &str,
+    cache_root: &Path,
+) -> Result<(AddDepResult, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let manifest_canon = manifest_path
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_path.to_path_buf());
+    let original_toml = std::fs::read_to_string(&manifest_canon).map_err(|e| {
+        vec![Diagnostic::error(
+            format!("Failed to read '{}': {e}", manifest_canon.display()),
+            TextRange::default(),
+        )]
+    })?;
+
+    let commit = resolve_tag_commit(git_url, tag).map_err(|msg| {
+        vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+    })?;
+    let pkg_dir = fetch_commit_to_cache(git_url, Some(tag), &commit, cache_root).map_err(|msg| {
+        vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+    })?;
+
+    let dep_manifest = pkg_dir.join("sqlm.toml");
+    let dep_cfg = load_config(&dep_manifest).map_err(|msg| {
+        vec![Diagnostic::error(
+            format!("Not a package: failed to read sqlm.toml in '{git_url}' @ '{tag}': {msg}"),
+            TextRange::default(),
+        )]
+    })?;
+    let meta = dep_cfg.package.ok_or_else(|| {
+        vec![Diagnostic::error(
+            format!("Not a package: '{git_url}' @ '{tag}' has no [package] section in sqlm.toml"),
+            TextRange::default(),
+        )]
+    })?;
+
+    let value_toml = format!(
+        "{{ git = {}, tag = {} }}",
+        toml_quote_str(git_url),
+        toml_quote_str(tag)
+    );
+    upsert_manifest_dependency(&manifest_canon, &meta.name, &value_toml).map_err(|msg| {
+        vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+    })?;
+
+    let new_cfg = match load_config(&manifest_canon) {
+        Ok(c) => c,
+        Err(msg) => {
+            let _ = std::fs::write(&manifest_canon, &original_toml);
+            return Err(vec![
+                Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon),
+            ]);
+        }
+    };
+
+    let (sync, diags) = sync_project_with_cache(&new_cfg, FetchPolicy::AutoFetch, cache_root);
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        let _ = std::fs::write(&manifest_canon, &original_toml);
+        return Err(diags);
+    }
+
+    let unsafe_imports = detect_unsafe_imports_in_package(&pkg_dir);
+    Ok((
+        AddDepResult {
+            name: meta.name,
+            version: meta.version,
+            spec_summary: format!("{git_url} @ {tag}"),
+            unsafe_imports,
+            sync,
+        },
+        diags,
+    ))
+}
+
+/// Add a local path dependency (`sqlm add --path <dir>`) to `sqlm.toml` and sync.
+pub fn add_path_dependency_with_cache(
+    manifest_path: &Path,
+    rel_or_abs_path: &str,
+    cache_root: &Path,
+) -> Result<(AddDepResult, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let manifest_canon = manifest_path
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_path.to_path_buf());
+    let root_dir = manifest_canon
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let original_toml = std::fs::read_to_string(&manifest_canon).map_err(|e| {
+        vec![Diagnostic::error(
+            format!("Failed to read '{}': {e}", manifest_canon.display()),
+            TextRange::default(),
+        )]
+    })?;
+
+    let raw_dir = Path::new(rel_or_abs_path);
+    let abs_dir = if raw_dir.is_absolute() {
+        raw_dir.to_path_buf()
+    } else {
+        root_dir.join(raw_dir)
+    };
+    let canon_dir = abs_dir.canonicalize().map_err(|_| {
+        vec![Diagnostic::error(
+            format!("Path dependency not found at '{rel_or_abs_path}'"),
+            TextRange::default(),
+        )]
+    })?;
+    let dep_cfg = load_config(&canon_dir.join("sqlm.toml")).map_err(|msg| {
+        vec![Diagnostic::error(
+            format!("Not a package at '{rel_or_abs_path}': {msg}"),
+            TextRange::default(),
+        )]
+    })?;
+    let meta = dep_cfg.package.ok_or_else(|| {
+        vec![Diagnostic::error(
+            format!("Not a package: '{rel_or_abs_path}' has no [package] section in sqlm.toml"),
+            TextRange::default(),
+        )]
+    })?;
+
+    let value_toml = format!("{{ path = {} }}", toml_quote_str(rel_or_abs_path));
+    upsert_manifest_dependency(&manifest_canon, &meta.name, &value_toml).map_err(|msg| {
+        vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+    })?;
+
+    let new_cfg = match load_config(&manifest_canon) {
+        Ok(c) => c,
+        Err(msg) => {
+            let _ = std::fs::write(&manifest_canon, &original_toml);
+            return Err(vec![
+                Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon),
+            ]);
+        }
+    };
+
+    let (sync, diags) = sync_project_with_cache(&new_cfg, FetchPolicy::AutoFetch, cache_root);
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        let _ = std::fs::write(&manifest_canon, &original_toml);
+        return Err(diags);
+    }
+
+    let unsafe_imports = detect_unsafe_imports_in_package(&canon_dir);
+    Ok((
+        AddDepResult {
+            name: meta.name,
+            version: meta.version,
+            spec_summary: format!("path {rel_or_abs_path}"),
+            unsafe_imports,
+            sync,
+        },
+        diags,
+    ))
+}
+
+/// Remove a dependency (`sqlm remove <name>`) from `sqlm.toml` and prune unused entries from `sqlm.lock`.
+pub fn remove_dependency_with_cache(
+    manifest_path: &Path,
+    dep_name: &str,
+    cache_root: &Path,
+) -> Result<(RemoveDepResult, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let manifest_canon = manifest_path
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_path.to_path_buf());
+    let original_toml = std::fs::read_to_string(&manifest_canon).map_err(|e| {
+        vec![Diagnostic::error(
+            format!("Failed to read '{}': {e}", manifest_canon.display()),
+            TextRange::default(),
+        )]
+    })?;
+
+    let removed = remove_manifest_dependency(&manifest_canon, dep_name).map_err(|msg| {
+        vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+    })?;
+    if !removed {
+        return Err(vec![
+            Diagnostic::error(
+                format!("Dependency '{dep_name}' is not listed in [dependencies]"),
+                TextRange::default(),
+            )
+            .with_path(manifest_canon),
+        ]);
+    }
+
+    let new_cfg = match load_config(&manifest_canon) {
+        Ok(c) => c,
+        Err(msg) => {
+            let _ = std::fs::write(&manifest_canon, &original_toml);
+            return Err(vec![
+                Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon),
+            ]);
+        }
+    };
+
+    let (sync, diags) = sync_project_with_cache(&new_cfg, FetchPolicy::AutoFetch, cache_root);
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        let _ = std::fs::write(&manifest_canon, &original_toml);
+        return Err(diags);
+    }
+
+    Ok((
+        RemoveDepResult {
+            name: dep_name.to_string(),
+            sync,
+        },
+        diags,
+    ))
+}
+
+/// Update one git dependency's tag (`sqlm update <name> --tag <tag>`) and relock `sqlm.lock`.
+pub fn update_dependency_with_cache(
+    manifest_path: &Path,
+    dep_name: &str,
+    new_tag: &str,
+    cache_root: &Path,
+) -> Result<(UpdateDepResult, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let manifest_canon = manifest_path
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_path.to_path_buf());
+    let original_toml = std::fs::read_to_string(&manifest_canon).map_err(|e| {
+        vec![Diagnostic::error(
+            format!("Failed to read '{}': {e}", manifest_canon.display()),
+            TextRange::default(),
+        )]
+    })?;
+    let cfg = load_config(&manifest_canon).map_err(|msg| {
+        vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+    })?;
+
+    let (git_url, old_tag) = match cfg.dependencies.get(dep_name) {
+        Some(DependencySpec::Git { git, tag }) => (git.clone(), tag.clone()),
+        Some(DependencySpec::Path { .. }) => {
+            return Err(vec![
+                Diagnostic::error(
+                    format!("Dependency '{dep_name}' is a local path dependency, not a git dependency"),
+                    TextRange::default(),
+                )
+                .with_path(manifest_canon),
+            ]);
+        }
+        None => {
+            return Err(vec![
+                Diagnostic::error(
+                    format!("Dependency '{dep_name}' is not listed in [dependencies]"),
+                    TextRange::default(),
+                )
+                .with_path(manifest_canon),
+            ]);
+        }
+    };
+
+    let value_toml = format!(
+        "{{ git = {}, tag = {} }}",
+        toml_quote_str(&git_url),
+        toml_quote_str(new_tag)
+    );
+    upsert_manifest_dependency(&manifest_canon, dep_name, &value_toml).map_err(|msg| {
+        vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+    })?;
+
+    let new_cfg = match load_config(&manifest_canon) {
+        Ok(c) => c,
+        Err(msg) => {
+            let _ = std::fs::write(&manifest_canon, &original_toml);
+            return Err(vec![
+                Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon),
+            ]);
+        }
+    };
+
+    let (sync, diags) = sync_project_with_cache(&new_cfg, FetchPolicy::AutoFetch, cache_root);
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        let _ = std::fs::write(&manifest_canon, &original_toml);
+        return Err(diags);
+    }
+
+    let root_canon = new_cfg
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| new_cfg.root.clone());
+    let pkg_dir = sync
+        .git_dep_dirs
+        .get(&(root_canon, dep_name.to_string()))
+        .cloned();
+    let version = sync
+        .packages
+        .iter()
+        .find(|p| p.name == dep_name && p.tag.as_deref() == Some(new_tag))
+        .map(|p| p.version.clone())
+        .unwrap_or_else(|| "unknown".to_string());
+    let unsafe_imports = pkg_dir
+        .as_deref()
+        .map(detect_unsafe_imports_in_package)
+        .unwrap_or_default();
+
+    Ok((
+        UpdateDepResult {
+            name: dep_name.to_string(),
+            old_tag,
+            new_tag: new_tag.to_string(),
+            version,
+            unsafe_imports,
+            sync,
+        },
+        diags,
+    ))
+}
+
+// =============================================================================
 // Minimal zero-dependency FIPS 180-4 SHA-256
 // =============================================================================
 

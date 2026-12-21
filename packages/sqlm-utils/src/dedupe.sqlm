@@ -1,0 +1,13 @@
+-- Keep only the most recently updated row per `id`.
+export fn latest_per_key($t table { id text, updated_at timestamptz, .. }) as (
+  from $t
+  select distinct on (id) *
+  order by id, updated_at desc
+);
+
+-- Deduplicate rows by `id`, keeping the earliest row by `created_at`.
+export fn dedupe($t table { id text, created_at timestamptz, .. }) as (
+  from $t
+  select distinct on (id) *
+  order by id, created_at asc
+);

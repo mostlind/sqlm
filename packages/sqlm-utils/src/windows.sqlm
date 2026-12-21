@@ -1,0 +1,4 @@
+-- Rolling range average of `$val` over the trailing `$window` ordered by `$ts`.
+export expr rolling_avg($val double precision, $ts timestamp, $window interval) as (
+  avg($val) over (order by $ts range between $window preceding and current row)
+);

@@ -39,9 +39,12 @@ pub use dialect::{
 };
 pub use init::{InitOptions, detect_defaults, render_sqlm_toml};
 pub use packages::{
-    FetchPolicy, LOCKFILE_VERSION, LockPackage, Lockfile, SyncResult, compute_content_hash,
-    load_lockfile, packages_cache_dir, parse_lockfile, render_lockfile, sync_project,
-    sync_project_with_cache, write_lockfile,
+    AddDepResult, FetchPolicy, LOCKFILE_VERSION, LockPackage, Lockfile, RemoveDepResult,
+    SyncResult, UpdateDepResult, add_git_dependency_with_cache, add_path_dependency_with_cache,
+    compute_content_hash, detect_unsafe_imports_in_package, load_lockfile, packages_cache_dir,
+    parse_lockfile, remove_dependency_with_cache, remove_manifest_dependency, render_lockfile,
+    sync_project, sync_project_with_cache, update_dependency_with_cache,
+    upsert_manifest_dependency, write_lockfile,
 };
 pub use parser::{ParseResult, parse_schema_sql, parse_sqlm};
 pub use pg_snapshots::{
@@ -50,8 +53,9 @@ pub use pg_snapshots::{
 };
 pub use resolver::{
     ImportSpecifier, PackageId, PackageInfo, ResolvedExternSet, ResolvedFn, ResolvedProject,
-    TableLookup, fold_table_name, parse_import_specifier, resolve_project,
-    resolve_project_with_config, resolve_project_with_options, resolve_project_with_overrides,
+    TableLookup, fold_table_name, immutable_module_cache_len, parse_import_specifier,
+    resolve_project, resolve_project_with_config, resolve_project_with_options,
+    resolve_project_with_overrides,
 };
 pub use schema::{ColumnSchema, Schema, TableSchema, load_schema, parse_schema};
 pub use types::{ColumnType, RowType, Signature, TypeChecker, ValueType, normalize_pg_type};

@@ -5,9 +5,11 @@ use std::process::ExitCode;
 use sqlm::term::Style;
 use sqlm::{
     CodegenOptions, Compiler, Diagnostic, FetchPolicy, ProjectConfig, PullOptions, ResolvedProject,
-    Severity, TargetLang, TypeChecker, detect_defaults, find_config, generate, load_config,
-    load_schema, pull_schema, render_sqlm_toml, resolve_database_url, resolve_project_with_options,
-    sync_project,
+    Severity, TargetLang, TypeChecker, add_git_dependency_with_cache,
+    add_path_dependency_with_cache, detect_defaults, detect_unsafe_imports_in_package, find_config,
+    generate, load_config, load_schema, packages_cache_dir, pull_schema,
+    remove_dependency_with_cache, render_sqlm_toml, resolve_database_url,
+    resolve_project_with_options, sync_project, update_dependency_with_cache,
 };
 
 fn has_help_flag(args: &[String]) -> bool {
@@ -23,7 +25,11 @@ fn format_main_help(s: Style) -> String {
     let ver = env!("CARGO_PKG_VERSION");
     let commands = [
         ("init", "Initialize a new sqlm.toml project in the current directory"),
+        ("add", "Add a git or path dependency to sqlm.toml and lock it"),
+        ("remove", "Remove a dependency from sqlm.toml and prune sqlm.lock"),
+        ("update", "Update a git dependency to a new tag and relock"),
         ("sync", "Fetch and verify git dependencies against sqlm.lock"),
+        ("tree", "Display the dependency graph, versions, and required tables"),
         ("schema", "Manage database schema snapshots (pull from Postgres)"),
         ("check", "Type-check and validate .sqlm modules against your schema"),
         ("build", "Compile .sqlm queries and mutations into plain Postgres SQL"),
@@ -183,6 +189,53 @@ fn format_cmd_help(cmd: &str, sub: Option<&str>, s: Style) -> Option<String> {
             "sqlm lsp",
             &[("-h, --help", "Print help")],
             &["sqlm lsp"],
+        ),
+        ("add", _) => (
+            "sqlm add",
+            "Add a git or local path dependency to sqlm.toml, fetch it, and update sqlm.lock.",
+            "sqlm add <git-url> --tag <tag> | sqlm add --path <dir>",
+            &[
+                ("--tag <tag>", "Git tag to pin for <git-url>"),
+                ("--path <dir>", "Add a local path dependency instead of a git repository"),
+                ("-c, --config <sqlm.toml>", "Path to sqlm.toml (auto-discovered by default)"),
+                ("-h, --help", "Print help"),
+            ],
+            &[
+                "sqlm add https://github.com/mostlind/sqlm-utils --tag v0.1.0",
+                "sqlm add --path ../sqlm-stripe",
+            ],
+        ),
+        ("remove", _) => (
+            "sqlm remove",
+            "Remove a dependency from sqlm.toml and prune unused entries from sqlm.lock.",
+            "sqlm remove <name> [options]",
+            &[
+                ("-c, --config <sqlm.toml>", "Path to sqlm.toml (auto-discovered by default)"),
+                ("-h, --help", "Print help"),
+            ],
+            &["sqlm remove sqlm-utils"],
+        ),
+        ("update", _) => (
+            "sqlm update",
+            "Change one git dependency's tag in sqlm.toml and relock sqlm.lock.",
+            "sqlm update <name> --tag <tag> [options]",
+            &[
+                ("--tag <tag>", "New git tag to pin"),
+                ("-c, --config <sqlm.toml>", "Path to sqlm.toml (auto-discovered by default)"),
+                ("-h, --help", "Print help"),
+            ],
+            &["sqlm update sqlm-utils --tag v0.2.0"],
+        ),
+        ("tree", _) => (
+            "sqlm tree",
+            "Print the dependency graph with versions, target dialect, and required tables.",
+            "sqlm tree [options]",
+            &[
+                ("-c, --config <sqlm.toml>", "Path to sqlm.toml (auto-discovered by default)"),
+                ("-s, --schema <path>", "Path to schema.sql (overrides sqlm.toml)"),
+                ("-h, --help", "Print help"),
+            ],
+            &["sqlm tree"],
         ),
         ("sync", _) => (
             "sqlm sync",
@@ -380,6 +433,22 @@ fn run_sync(args: &[String]) -> ExitCode {
 
     let git_count = res.packages.iter().filter(|p| p.commit.is_some()).count();
     let s = Style::stdout();
+    for pkg_dir in &res.git_package_roots {
+        let unsafe_hits = detect_unsafe_imports_in_package(pkg_dir);
+        if !unsafe_hits.is_empty() {
+            let files: Vec<String> = unsafe_hits
+                .iter()
+                .filter_map(|p| p.strip_prefix(pkg_dir).ok())
+                .map(|p| p.display().to_string())
+                .collect();
+            eprintln!(
+                "{} package at {} imports 'pg/unsafe' in: {}",
+                Style::stderr().yellow("warning:"),
+                pkg_dir.display(),
+                files.join(", ")
+            );
+        }
+    }
     if res.lockfile_written {
         println!(
             "{} Synced {} git package(s) and updated {}",
@@ -395,6 +464,446 @@ fn run_sync(args: &[String]) -> ExitCode {
             s.dim("(sqlm.lock up to date)")
         );
     }
+    ExitCode::SUCCESS
+}
+
+fn find_manifest_path(config_flag: Option<&PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = config_flag {
+        if !p.is_file() {
+            return Err(format!("Config file '{}' not found", p.display()));
+        }
+        return Ok(p.clone());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("Failed to read cwd: {e}"))?;
+    find_config(&cwd).ok_or_else(|| "No sqlm.toml found in current or parent directories".to_string())
+}
+
+fn run_add(args: &[String]) -> ExitCode {
+    if has_help_flag(args) {
+        print_cmd_help("add", None, false);
+        return ExitCode::SUCCESS;
+    }
+
+    let mut config_flag: Option<PathBuf> = None;
+    let mut git_url: Option<String> = None;
+    let mut tag: Option<String> = None;
+    let mut path_dep: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprint_err("Missing value for --config");
+                    return ExitCode::FAILURE;
+                };
+                config_flag = Some(PathBuf::from(val));
+            }
+            "--tag" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprint_err("Missing value for --tag");
+                    return ExitCode::FAILURE;
+                };
+                tag = Some(val.clone());
+            }
+            "--path" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprint_err("Missing value for --path");
+                    return ExitCode::FAILURE;
+                };
+                path_dep = Some(val.clone());
+            }
+            other if other.starts_with('-') => {
+                eprint_err(&format!("Unknown flag '{other}'"));
+                eprintln!("Run `sqlm add --help` for usage.");
+                return ExitCode::FAILURE;
+            }
+            pos => {
+                if git_url.is_none() {
+                    git_url = Some(pos.to_string());
+                } else {
+                    eprint_err(&format!("Unexpected argument '{pos}'"));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let manifest = match find_manifest_path(config_flag.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprint_err(&msg);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let cache = packages_cache_dir();
+    let result = if let Some(p) = path_dep {
+        add_path_dependency_with_cache(&manifest, &p, &cache)
+    } else {
+        let Some(url) = git_url else {
+            eprint_err("Missing <git-url> (or pass --path <dir>)");
+            eprintln!("Run `sqlm add --help` for usage.");
+            return ExitCode::FAILURE;
+        };
+        let Some(t) = tag else {
+            eprint_err("Missing required --tag <tag>");
+            eprintln!("Run `sqlm add --help` for usage.");
+            return ExitCode::FAILURE;
+        };
+        add_git_dependency_with_cache(&manifest, &url, &t, &cache)
+    };
+
+    match result {
+        Ok((res, diags)) => {
+            if !diags.is_empty() {
+                print_diagnostics(&diags);
+            }
+            if !res.unsafe_imports.is_empty() {
+                eprintln!(
+                    "{} package '{}' imports 'pg/unsafe' ({} file(s))",
+                    Style::stderr().yellow("warning:"),
+                    res.name,
+                    res.unsafe_imports.len()
+                );
+            }
+            let s = Style::stdout();
+            println!(
+                "{} Added {} {} ({})",
+                s.bold_green("✓"),
+                s.bold(&res.name),
+                s.cyan(&res.version),
+                s.dim(&res.spec_summary)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(diags) => {
+            print_diagnostics(&diags);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_remove(args: &[String]) -> ExitCode {
+    if has_help_flag(args) {
+        print_cmd_help("remove", None, false);
+        return ExitCode::SUCCESS;
+    }
+
+    let mut config_flag: Option<PathBuf> = None;
+    let mut dep_name: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprint_err("Missing value for --config");
+                    return ExitCode::FAILURE;
+                };
+                config_flag = Some(PathBuf::from(val));
+            }
+            other if other.starts_with('-') => {
+                eprint_err(&format!("Unknown flag '{other}'"));
+                return ExitCode::FAILURE;
+            }
+            pos => {
+                if dep_name.is_none() {
+                    dep_name = Some(pos.to_string());
+                } else {
+                    eprint_err(&format!("Unexpected argument '{pos}'"));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(name) = dep_name else {
+        eprint_err("Missing dependency <name>");
+        eprintln!("Run `sqlm remove --help` for usage.");
+        return ExitCode::FAILURE;
+    };
+    let manifest = match find_manifest_path(config_flag.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprint_err(&msg);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match remove_dependency_with_cache(&manifest, &name, &packages_cache_dir()) {
+        Ok((res, diags)) => {
+            if !diags.is_empty() {
+                print_diagnostics(&diags);
+            }
+            let s = Style::stdout();
+            println!("{} Removed {}", s.bold_green("✓"), s.bold(&res.name));
+            ExitCode::SUCCESS
+        }
+        Err(diags) => {
+            print_diagnostics(&diags);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_update(args: &[String]) -> ExitCode {
+    if has_help_flag(args) {
+        print_cmd_help("update", None, false);
+        return ExitCode::SUCCESS;
+    }
+
+    let mut config_flag: Option<PathBuf> = None;
+    let mut dep_name: Option<String> = None;
+    let mut new_tag: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprint_err("Missing value for --config");
+                    return ExitCode::FAILURE;
+                };
+                config_flag = Some(PathBuf::from(val));
+            }
+            "--tag" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprint_err("Missing value for --tag");
+                    return ExitCode::FAILURE;
+                };
+                new_tag = Some(val.clone());
+            }
+            other if other.starts_with('-') => {
+                eprint_err(&format!("Unknown flag '{other}'"));
+                return ExitCode::FAILURE;
+            }
+            pos => {
+                if dep_name.is_none() {
+                    dep_name = Some(pos.to_string());
+                } else {
+                    eprint_err(&format!("Unexpected argument '{pos}'"));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(name) = dep_name else {
+        eprint_err("Missing dependency <name>");
+        eprintln!("Run `sqlm update --help` for usage.");
+        return ExitCode::FAILURE;
+    };
+    let Some(tag) = new_tag else {
+        eprint_err("Missing required --tag <tag>");
+        eprintln!("Run `sqlm update --help` for usage.");
+        return ExitCode::FAILURE;
+    };
+    let manifest = match find_manifest_path(config_flag.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprint_err(&msg);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match update_dependency_with_cache(&manifest, &name, &tag, &packages_cache_dir()) {
+        Ok((res, diags)) => {
+            if !diags.is_empty() {
+                print_diagnostics(&diags);
+            }
+            if !res.unsafe_imports.is_empty() {
+                eprintln!(
+                    "{} updated package '{}' imports 'pg/unsafe' ({} file(s))",
+                    Style::stderr().yellow("warning:"),
+                    res.name,
+                    res.unsafe_imports.len()
+                );
+            }
+            let s = Style::stdout();
+            println!(
+                "{} Updated {} ({} -> {}, version {})",
+                s.bold_green("✓"),
+                s.bold(&res.name),
+                s.dim(&res.old_tag),
+                s.cyan(&res.new_tag),
+                res.version
+            );
+            ExitCode::SUCCESS
+        }
+        Err(diags) => {
+            print_diagnostics(&diags);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_tree(args: &[String]) -> ExitCode {
+    if has_help_flag(args) {
+        print_cmd_help("tree", None, false);
+        return ExitCode::SUCCESS;
+    }
+
+    let mut config_flag: Option<PathBuf> = None;
+    let mut schema_flag: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprint_err("Missing value for --config");
+                    return ExitCode::FAILURE;
+                };
+                config_flag = Some(PathBuf::from(val));
+            }
+            "--schema" | "-s" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprint_err("Missing value for --schema");
+                    return ExitCode::FAILURE;
+                };
+                schema_flag = Some(PathBuf::from(val));
+            }
+            other => {
+                eprint_err(&format!("Unknown argument '{other}'"));
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let cfg = match load_optional_config(config_flag.as_ref()) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            eprint_err("No sqlm.toml found in current or parent directories");
+            return ExitCode::FAILURE;
+        }
+        Err(msg) => {
+            eprint_err(&msg);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let schema_path = schema_flag.unwrap_or_else(|| cfg.schema_path());
+    let schema = if schema_path.exists() {
+        match load_schema(&schema_path) {
+            Ok(s) => s,
+            Err(diags) => {
+                print_diagnostics(&diags);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        sqlm::Schema::default()
+    };
+
+    let (project, _diags) = resolve_project_with_options(
+        &[],
+        schema,
+        Some(&cfg),
+        &HashMap::new(),
+        FetchPolicy::AutoFetch,
+    );
+
+    let s = Style::stdout();
+    let root_pkg = &project.packages[0];
+    let root_label = match &root_pkg.meta {
+        Some(m) => format!("{} v{}", m.name, m.version),
+        None => cfg
+            .root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "<project>".to_string()),
+    };
+    let pg_label = match project.active_pg_major {
+        Some(m) => format!("{} {m}", cfg.dialect),
+        None => cfg.dialect.clone(),
+    };
+    println!("{} {}", s.bold(&root_label), s.dim(&format!("[{pg_label}]")));
+
+    fn print_pkg_children(
+        project: &ResolvedProject,
+        pkg_id: sqlm::PackageId,
+        prefix: &str,
+        s: Style,
+    ) {
+        let pkg = &project.packages[pkg_id.0];
+        let reqs: Vec<&String> = pkg.required_tables.keys().collect();
+        let deps: Vec<(&String, &sqlm::resolver::DepTarget)> = pkg.deps.iter().collect();
+        let total = reqs.len() + deps.len();
+        let mut idx = 0usize;
+
+        for req_name in reqs {
+            idx += 1;
+            let branch = if idx == total { "└── " } else { "├── " };
+            let binding = match project.resolved_bindings.get(&(pkg_id, req_name.clone())) {
+                Some(phys) if phys == req_name => format!("{} (matched)", s.green(phys)),
+                Some(phys) => format!("-> {}", s.cyan(phys)),
+                None if pkg.is_dependency => s.bold_red("(unbound)"),
+                None => s.dim("(unbound)"),
+            };
+            println!(
+                "{prefix}{branch}{} {} {}",
+                s.yellow("requires"),
+                req_name,
+                binding
+            );
+        }
+
+        for (dep_key, target) in deps {
+            idx += 1;
+            let is_last = idx == total;
+            let branch = if is_last { "└── " } else { "├── " };
+            let child_prefix = if is_last {
+                format!("{prefix}    ")
+            } else {
+                format!("{prefix}│   ")
+            };
+            match target {
+                sqlm::resolver::DepTarget::Package(child_id) => {
+                    let child = &project.packages[child_id.0];
+                    let ver = child
+                        .meta
+                        .as_ref()
+                        .map(|m| format!("v{}", m.version))
+                        .unwrap_or_default();
+                    println!(
+                        "{prefix}{branch}{} {}",
+                        s.bold_cyan(dep_key),
+                        s.dim(&ver)
+                    );
+                    print_pkg_children(project, *child_id, &child_prefix, s);
+                }
+                sqlm::resolver::DepTarget::NotCachedGit { git, tag } => {
+                    println!(
+                        "{prefix}{branch}{} {}",
+                        s.bold_cyan(dep_key),
+                        s.yellow(&format!("(not cached: {git} @ {tag})"))
+                    );
+                }
+                sqlm::resolver::DepTarget::Failed => {
+                    println!(
+                        "{prefix}{branch}{} {}",
+                        s.bold_cyan(dep_key),
+                        s.bold_red("(failed to load)")
+                    );
+                }
+            }
+        }
+    }
+
+    print_pkg_children(&project, sqlm::PackageId(0), "", s);
     ExitCode::SUCCESS
 }
 
@@ -1152,7 +1661,11 @@ fn main() -> ExitCode {
 
     match cmd {
         "init" => run_init(&args[1..]),
+        "add" => run_add(&args[1..]),
+        "remove" => run_remove(&args[1..]),
+        "update" => run_update(&args[1..]),
         "sync" => run_sync(&args[1..]),
+        "tree" => run_tree(&args[1..]),
         "schema" => run_schema(&args[1..]),
         "check" => run_check(&args[1..]),
         "build" => run_build(&args[1..]),
