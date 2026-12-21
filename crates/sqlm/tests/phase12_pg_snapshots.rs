@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sqlm::{
-    BUNDLED_PG_SNAPSHOTS, Compiler, Severity, TypeChecker, default_bundled_pg, load_config,
-    parse_schema, resolve_project_with_config, select_bundled_pg,
+    Compiler, Severity, TypeChecker, default_bundled_pg, load_config, parse_schema,
+    resolve_project_with_config, select_bundled_pg,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -30,18 +30,36 @@ fn write_file(path: &Path, contents: &str) {
 
 #[test]
 fn test_bundled_pg_snapshots_parse_cleanly_and_apply_overrides() {
-    assert!(!BUNDLED_PG_SNAPSHOTS.is_empty());
+    assert_eq!(sqlm::bundled_pg_versions(), vec![14, 15, 16, 17, 18, 19]);
+    // Every single bundled snapshot (14..=19) must parse and lower with 0 errors.
+    for major in 14u32..=19 {
+        let s = select_bundled_pg(Some(&major.to_string())).unwrap();
+        assert_eq!(s.major, major);
+        assert!(
+            s.safe_module.externs.len() > 2000,
+            "expected >2000 safe built-in signatures for pg {major}, got {}",
+            s.safe_module.externs.len()
+        );
+        assert!(
+            s.unsafe_module.externs.len() > 80,
+            "expected >80 unsafe signatures for pg {major}, got {}",
+            s.unsafe_module.externs.len()
+        );
+    }
+    // Verify real cross-version catalog deltas:
+    // - `regexp_substr` was added in Postgres 15
+    // - `uuidv7` was added in Postgres 18
+    let pg14 = select_bundled_pg(Some("14")).unwrap();
+    let pg15 = select_bundled_pg(Some("15")).unwrap();
+    let pg17 = select_bundled_pg(Some("17")).unwrap();
+    let pg18 = select_bundled_pg(Some("18")).unwrap();
+    assert!(!pg14.safe_by_name.contains_key("regexp_substr"));
+    assert!(pg15.safe_by_name.contains_key("regexp_substr"));
+    assert!(!pg17.safe_by_name.contains_key("uuidv7"));
+    assert!(pg18.safe_by_name.contains_key("uuidv7"));
+
     let snap = default_bundled_pg();
-    assert!(
-        snap.safe_module.externs.len() > 1500,
-        "expected >1500 safe built-in signatures, got {}",
-        snap.safe_module.externs.len()
-    );
-    assert!(
-        snap.unsafe_module.externs.len() > 40,
-        "expected >40 unsafe signatures, got {}",
-        snap.unsafe_module.externs.len()
-    );
+    assert_eq!(snap.major, 19);
 
     // Safe built-ins present with doc comments
     let dt = snap
@@ -270,12 +288,13 @@ export expr ok($x text) as ( $x );
 "#,
     );
 
-    // Case 1: Root uses bundled PG 14 -> min_versions fails with "Database version too old"
+    // Case 1: Root targets Postgres 14 via dialect_version -> min_versions = 17 fails with "Database version too old"
     write_file(
         &app_dir.join("sqlm.toml"),
         r#"
 schema = "schema.sql"
 dialect = "postgres"
+dialect_version = "14"
 sources = ["src"]
 
 [dependencies]

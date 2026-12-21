@@ -19,12 +19,44 @@ pub struct BundledPgSnapshot {
 }
 
 /// Embedded snapshots sorted from oldest to newest major version.
-pub const BUNDLED_PG_SNAPSHOTS: &[BundledPgSnapshot] = &[BundledPgSnapshot {
-    major: 14,
-    version: "14.0.0",
-    safe_source: include_str!("../pg-snapshots/14/pg.sqlm"),
-    unsafe_source: include_str!("../pg-snapshots/14/unsafe.sqlm"),
-}];
+pub const BUNDLED_PG_SNAPSHOTS: &[BundledPgSnapshot] = &[
+    BundledPgSnapshot {
+        major: 14,
+        version: "14.0.0",
+        safe_source: include_str!("../pg-snapshots/14/pg.sqlm"),
+        unsafe_source: include_str!("../pg-snapshots/14/unsafe.sqlm"),
+    },
+    BundledPgSnapshot {
+        major: 15,
+        version: "15.0.0",
+        safe_source: include_str!("../pg-snapshots/15/pg.sqlm"),
+        unsafe_source: include_str!("../pg-snapshots/15/unsafe.sqlm"),
+    },
+    BundledPgSnapshot {
+        major: 16,
+        version: "16.0.0",
+        safe_source: include_str!("../pg-snapshots/16/pg.sqlm"),
+        unsafe_source: include_str!("../pg-snapshots/16/unsafe.sqlm"),
+    },
+    BundledPgSnapshot {
+        major: 17,
+        version: "17.0.0",
+        safe_source: include_str!("../pg-snapshots/17/pg.sqlm"),
+        unsafe_source: include_str!("../pg-snapshots/17/unsafe.sqlm"),
+    },
+    BundledPgSnapshot {
+        major: 18,
+        version: "18.0.0",
+        safe_source: include_str!("../pg-snapshots/18/pg.sqlm"),
+        unsafe_source: include_str!("../pg-snapshots/18/unsafe.sqlm"),
+    },
+    BundledPgSnapshot {
+        major: 19,
+        version: "19.0.0",
+        safe_source: include_str!("../pg-snapshots/19/pg.sqlm"),
+        unsafe_source: include_str!("../pg-snapshots/19/unsafe.sqlm"),
+    },
+];
 
 /// In-memory parsed form of a bundled `pg` snapshot, cached once per process via
 /// `OnceLock` so neither the CLI nor the LSP ever re-parses the ~4,500-line stubs.

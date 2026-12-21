@@ -1355,7 +1355,10 @@ fn test_oracle_generated_pg_stubs_and_overload_resolution() {
         return;
     };
 
-    let snap = sqlm::default_bundled_pg();
+    let major_rows = pg.query_rows("SELECT (current_setting('server_version_num')::int / 10000)::text;");
+    let server_major = major_rows[0][0].as_deref().unwrap();
+    let snap = sqlm::select_bundled_pg(Some(server_major))
+        .unwrap_or_else(|_| sqlm::default_bundled_pg());
     let dialect = sqlm::Dialect::builtin_pg();
 
     // 1. Sweep generated non-polymorphic scalar `extern expr` signatures from the bundled `pg`

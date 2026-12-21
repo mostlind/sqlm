@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -216,6 +217,82 @@ def query_ephemeral() -> dict[str, Any]:
             subprocess.run([pg_ctl, "-D", data_dir, "-m", "immediate", "stop"], capture_output=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def query_docker(pg_tag: str) -> dict[str, Any]:
+    """Run an ephemeral official `postgres:<pg_tag>` container and query its fresh catalog."""
+    image = f"postgres:{pg_tag}"
+    name = f"sqlm_pg_gen_{pg_tag}_{os.getpid()}"
+    run = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-d",
+            "--name",
+            name,
+            "-e",
+            "POSTGRES_HOST_AUTH_METHOD=trust",
+            image,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if run.returncode != 0:
+        raise SystemExit(f"error: docker run {image} failed:\n{run.stderr}")
+
+    try:
+        # Wait until Postgres inside the container accepts queries
+        ready = False
+        for _ in range(60):
+            chk = subprocess.run(
+                ["docker", "exec", name, "pg_isready", "-U", "postgres", "-d", "postgres"],
+                capture_output=True,
+                text=True,
+            )
+            if chk.returncode == 0:
+                # Double-check actual SQL query works (pg_isready can briefly pass during initdb)
+                ping = subprocess.run(
+                    ["docker", "exec", name, "psql", "-U", "postgres", "-d", "postgres", "-X", "-A", "-t", "-c", "SELECT 1"],
+                    capture_output=True,
+                    text=True,
+                )
+                if ping.returncode == 0 and ping.stdout.strip() == "1":
+                    ready = True
+                    break
+            time.sleep(0.5)
+        if not ready:
+            logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True)
+            raise SystemExit(f"error: postgres container {image} did not become ready:\n{logs.stderr}\n{logs.stdout}")
+
+        res = subprocess.run(
+            [
+                "docker",
+                "exec",
+                "-i",
+                name,
+                "psql",
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+                "-X",
+                "-A",
+                "-t",
+                "-q",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                CATALOG_QUERY,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise SystemExit(f"error: psql query inside {image} failed:\n{res.stderr}")
+        return json.loads(res.stdout.strip())
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
 
 def split_array(ty: str) -> tuple[str, int]:
@@ -728,6 +805,7 @@ def main() -> None:
     grp = parser.add_mutually_exclusive_group(required=True)
     grp.add_argument("--database-url", help="Postgres connection URL (e.g. postgres://localhost/postgres)")
     grp.add_argument("--ephemeral", action="store_true", help="Spin up a fresh local initdb/pg_ctl instance")
+    grp.add_argument("--docker", metavar="TAG", help="Spin up an ephemeral postgres:<TAG> Docker container (e.g. 16 or 17)")
     parser.add_argument(
         "--pkg-dir",
         type=Path,
@@ -758,6 +836,8 @@ def main() -> None:
 
     if args.ephemeral:
         catalog = query_ephemeral()
+    elif args.docker:
+        catalog = query_docker(args.docker)
     else:
         psql = find_pg_bin("psql")
         catalog = query_catalog_psql(psql, [args.database_url])

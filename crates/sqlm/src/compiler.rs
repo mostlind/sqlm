@@ -919,6 +919,10 @@ impl<'a> Compiler<'a> {
         // Step 2: Type-check
         let mut checker = TypeChecker::new(self.project);
         let signature = checker.infer_definition(&canonical, name)?;
+        let pg_compat_errs = checker.verify_package_pg_calls();
+        if !pg_compat_errs.is_empty() {
+            return Err(pg_compat_errs);
+        }
 
         let body = def.body.as_ref().ok_or_else(|| {
             vec![Diagnostic::error(

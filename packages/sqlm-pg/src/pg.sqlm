@@ -1,5 +1,5 @@
 -- Safe PostgreSQL built-in declarations (root export of `pg`).
--- Generated from PostgreSQL 14.15 (Homebrew) (pg_catalog) by packages/sqlm-pg/scripts/generate.
+-- Generated from PostgreSQL 19.0 (pg_catalog) by packages/sqlm-pg/scripts/generate.
 -- Do not edit by hand; update overrides.sqlm and re-run the generator.
 
 -- abbreviated display of cidr value
@@ -46,6 +46,10 @@ export extern strict immutable expr age($arg1 timestamp, $arg2 timestamp) return
 export extern strict immutable expr age($arg1 timestamptz, $arg2 timestamptz) returns interval;
 -- validate an operator class
 export extern strict volatile expr amvalidate($arg1 oid) returns boolean;
+-- arbitrary value from among input values
+export extern immutable agg any_value<T>($arg1 T) returns T;
+-- aggregate transition function
+export extern strict immutable expr any_value_transfn<T>($arg1 T, $arg2 T) returns T;
 -- I/O
 export extern strict stable expr anyarray_send<T>($arg1 T[]) returns bytea;
 -- I/O
@@ -104,10 +108,22 @@ export extern immutable expr array_prepend<C: compatible>($arg1 C, $arg2 C[]) re
 export extern immutable expr array_remove<C: compatible>($arg1 C[], $arg2 C) returns C[]?;
 -- replace any occurrences of an element in an array
 export extern immutable expr array_replace<C: compatible>($arg1 C[], $arg2 C, $arg3 C) returns C[]?;
+-- reverse array
+export extern strict immutable expr array_reverse<T>($arg1 T[]) returns T[];
+-- take samples from array
+export extern strict volatile expr array_sample<T>($arg1 T[], $arg2 integer) returns T[];
 -- I/O
 export extern strict stable expr array_send<T>($arg1 T[]) returns bytea;
+-- shuffle array
+export extern strict volatile expr array_shuffle<T>($arg1 T[]) returns T[];
 -- smaller of two
 export extern strict immutable expr array_smaller<T>($arg1 T[], $arg2 T[]) returns T[];
+-- sort array
+export extern strict immutable expr array_sort<T>($arg1 T[]) returns T[];
+-- sort array
+export extern strict immutable expr array_sort<T>($array T[], $descending boolean) returns T[];
+-- sort array
+export extern strict immutable expr array_sort<T>($array T[], $descending boolean, $nulls_first boolean) returns T[];
 -- map array to json
 export extern strict stable expr array_to_json<T>($arg1 T[]) returns json;
 -- map array to json with optional pretty printing
@@ -159,15 +175,27 @@ export extern immutable agg avg($arg1 real) returns double precision;
 -- the average (arithmetic mean) as numeric of all smallint values
 export extern immutable agg avg($arg1 smallint) returns numeric;
 -- for use by pg_upgrade
+export extern strict volatile expr binary_upgrade_check_logical_slot_pending_wal($arg1 text, $arg2 pg_lsn) returns pg_lsn;
+-- for use by pg_upgrade (conflict detection slot)
+export extern volatile expr binary_upgrade_create_conflict_detection_slot() returns void?;
+-- for use by pg_upgrade
 export extern volatile expr binary_upgrade_create_empty_extension($arg1 text, $arg2 text, $arg3 boolean, $arg4 text, $arg5 oid[], $arg6 text[], $arg7 text[]) returns void?;
+-- for use by pg_upgrade (remote_lsn for origin)
+export extern volatile expr binary_upgrade_replorigin_advance($arg1 text, $arg2 pg_lsn) returns void?;
 -- for use by pg_upgrade
 export extern strict volatile expr binary_upgrade_set_missing_value($arg1 oid, $arg2 text, $arg3 text) returns void;
 -- for use by pg_upgrade
 export extern strict volatile expr binary_upgrade_set_next_array_pg_type_oid($arg1 oid) returns void;
+-- for use by pg_upgrade (per-attribute versions)
+export extern strict volatile expr binary_upgrade_set_next_attribute_versions($arg1 pg_lsn[]) returns void;
 -- for use by pg_upgrade
 export extern strict volatile expr binary_upgrade_set_next_heap_pg_class_oid($arg1 oid) returns void;
 -- for use by pg_upgrade
+export extern strict volatile expr binary_upgrade_set_next_heap_relfilenode($arg1 oid) returns void;
+-- for use by pg_upgrade
 export extern strict volatile expr binary_upgrade_set_next_index_pg_class_oid($arg1 oid) returns void;
+-- for use by pg_upgrade
+export extern strict volatile expr binary_upgrade_set_next_index_relfilenode($arg1 oid) returns void;
 -- for use by pg_upgrade
 export extern strict volatile expr binary_upgrade_set_next_multirange_array_pg_type_oid($arg1 oid) returns void;
 -- for use by pg_upgrade
@@ -177,9 +205,13 @@ export extern strict volatile expr binary_upgrade_set_next_pg_authid_oid($arg1 o
 -- for use by pg_upgrade
 export extern strict volatile expr binary_upgrade_set_next_pg_enum_oid($arg1 oid) returns void;
 -- for use by pg_upgrade
+export extern strict volatile expr binary_upgrade_set_next_pg_tablespace_oid($arg1 oid) returns void;
+-- for use by pg_upgrade
 export extern strict volatile expr binary_upgrade_set_next_pg_type_oid($arg1 oid) returns void;
 -- for use by pg_upgrade
 export extern strict volatile expr binary_upgrade_set_next_toast_pg_class_oid($arg1 oid) returns void;
+-- for use by pg_upgrade
+export extern strict volatile expr binary_upgrade_set_next_toast_relfilenode($arg1 oid) returns void;
 -- for use by pg_upgrade
 export extern strict volatile expr binary_upgrade_set_record_init_privs($arg1 boolean) returns void;
 -- convert int8 to bitstring
@@ -439,6 +471,8 @@ export extern strict immutable expr btnamecmp($arg1 text, $arg2 text) returns in
 -- less-equal-greater
 export extern strict immutable expr btnametextcmp($arg1 text, $arg2 text) returns integer;
 -- less-equal-greater
+export extern strict immutable expr btoid8cmp($arg1 oid8, $arg2 oid8) returns integer;
+-- less-equal-greater
 export extern strict immutable expr btoidcmp($arg1 oid, $arg2 oid) returns integer;
 -- less-equal-greater
 export extern strict immutable expr btoidvectorcmp($arg1 oidvector, $arg2 oidvector) returns integer;
@@ -458,6 +492,18 @@ export extern strict immutable expr bttextnamecmp($arg1 text, $arg2 text) return
 export extern strict immutable expr bttidcmp($arg1 tid, $arg2 tid) returns integer;
 -- equal image
 export extern strict immutable expr btvarstrequalimage($arg1 oid) returns boolean;
+-- convert int8 to bytea
+export extern strict immutable expr bytea($arg1 bigint) returns bytea;
+-- convert int4 to bytea
+export extern strict immutable expr bytea($arg1 integer) returns bytea;
+-- convert int2 to bytea
+export extern strict immutable expr bytea($arg1 smallint) returns bytea;
+-- convert uuid to bytea
+export extern strict immutable expr bytea($arg1 uuid) returns bytea;
+-- larger of two
+export extern strict immutable expr bytea_larger($arg1 bytea, $arg2 bytea) returns bytea;
+-- smaller of two
+export extern strict immutable expr bytea_smaller($arg1 bytea, $arg2 bytea) returns bytea;
 -- implementation of || operator
 export extern strict immutable expr byteacat($arg1 bytea, $arg2 bytea) returns bytea;
 -- less-equal-greater
@@ -482,6 +528,8 @@ export extern strict immutable expr byteanlike($arg1 bytea, $arg2 bytea) returns
 export extern strict immutable expr byteasend($arg1 bytea) returns bytea;
 -- array cardinality
 export extern strict immutable expr cardinality<T>($arg1 T[]) returns integer;
+-- fold case
+export extern strict immutable expr casefold($arg1 text) returns text;
 -- less-equal-greater
 export extern strict immutable expr cash_cmp($arg1 money, $arg2 money) returns integer;
 -- implementation of / operator
@@ -619,8 +667,6 @@ export extern strict immutable expr circle_sub_pt($arg1 circle, $arg2 point) ret
 -- current clock time
 export extern volatile expr clock_timestamp() returns timestamptz!;
 -- implementation of ## operator
-export extern strict immutable expr close_lb($arg1 line, $arg2 box) returns point;
--- implementation of ## operator
 export extern strict immutable expr close_ls($arg1 line, $arg2 lseg) returns point;
 -- implementation of ## operator
 export extern strict immutable expr close_lseg($arg1 lseg, $arg2 lseg) returns point;
@@ -632,8 +678,6 @@ export extern strict immutable expr close_pl($arg1 point, $arg2 line) returns po
 export extern strict immutable expr close_ps($arg1 point, $arg2 lseg) returns point;
 -- implementation of ## operator
 export extern strict immutable expr close_sb($arg1 lseg, $arg2 box) returns point;
--- implementation of ## operator
-export extern strict immutable expr close_sl($arg1 lseg, $arg2 line) returns point;
 -- get description for table column
 export extern strict stable expr col_description($arg1 oid, $arg2 integer) returns text;
 -- concatenate values
@@ -666,6 +710,10 @@ export extern immutable agg count($x any) returns bigint!;
 export extern immutable agg covar_pop($arg1 double precision, $arg2 double precision) returns double precision;
 -- sample covariance
 export extern immutable agg covar_samp($arg1 double precision, $arg2 double precision) returns double precision;
+-- CRC-32 value
+export extern strict immutable expr crc32($arg1 bytea) returns bigint;
+-- CRC-32C value
+export extern strict immutable expr crc32c($arg1 bytea) returns bigint;
 -- fractional row number within partition
 export extern immutable window cume_dist() returns double precision!;
 -- name of the current database
@@ -700,6 +748,10 @@ export extern strict stable expr database_to_xmlschema($nulls boolean, $tablefor
 export extern strict immutable expr date($arg1 timestamp) returns date;
 -- convert timestamp with time zone to date
 export extern strict stable expr date($arg1 timestamptz) returns date;
+-- add interval to timestamp with time zone
+export extern strict stable expr date_add($arg1 timestamptz, $arg2 interval) returns timestamptz;
+-- add interval to timestamp with time zone in specified time zone
+export extern strict immutable expr date_add($arg1 timestamptz, $arg2 interval, $arg3 text) returns timestamptz;
 -- bin timestamp into specified interval
 export extern strict immutable expr date_bin($arg1 interval, $arg2 timestamp, $arg3 timestamp) returns timestamp;
 -- bin timestamp with time zone into specified interval
@@ -774,6 +826,10 @@ export extern strict immutable expr date_pli($arg1 date, $arg2 integer) returns 
 export extern strict immutable expr date_send($arg1 date) returns bytea;
 -- smaller of two
 export extern strict immutable expr date_smaller($arg1 date, $arg2 date) returns date;
+-- subtract interval from timestamp with time zone
+export extern strict stable expr date_subtract($arg1 timestamptz, $arg2 interval) returns timestamptz;
+-- subtract interval from timestamp with time zone in specified time zone
+export extern strict immutable expr date_subtract($arg1 timestamptz, $arg2 interval, $arg3 text) returns timestamptz;
 -- truncate interval to specified units
 export extern strict immutable expr date_trunc($arg1 text, $arg2 interval) returns interval;
 -- truncate timestamp to specified units
@@ -781,7 +837,7 @@ export extern strict immutable expr date_trunc($arg1 text, $arg2 timestamp) retu
 -- truncate timestamp with time zone to specified units
 export extern strict stable expr date_trunc($arg1 text, $arg2 timestamptz) returns timestamptz;
 -- truncate timestamp with time zone to specified units in specified time zone
-export extern strict stable expr date_trunc($arg1 text, $arg2 timestamptz, $arg3 text) returns timestamptz;
+export extern strict immutable expr date_trunc($arg1 text, $arg2 timestamptz, $arg3 text) returns timestamptz;
 -- datemultirange constructor
 export extern strict immutable expr datemultirange() returns datemultirange;
 -- datemultirange constructor
@@ -815,8 +871,6 @@ export extern strict immutable expr diagonal($arg1 box) returns lseg;
 -- diameter of circle
 export extern strict immutable expr diameter($arg1 circle) returns double precision;
 -- implementation of <-> operator
-export extern strict immutable expr dist_bl($arg1 box, $arg2 line) returns double precision;
--- implementation of <-> operator
 export extern strict immutable expr dist_bp($arg1 box, $arg2 point) returns double precision;
 -- implementation of <-> operator
 export extern strict immutable expr dist_bs($arg1 box, $arg2 lseg) returns double precision;
@@ -824,8 +878,6 @@ export extern strict immutable expr dist_bs($arg1 box, $arg2 lseg) returns doubl
 export extern strict immutable expr dist_cpoint($arg1 circle, $arg2 point) returns double precision;
 -- implementation of <-> operator
 export extern strict immutable expr dist_cpoly($arg1 circle, $arg2 polygon) returns double precision;
--- implementation of <-> operator
-export extern strict immutable expr dist_lb($arg1 line, $arg2 box) returns double precision;
 -- implementation of <-> operator
 export extern strict immutable expr dist_lp($arg1 line, $arg2 point) returns double precision;
 -- implementation of <-> operator
@@ -870,6 +922,12 @@ export extern strict immutable expr dsqrt($arg1 double precision) returns double
 export extern strict immutable expr dtrunc($arg1 double precision) returns double precision;
 -- convert bytea value into some ascii-only text string
 export extern strict immutable expr encode($arg1 bytea, $arg2 text) returns text;
+-- error function
+export extern strict immutable expr erf($arg1 double precision) returns double precision;
+-- complementary error function
+export extern strict immutable expr erfc($arg1 double precision) returns double precision;
+-- check if input is the null value
+export extern immutable expr error_on_null<T>($arg1 T) returns T?;
 -- boolean-and aggregate
 export extern immutable agg every($arg1 boolean) returns boolean;
 -- natural exponential (e^x)
@@ -1084,6 +1142,8 @@ export extern stable expr format($formatstr text) returns text?;
 export extern stable expr format($formatstr text, ...$formatarg any) returns text?;
 -- format a type oid and atttypmod to canonical SQL
 export extern stable expr format_type($arg1 oid, $arg2 integer) returns text?;
+-- gamma function
+export extern strict immutable expr gamma($arg1 double precision) returns double precision;
 -- greatest common divisor
 export extern strict immutable expr gcd($arg1 bigint, $arg2 bigint) returns bigint;
 -- greatest common divisor
@@ -1108,6 +1168,8 @@ export extern strict immutable fn generate_series($arg1 numeric, $arg2 numeric, 
 export extern strict immutable fn generate_series($arg1 timestamp, $arg2 timestamp, $arg3 interval) returns table { generate_series timestamp };
 -- non-persistent series generator
 export extern strict stable fn generate_series($arg1 timestamptz, $arg2 timestamptz, $arg3 interval) returns table { generate_series timestamptz };
+-- non-persistent series generator
+export extern strict immutable fn generate_series($arg1 timestamptz, $arg2 timestamptz, $arg3 interval, $arg4 text) returns table { generate_series timestamptz };
 -- array subscripts generator
 export extern strict immutable fn generate_subscripts<T>($arg1 T[], $arg2 integer) returns table { generate_subscripts integer };
 -- array subscripts generator
@@ -1130,6 +1192,8 @@ export extern strict volatile expr gin_clean_pending_list($arg1 regclass) return
 export extern strict immutable expr gin_cmp_tslexeme($arg1 text, $arg2 text) returns integer;
 -- GIN support
 export extern strict immutable expr gin_compare_jsonb($arg1 text, $arg2 text) returns integer;
+-- GiST support
+export extern strict immutable expr gist_translate_cmptype_common($arg1 integer) returns smallint;
 -- current user privilege on any column by rel oid
 export extern strict stable expr has_any_column_privilege($arg1 oid, $arg2 text) returns boolean;
 -- current user privilege on any column by rel name
@@ -1214,6 +1278,18 @@ export extern strict stable expr has_language_privilege($arg1 oid, $arg2 text, $
 export extern strict stable expr has_language_privilege($arg1 text, $arg2 oid, $arg3 text) returns boolean;
 -- user privilege on language by username, language name
 export extern strict stable expr has_language_privilege($arg1 text, $arg2 text, $arg3 text) returns boolean;
+-- current user privilege on large object by large object oid
+export extern strict stable expr has_largeobject_privilege($arg1 oid, $arg2 text) returns boolean;
+-- user privilege on large object by user oid, large object oid
+export extern strict stable expr has_largeobject_privilege($arg1 oid, $arg2 oid, $arg3 text) returns boolean;
+-- user privilege on large object by username, large object oid
+export extern strict stable expr has_largeobject_privilege($arg1 text, $arg2 oid, $arg3 text) returns boolean;
+-- current user privilege on parameter by parameter name
+export extern strict stable expr has_parameter_privilege($arg1 text, $arg2 text) returns boolean;
+-- user privilege on parameter by user oid, parameter name
+export extern strict stable expr has_parameter_privilege($arg1 oid, $arg2 text, $arg3 text) returns boolean;
+-- user privilege on parameter by username, parameter name
+export extern strict stable expr has_parameter_privilege($arg1 text, $arg2 text, $arg3 text) returns boolean;
 -- current user privilege on schema by schema oid
 export extern strict stable expr has_schema_privilege($arg1 oid, $arg2 text) returns boolean;
 -- current user privilege on schema by schema name
@@ -1299,9 +1375,25 @@ export extern strict immutable expr hash_numeric($arg1 numeric) returns integer;
 -- hash
 export extern strict immutable expr hash_numeric_extended($arg1 numeric, $arg2 bigint) returns bigint;
 -- hash
+export extern strict immutable expr hashbool($arg1 boolean) returns integer;
+-- hash
+export extern strict immutable expr hashboolextended($arg1 boolean, $arg2 bigint) returns bigint;
+-- hash
 export extern strict immutable expr hashbpchar($arg1 text) returns integer;
 -- hash
 export extern strict immutable expr hashbpcharextended($arg1 text, $arg2 bigint) returns bigint;
+-- hash
+export extern strict immutable expr hashbytea($arg1 bytea) returns integer;
+-- hash
+export extern strict immutable expr hashbyteaextended($arg1 bytea, $arg2 bigint) returns bigint;
+-- hash
+export extern strict immutable expr hashcid($arg1 cid) returns integer;
+-- hash
+export extern strict immutable expr hashcidextended($arg1 cid, $arg2 bigint) returns bigint;
+-- hash
+export extern strict immutable expr hashdate($arg1 date) returns integer;
+-- hash
+export extern strict immutable expr hashdateextended($arg1 date, $arg2 bigint) returns bigint;
 -- hash
 export extern strict immutable expr hashfloat4($arg1 real) returns integer;
 -- hash
@@ -1341,6 +1433,10 @@ export extern strict immutable expr hashnameextended($arg1 text, $arg2 bigint) r
 -- hash
 export extern strict immutable expr hashoid($arg1 oid) returns integer;
 -- hash
+export extern strict immutable expr hashoid8($arg1 oid8) returns integer;
+-- hash
+export extern strict immutable expr hashoid8extended($arg1 oid8, $arg2 bigint) returns bigint;
+-- hash
 export extern strict immutable expr hashoidextended($arg1 oid, $arg2 bigint) returns bigint;
 -- hash
 export extern strict immutable expr hashoidvector($arg1 oidvector) returns integer;
@@ -1354,12 +1450,22 @@ export extern strict immutable expr hashtextextended($arg1 text, $arg2 bigint) r
 export extern strict immutable expr hashtid($arg1 tid) returns integer;
 -- hash
 export extern strict immutable expr hashtidextended($arg1 tid, $arg2 bigint) returns bigint;
+-- hash
+export extern strict immutable expr hashxid($arg1 xid) returns integer;
+-- hash
+export extern strict immutable expr hashxid8($arg1 xid8) returns integer;
+-- hash
+export extern strict immutable expr hashxid8extended($arg1 xid8, $arg2 bigint) returns bigint;
+-- hash
+export extern strict immutable expr hashxidextended($arg1 xid, $arg2 bigint) returns bigint;
 -- box height
 export extern strict immutable expr height($arg1 box) returns double precision;
 -- show address octets only
 export extern strict immutable expr host($arg1 inet) returns text;
 -- hostmask of address
 export extern strict immutable expr hostmask($arg1 inet) returns inet;
+-- Unicode version used by ICU, if enabled
+export extern strict immutable expr icu_unicode_version() returns text;
 -- window RANGE support
 export extern strict immutable expr in_range($arg1 bigint, $arg2 bigint, $arg3 bigint, $arg4 boolean, $arg5 boolean) returns boolean;
 -- window RANGE support
@@ -1422,6 +1528,8 @@ export extern strict immutable expr inetpl($arg1 inet, $arg2 bigint) returns ine
 export extern strict immutable expr initcap($arg1 text) returns text;
 -- convert int8 to int2
 export extern strict immutable expr int2($arg1 bigint) returns smallint;
+-- convert bytea to int2
+export extern strict immutable expr int2($arg1 bytea) returns smallint;
 -- convert float8 to int2
 export extern strict immutable expr int2($arg1 double precision) returns smallint;
 -- convert int4 to int2
@@ -1536,6 +1644,8 @@ export extern strict immutable expr int4($arg1 bigint) returns integer;
 export extern strict immutable expr int4($arg1 bit) returns integer;
 -- convert boolean to int4
 export extern strict immutable expr int4($arg1 boolean) returns integer;
+-- convert bytea to int4
+export extern strict immutable expr int4($arg1 bytea) returns integer;
 -- convert float8 to int4
 export extern strict immutable expr int4($arg1 double precision) returns integer;
 -- convert jsonb to int4
@@ -1660,6 +1770,8 @@ export extern strict immutable expr int4up($arg1 integer) returns integer;
 export extern strict immutable expr int4xor($arg1 integer, $arg2 integer) returns integer;
 -- convert bitstring to int8
 export extern strict immutable expr int8($arg1 bit) returns bigint;
+-- convert bytea to int8
+export extern strict immutable expr int8($arg1 bytea) returns bigint;
 -- convert float8 to int8
 export extern strict immutable expr int8($arg1 double precision) returns bigint;
 -- convert int4 to int8
@@ -1804,16 +1916,8 @@ export extern strict immutable expr inter_sl($arg1 lseg, $arg2 line) returns boo
 export extern strict immutable expr interval($arg1 time) returns interval;
 -- adjust interval precision
 export extern strict immutable expr interval($arg1 interval, $arg2 integer) returns interval;
--- aggregate transition function
-export extern strict immutable expr interval_accum($arg1 interval[], $arg2 interval) returns interval[];
--- aggregate transition function
-export extern strict immutable expr interval_accum_inv($arg1 interval[], $arg2 interval) returns interval[];
--- aggregate final function
-export extern strict immutable expr interval_avg($arg1 interval[]) returns interval;
 -- less-equal-greater
 export extern strict immutable expr interval_cmp($arg1 interval, $arg2 interval) returns integer;
--- aggregate combine function
-export extern strict immutable expr interval_combine($arg1 interval[], $arg2 interval[]) returns interval[];
 -- implementation of / operator
 export extern strict immutable expr interval_div($arg1 interval, $arg2 double precision) returns interval;
 -- implementation of = operator
@@ -1894,6 +1998,8 @@ export extern strict immutable expr isvertical($arg1 lseg) returns boolean;
 export extern strict immutable expr isvertical($arg1 point, $arg2 point) returns boolean;
 -- aggregate input into json
 export extern stable agg json_agg<T>($arg1 T) returns json;
+-- aggregate input into json
+export extern stable agg json_agg_strict<T>($arg1 T) returns json;
 -- implementation of -> operator
 export extern strict immutable expr json_array_element($from_json json, $element_index integer) returns json;
 -- implementation of ->> operator
@@ -1925,7 +2031,13 @@ export extern strict immutable expr json_object($arg1 text[]) returns json;
 -- map text arrays of keys and values to json object
 export extern strict immutable expr json_object($arg1 text[], $arg2 text[]) returns json;
 -- aggregate input into a json object
-export extern stable agg json_object_agg($arg1 any, $arg2 any) returns json;
+export extern stable agg json_object_agg($key any, $value any) returns json;
+-- aggregate non-NULL input into a json object
+export extern stable agg json_object_agg_strict($key any, $value any) returns json;
+-- aggregate input into a json object with unique keys
+export extern stable agg json_object_agg_unique($key any, $value any) returns json;
+-- aggregate non-NULL input into a json object with unique keys
+export extern stable agg json_object_agg_unique_strict($key any, $value any) returns json;
 -- implementation of -> operator
 export extern strict immutable expr json_object_field($from_json json, $field_name text) returns json;
 -- implementation of ->> operator
@@ -1943,7 +2055,9 @@ export extern stable fn json_populate_recordset<T>($base T, $from_json json, $us
 -- I/O
 export extern strict immutable expr json_send($arg1 json) returns bytea;
 -- remove object fields with null values from json
-export extern strict immutable expr json_strip_nulls($arg1 json) returns json;
+export extern strict immutable expr json_strip_nulls($target json) returns json;
+-- remove object fields with null values from json
+export extern strict immutable expr json_strip_nulls($target json, $strip_in_arrays boolean) returns json;
 -- transform specified values from json to tsvector
 export extern strict stable expr json_to_tsvector($arg1 json, $arg2 jsonb) returns tsvector;
 -- transform specified values from json to tsvector
@@ -1952,6 +2066,8 @@ export extern strict immutable expr json_to_tsvector($arg1 regconfig, $arg2 json
 export extern strict immutable expr json_typeof($arg1 json) returns text;
 -- aggregate input into jsonb
 export extern stable agg jsonb_agg<T>($arg1 T) returns jsonb;
+-- aggregate input into jsonb skipping nulls
+export extern stable agg jsonb_agg_strict<T>($arg1 T) returns jsonb;
 -- implementation of -> operator
 export extern strict immutable expr jsonb_array_element($from_json jsonb, $element_index integer) returns jsonb;
 -- implementation of ->> operator
@@ -2025,7 +2141,13 @@ export extern strict immutable expr jsonb_object($arg1 text[]) returns jsonb;
 -- map text array of key value pairs to jsonb object
 export extern strict immutable expr jsonb_object($arg1 text[], $arg2 text[]) returns jsonb;
 -- aggregate inputs into jsonb object
-export extern immutable agg jsonb_object_agg($arg1 any, $arg2 any) returns jsonb;
+export extern immutable agg jsonb_object_agg($key any, $value any) returns jsonb;
+-- aggregate non-NULL inputs into jsonb object
+export extern immutable agg jsonb_object_agg_strict($key any, $value any) returns jsonb;
+-- aggregate inputs into jsonb object checking key uniqueness
+export extern immutable agg jsonb_object_agg_unique($key any, $value any) returns jsonb;
+-- aggregate non-NULL inputs into jsonb object checking key uniqueness
+export extern immutable agg jsonb_object_agg_unique_strict($key any, $value any) returns jsonb;
 -- implementation of -> operator
 export extern strict immutable expr jsonb_object_field($from_json jsonb, $field_name text) returns jsonb;
 -- implementation of ->> operator
@@ -2098,6 +2220,8 @@ export extern strict stable fn jsonb_path_query_tz($target jsonb, $path jsonpath
 export extern strict stable fn jsonb_path_query_tz($target jsonb, $path jsonpath, $vars jsonb, $silent boolean) returns table { jsonb_path_query_tz jsonb };
 -- get record fields from a jsonb object
 export extern stable expr jsonb_populate_record<T>($arg1 T, $arg2 jsonb) returns T?;
+-- test get record fields from a jsonb object
+export extern stable expr jsonb_populate_record_valid<T>($arg1 T, $arg2 jsonb) returns boolean?;
 -- get set of records with fields from a jsonb array of objects
 export extern stable fn jsonb_populate_recordset<T>($arg1 T, $arg2 jsonb) returns table { jsonb_populate_recordset T };
 -- Indented text from jsonb
@@ -2115,7 +2239,9 @@ export extern immutable expr jsonb_set_lax($jsonb_in jsonb, $path text[], $repla
 -- Set part of a jsonb, handle NULL value
 export extern immutable expr jsonb_set_lax($jsonb_in jsonb, $path text[], $replacement jsonb, $create_if_missing boolean, $null_value_treatment text) returns jsonb?;
 -- remove object fields with null values from jsonb
-export extern strict immutable expr jsonb_strip_nulls($arg1 jsonb) returns jsonb;
+export extern strict immutable expr jsonb_strip_nulls($target jsonb) returns jsonb;
+-- remove object fields with null values from jsonb
+export extern strict immutable expr jsonb_strip_nulls($target jsonb, $strip_in_arrays boolean) returns jsonb;
 -- transform specified values from jsonb to tsvector
 export extern strict stable expr jsonb_to_tsvector($arg1 jsonb, $arg2 jsonb) returns tsvector;
 -- transform specified values from jsonb to tsvector
@@ -2168,6 +2294,8 @@ export extern strict immutable expr length($arg1 text) returns integer;
 export extern strict immutable expr length($arg1 tsvector) returns integer;
 -- length of string in specified encoding
 export extern strict stable expr length($arg1 bytea, $arg2 text) returns integer;
+-- natural logarithm of absolute value of gamma function
+export extern strict immutable expr lgamma($arg1 double precision) returns double precision;
 -- matches LIKE expression
 export extern strict immutable expr like($arg1 bytea, $arg2 bytea) returns boolean;
 -- matches LIKE expression
@@ -2374,6 +2502,8 @@ export extern strict immutable expr masklen($arg1 inet) returns integer;
 export extern immutable agg max<T>($arg1 T[]) returns T[];
 -- maximum value of all bigint input values
 export extern immutable agg max($arg1 bigint) returns bigint;
+-- maximum value of all bytea input values
+export extern immutable agg max($arg1 bytea) returns bytea;
 -- maximum value of all date input values
 export extern immutable agg max($arg1 date) returns date;
 -- maximum value of all float8 input values
@@ -2390,6 +2520,8 @@ export extern immutable agg max($arg1 money) returns money;
 export extern immutable agg max($arg1 numeric) returns numeric;
 -- maximum value of all oid input values
 export extern immutable agg max($arg1 oid) returns oid;
+-- maximum value of all oid8 input values
+export extern immutable agg max($arg1 oid8) returns oid8;
 -- maximum value of all pg_lsn input values
 export extern immutable agg max($arg1 pg_lsn) returns pg_lsn;
 -- maximum value of all float4 input values
@@ -2408,6 +2540,8 @@ export extern immutable agg max($arg1 timestamp) returns timestamp;
 export extern immutable agg max($arg1 timestamptz) returns timestamptz;
 -- maximum value of all time with time zone input values
 export extern immutable agg max($arg1 timetz) returns timetz;
+-- maximum value of all xid8 input values
+export extern immutable agg max($arg1 xid8) returns xid8;
 -- MD5 hash
 export extern strict immutable expr md5($arg1 bytea) returns text;
 -- MD5 hash
@@ -2416,6 +2550,8 @@ export extern strict immutable expr md5($arg1 text) returns text;
 export extern immutable agg min<T>($arg1 T[]) returns T[];
 -- minimum value of all bigint input values
 export extern immutable agg min($arg1 bigint) returns bigint;
+-- minimum value of all bytea input values
+export extern immutable agg min($arg1 bytea) returns bytea;
 -- minimum value of all date input values
 export extern immutable agg min($arg1 date) returns date;
 -- minimum value of all float8 input values
@@ -2432,6 +2568,8 @@ export extern immutable agg min($arg1 money) returns money;
 export extern immutable agg min($arg1 numeric) returns numeric;
 -- minimum value of all oid input values
 export extern immutable agg min($arg1 oid) returns oid;
+-- minimum value of all oid8 input values
+export extern immutable agg min($arg1 oid8) returns oid8;
 -- minimum value of all pg_lsn input values
 export extern immutable agg min($arg1 pg_lsn) returns pg_lsn;
 -- minimum value of all float4 input values
@@ -2450,6 +2588,8 @@ export extern immutable agg min($arg1 timestamp) returns timestamp;
 export extern immutable agg min($arg1 timestamptz) returns timestamptz;
 -- minimum value of all time with time zone input values
 export extern immutable agg min($arg1 timetz) returns timetz;
+-- minimum value of all xid8 input values
+export extern immutable agg min($arg1 xid8) returns xid8;
 -- minimum scale needed to represent the value
 export extern strict immutable expr min_scale($arg1 numeric) returns integer;
 -- modulus
@@ -2664,6 +2804,26 @@ export extern strict immutable expr octet_length($arg1 bytea) returns integer;
 export extern strict immutable expr octet_length($arg1 text) returns integer;
 -- convert int8 to oid
 export extern strict immutable expr oid($arg1 bigint) returns oid;
+-- convert oid to oid8
+export extern strict immutable expr oid8($arg1 oid) returns oid8;
+-- implementation of = operator
+export extern strict immutable expr oid8eq($arg1 oid8, $arg2 oid8) returns boolean;
+-- implementation of >= operator
+export extern strict immutable expr oid8ge($arg1 oid8, $arg2 oid8) returns boolean;
+-- implementation of > operator
+export extern strict immutable expr oid8gt($arg1 oid8, $arg2 oid8) returns boolean;
+-- larger of two
+export extern strict immutable expr oid8larger($arg1 oid8, $arg2 oid8) returns oid8;
+-- implementation of <= operator
+export extern strict immutable expr oid8le($arg1 oid8, $arg2 oid8) returns boolean;
+-- implementation of < operator
+export extern strict immutable expr oid8lt($arg1 oid8, $arg2 oid8) returns boolean;
+-- implementation of <> operator
+export extern strict immutable expr oid8ne($arg1 oid8, $arg2 oid8) returns boolean;
+-- I/O
+export extern strict immutable expr oid8send($arg1 oid8) returns bytea;
+-- smaller of two
+export extern strict immutable expr oid8smaller($arg1 oid8, $arg2 oid8) returns oid8;
 -- implementation of = operator
 export extern strict immutable expr oideq($arg1 oid, $arg2 oid) returns boolean;
 -- implementation of >= operator
@@ -2758,8 +2918,6 @@ export extern strict immutable expr path($arg1 polygon) returns path;
 export extern strict immutable expr path_add($arg1 path, $arg2 path) returns path;
 -- implementation of + operator
 export extern strict immutable expr path_add_pt($arg1 path, $arg2 point) returns path;
--- implementation of @@ operator
-export extern strict immutable expr path_center($arg1 path) returns point;
 -- implementation of @> operator
 export extern strict immutable expr path_contain_pt($arg1 path, $arg2 point) returns boolean;
 -- implementation of <-> operator
@@ -2793,17 +2951,25 @@ export extern strict immutable expr pclose($arg1 path) returns path;
 -- fractional rank within partition
 export extern immutable window percent_rank() returns double precision!;
 -- list available extension versions
-export extern strict stable fn pg_available_extension_versions() returns table { name text, version text, superuser boolean, trusted boolean, relocatable boolean, schema text, requires text[], comment text };
+export extern strict stable fn pg_available_extension_versions() returns table { name text, version text, superuser boolean, trusted boolean, relocatable boolean, schema text, requires text[], location text, comment text };
 -- list available extensions
-export extern strict stable fn pg_available_extensions() returns table { name text, default_version text, comment text };
+export extern strict stable fn pg_available_extensions() returns table { name text, default_version text, location text, comment text };
+-- list of available WAL summary files
+export extern strict volatile fn pg_available_wal_summaries() returns table { tli bigint, start_lsn pg_lsn, end_lsn pg_lsn };
 -- statistics: current backend PID
 export extern strict stable expr pg_backend_pid() returns integer;
--- start time of an online backup
-export extern strict stable expr pg_backup_start_time() returns timestamptz;
+-- base type of a domain type
+export extern strict stable expr pg_basetype($arg1 regtype) returns regtype;
 -- get array of PIDs of sessions blocking specified backend PID from acquiring a heavyweight lock
 export extern strict volatile expr pg_blocking_pids($arg1 integer) returns integer[];
 -- convert encoding name to encoding id
 export extern strict stable expr pg_char_to_encoding($arg1 text) returns integer;
+-- clear statistics on attribute
+export extern volatile expr pg_clear_attribute_stats($schemaname text, $relname text, $attname text, $inherited boolean) returns void?;
+-- clear statistics on extended statistics object
+export extern volatile expr pg_clear_extended_stats($schemaname text, $relname text, $statistics_schemaname text, $statistics_name text, $inherited boolean) returns void?;
+-- clear statistics on relation
+export extern volatile expr pg_clear_relation_stats($schemaname text, $relname text) returns void?;
 -- encoding name of current database
 export extern strict stable expr pg_client_encoding() returns text;
 -- get actual version of collation from operating system
@@ -2818,12 +2984,14 @@ export extern strict stable expr pg_column_compression($arg1 any) returns text;
 export extern strict stable expr pg_column_is_updatable($arg1 regclass, $arg2 smallint, $arg3 boolean) returns boolean;
 -- bytes required to store the value, perhaps with compression
 export extern strict stable expr pg_column_size($arg1 any) returns integer;
+-- chunk ID of on-disk TOASTed value
+export extern strict stable expr pg_column_toast_chunk_id($arg1 any) returns oid;
 -- configuration load time
 export extern strict stable expr pg_conf_load_time() returns timestamptz;
 -- pg_controldata checkpoint state information as a function
-export extern strict volatile fn pg_control_checkpoint() returns table { checkpoint_lsn pg_lsn, redo_lsn pg_lsn, redo_wal_file text, timeline_id integer, prev_timeline_id integer, full_page_writes boolean, next_xid text, next_oid oid, next_multixact_id xid, next_multi_offset xid, oldest_xid xid, oldest_xid_dbid oid, oldest_active_xid xid, oldest_multi_xid xid, oldest_multi_dbid oid, oldest_commit_ts_xid xid, newest_commit_ts_xid xid, checkpoint_time timestamptz };
+export extern strict volatile fn pg_control_checkpoint() returns table { checkpoint_lsn pg_lsn, redo_lsn pg_lsn, redo_wal_file text, timeline_id integer, prev_timeline_id integer, full_page_writes boolean, logical_decoding boolean, next_xid text, next_oid oid, next_multixact_id xid, next_multi_offset bigint, oldest_xid xid, oldest_xid_dbid oid, oldest_active_xid xid, oldest_multi_xid xid, oldest_multi_dbid oid, oldest_commit_ts_xid xid, newest_commit_ts_xid xid, checkpoint_time timestamptz };
 -- pg_controldata init state information as a function
-export extern strict volatile fn pg_control_init() returns table { max_data_alignment integer, database_block_size integer, blocks_per_segment integer, wal_block_size integer, bytes_per_wal_segment integer, max_identifier_length integer, max_index_columns integer, max_toast_chunk_size integer, large_object_chunk_size integer, float8_pass_by_value boolean, data_page_checksum_version integer };
+export extern strict volatile fn pg_control_init() returns table { max_data_alignment integer, database_block_size integer, blocks_per_segment integer, wal_block_size integer, bytes_per_wal_segment integer, max_identifier_length integer, max_index_columns integer, max_toast_chunk_size integer, large_object_chunk_size integer, float8_pass_by_value boolean, data_page_checksum_version integer, default_char_signedness boolean };
 -- pg_controldata recovery state information as a function
 export extern strict volatile fn pg_control_recovery() returns table { min_recovery_end_lsn pg_lsn, min_recovery_end_timeline integer, backup_start_lsn pg_lsn, backup_end_lsn pg_lsn, end_of_backup_record_required boolean };
 -- pg_controldata general state information as a function
@@ -2846,6 +3014,8 @@ export extern strict volatile fn pg_create_logical_replication_slot($slot_name t
 export extern strict volatile fn pg_create_logical_replication_slot($slot_name text, $plugin text, $temporary boolean) returns table { slot_name text, lsn pg_lsn };
 -- set up a logical replication slot
 export extern strict volatile fn pg_create_logical_replication_slot($slot_name text, $plugin text, $temporary boolean, $twophase boolean) returns table { slot_name text, lsn pg_lsn };
+-- set up a logical replication slot
+export extern strict volatile fn pg_create_logical_replication_slot($slot_name text, $plugin text, $temporary boolean, $twophase boolean, $failover boolean) returns table { slot_name text, lsn pg_lsn };
 -- create a physical replication slot
 export extern strict volatile fn pg_create_physical_replication_slot($slot_name text) returns table { slot_name text, lsn pg_lsn };
 -- create a physical replication slot
@@ -2866,6 +3036,8 @@ export extern strict stable expr pg_current_xact_id() returns xid8;
 export extern strict stable expr pg_current_xact_id_if_assigned() returns xid8;
 -- get the open cursors for this session
 export extern strict stable fn pg_cursor() returns table { name text, statement text, is_holdable boolean, is_binary boolean, is_scrollable boolean, creation_time timestamptz };
+-- get actual version of database collation from operating system
+export extern strict volatile expr pg_database_collation_actual_version($arg1 oid) returns text;
 -- total disk space usage for the specified database
 export extern strict volatile expr pg_database_size($arg1 oid) returns bigint;
 -- total disk space usage for the specified database
@@ -2894,6 +3066,8 @@ export extern strict stable fn pg_extension_update_paths($name text) returns tab
 export extern strict stable expr pg_filenode_relation($arg1 oid, $arg2 oid) returns regclass;
 -- is function visible in search path?
 export extern strict stable expr pg_function_is_visible($arg1 oid) returns boolean;
+-- get ACL for SQL object
+export extern strict stable expr pg_get_acl($classid oid, $objid oid, $objsubid integer) returns aclitem[];
 -- list of catalog foreign key relationships
 export extern strict stable fn pg_get_catalog_foreign_keys() returns table { fktable regclass, fkcols text[], pktable regclass, pkcols text[], is_array boolean, is_opt boolean };
 -- constraint description
@@ -2920,24 +3094,34 @@ export extern strict stable expr pg_get_functiondef($arg1 oid) returns text;
 export extern strict stable expr pg_get_indexdef($arg1 oid) returns text;
 -- index description (full create statement or single expression) with pretty-print option
 export extern strict stable expr pg_get_indexdef($arg1 oid, $arg2 integer, $arg3 boolean) returns text;
+-- get info about loaded modules
+export extern strict volatile fn pg_get_loaded_modules() returns table { module_name text, version text, file_name text };
 -- view members of a multixactid
 export extern strict volatile fn pg_get_multixact_members($multixid xid) returns table { xid xid, mode text };
+-- get current multixact usage statistics
+export extern strict volatile fn pg_get_multixact_stats() returns table { num_mxids bigint, num_members bigint, members_size bigint, oldest_multixact xid };
 -- get OID-based object address from name/args arrays
 export extern strict stable fn pg_get_object_address($type text, $object_names text[], $object_args text[]) returns table { classid oid, objid oid, objsubid integer };
 -- partition constraint description
 export extern strict stable expr pg_get_partition_constraintdef($arg1 oid) returns text;
 -- partition key description
 export extern strict stable expr pg_get_partkeydef($arg1 oid) returns text;
--- get OIDs of tables in a publication
-export extern strict stable fn pg_get_publication_tables($pubname text) returns table { relid oid };
+-- get OIDs of sequences in a publication
+export extern strict stable fn pg_get_publication_sequences($pubname text) returns table { relid oid };
+-- get information of the tables that are part of the specified publications
+export extern strict stable fn pg_get_publication_tables(...$pubnames text) returns table { pubid oid, relid oid, attrs int2vector, qual pg_node_tree };
+-- get information of the specified table that is part of the specified publications
+export extern strict stable fn pg_get_publication_tables($pubnames text[], $target_relid oid) returns table { pubid oid, relid oid, attrs int2vector, qual pg_node_tree };
 -- oid of replica identity index if any
 export extern strict stable expr pg_get_replica_identity_index($arg1 regclass) returns regclass;
 -- information about replication slots currently in use
-export extern stable fn pg_get_replication_slots() returns table { slot_name text, plugin text, slot_type text, datoid oid, temporary boolean, active boolean, active_pid integer, xmin xid, catalog_xmin xid, restart_lsn pg_lsn, confirmed_flush_lsn pg_lsn, wal_status text, safe_wal_size bigint, two_phase boolean };
+export extern stable fn pg_get_replication_slots() returns table { slot_name text, plugin text, slot_type text, datoid oid, temporary boolean, active boolean, active_pid integer, xmin xid, catalog_xmin xid, restart_lsn pg_lsn, confirmed_flush_lsn pg_lsn, wal_status text, safe_wal_size bigint, two_phase boolean, two_phase_at pg_lsn, inactive_since timestamptz, conflicting boolean, invalidation_reason text, failover boolean, synced boolean, slotsync_skip_reason text };
 -- source text of a rule
 export extern strict stable expr pg_get_ruledef($arg1 oid) returns text;
 -- source text of a rule with pretty-print option
 export extern strict stable expr pg_get_ruledef($arg1 oid, $arg2 boolean) returns text;
+-- return sequence tuple, for use by pg_dump and sequence synchronization
+export extern strict volatile fn pg_get_sequence_data($sequence_oid regclass) returns table { last_value bigint, is_called boolean, page_lsn pg_lsn };
 -- name of sequence for a serial column
 export extern strict stable expr pg_get_serial_sequence($arg1 text, $arg2 text) returns text;
 -- extended statistics object description
@@ -2962,8 +3146,14 @@ export extern strict stable expr pg_get_viewdef($arg1 oid, $arg2 boolean) return
 export extern strict stable expr pg_get_viewdef($arg1 oid, $arg2 integer) returns text;
 -- select statement of a view with pretty-print option
 export extern strict stable expr pg_get_viewdef($arg1 text, $arg2 boolean) returns text;
+-- describe wait events
+export extern strict volatile fn pg_get_wait_events() returns table { type text, name text, description text };
 -- get wal replay pause state
 export extern strict volatile expr pg_get_wal_replay_pause_state() returns text;
+-- get resource managers loaded in system
+export extern strict volatile fn pg_get_wal_resource_managers() returns table { rm_id integer, rm_name text, rm_builtin boolean };
+-- WAL summarizer state
+export extern strict volatile fn pg_get_wal_summarizer_state() returns table { summarized_tli bigint, summarized_lsn pg_lsn, pending_lsn pg_lsn, summarizer_pid integer };
 -- current user privilege on role by role oid
 export extern strict stable expr pg_has_role($arg1 oid, $arg2 text) returns boolean;
 -- current user privilege on role by role name
@@ -2992,8 +3182,10 @@ export extern strict stable expr pg_indexam_has_property($arg1 oid, $arg2 text) 
 export extern strict immutable expr pg_indexam_progress_phasename($arg1 oid, $arg2 bigint) returns text;
 -- disk space usage for all indexes attached to the specified table
 export extern strict volatile expr pg_indexes_size($arg1 regclass) returns bigint;
--- true if server is in online backup
-export extern strict volatile expr pg_is_in_backup() returns boolean;
+-- get error details if string is not valid input for data type
+export extern strict stable fn pg_input_error_info($value text, $type_name text) returns table { message text, detail text, hint text, sql_error_code text };
+-- test whether string is valid input for data type
+export extern strict stable expr pg_input_is_valid($arg1 text, $arg2 text) returns boolean;
 -- true if server is in recovery
 export extern strict volatile expr pg_is_in_recovery() returns boolean;
 -- is schema another session's temp schema?
@@ -3016,12 +3208,14 @@ export extern strict volatile expr pg_last_xact_replay_timestamp() returns times
 export extern strict stable fn pg_listening_channels() returns table { pg_listening_channels text };
 -- view system lock information
 export extern strict volatile fn pg_lock_status() returns table { locktype text, database oid, relation oid, page integer, tuple smallint, virtualxid text, transactionid xid, classid oid, objid oid, objsubid smallint, virtualtransaction text, pid integer, mode text, granted boolean, fastpath boolean, waitstart timestamptz };
--- log memory contexts of the specified backend
-export extern strict volatile expr pg_log_backend_memory_contexts($arg1 integer) returns boolean;
 -- emit a binary logical decoding message
-export extern strict volatile expr pg_logical_emit_message($arg1 boolean, $arg2 text, $arg3 bytea) returns pg_lsn;
+export extern strict volatile expr pg_logical_emit_message($transactional boolean, $prefix text, $message bytea) returns pg_lsn;
 -- emit a textual logical decoding message
-export extern strict volatile expr pg_logical_emit_message($arg1 boolean, $arg2 text, $arg3 text) returns pg_lsn;
+export extern strict volatile expr pg_logical_emit_message($transactional boolean, $prefix text, $message text) returns pg_lsn;
+-- emit a binary logical decoding message
+export extern strict volatile expr pg_logical_emit_message($transactional boolean, $prefix text, $message bytea, $flush boolean) returns pg_lsn;
+-- emit a textual logical decoding message
+export extern strict volatile expr pg_logical_emit_message($transactional boolean, $prefix text, $message text, $flush boolean) returns pg_lsn;
 -- get binary changes from replication slot
 export extern volatile fn pg_logical_slot_get_binary_changes($slot_name text, $upto_lsn pg_lsn, $upto_nchanges integer) returns table { lsn pg_lsn, xid xid, data bytea };
 -- get binary changes from replication slot
@@ -3078,6 +3272,8 @@ export extern strict volatile expr pg_nextoid($arg1 regclass, $arg2 text, $arg3 
 export extern strict stable expr pg_node_tree_send($arg1 pg_node_tree) returns bytea;
 -- get the fraction of the asynchronous notification queue currently in use
 export extern strict volatile expr pg_notification_queue_usage() returns double precision;
+-- Is NUMA support available?
+export extern strict stable expr pg_numa_available() returns boolean;
 -- is opclass visible in search path?
 export extern strict stable expr pg_opclass_is_visible($arg1 oid) returns boolean;
 -- is operator visible in search path?
@@ -3095,11 +3291,9 @@ export extern strict volatile fn pg_partition_tree($rootrelid regclass) returns 
 -- postmaster start time
 export extern strict stable expr pg_postmaster_start_time() returns timestamptz;
 -- get the prepared statements for this session
-export extern strict stable fn pg_prepared_statement() returns table { name text, statement text, prepare_time timestamptz, parameter_types regtype[], from_sql boolean, generic_plans bigint, custom_plans bigint };
+export extern strict stable fn pg_prepared_statement() returns table { name text, statement text, prepare_time timestamptz, parameter_types regtype[], result_types regtype[], from_sql boolean, generic_plans bigint, custom_plans bigint };
 -- view two-phase transactions
 export extern strict volatile fn pg_prepared_xact() returns table { transaction xid, gid text, prepared timestamptz, ownerid oid, dbid oid };
--- read text from a file - old version for adminpack 1.0
-export extern strict volatile expr pg_read_file_old($arg1 text, $arg2 bigint, $arg3 bigint) returns text;
 -- filenode identifier of relation
 export extern strict stable expr pg_relation_filenode($arg1 regclass) returns oid;
 -- file path of relation
@@ -3114,14 +3308,20 @@ export extern strict volatile expr pg_relation_size($arg1 regclass) returns bigi
 export extern strict volatile expr pg_relation_size($arg1 regclass, $arg2 text) returns bigint;
 -- advance logical replication slot
 export extern strict volatile fn pg_replication_slot_advance($slot_name text, $upto_lsn pg_lsn) returns table { slot_name text, end_lsn pg_lsn };
--- rotate log file - old version for adminpack 1.0
-export extern strict volatile expr pg_rotate_logfile_old() returns boolean;
+-- restore statistics on attribute
+export extern volatile expr pg_restore_attribute_stats(...$kwargs any) returns boolean?;
+-- restore statistics on extended statistics object
+export extern volatile expr pg_restore_extended_stats(...$kwargs any) returns boolean?;
+-- restore statistics on relation
+export extern volatile expr pg_restore_relation_stats(...$kwargs any) returns boolean?;
 -- get array of PIDs of sessions blocking specified backend PID from acquiring a safe snapshot
 export extern strict volatile expr pg_safe_snapshot_blocking_pids($arg1 integer) returns integer[];
 -- sequence last value
 export extern strict volatile expr pg_sequence_last_value($arg1 regclass) returns bigint;
 -- sequence parameters, for use by information schema
 export extern strict stable fn pg_sequence_parameters($sequence_oid oid) returns table { start_value bigint, minimum_value bigint, maximum_value bigint, increment bigint, cycle_option boolean, cache_size bigint, data_type oid };
+-- return flags for specified GUC
+export extern strict stable expr pg_settings_get_flags($arg1 text) returns text[];
 -- SHOW ALL as a function
 export extern strict stable fn pg_show_all_settings() returns table { name text, setting text, unit text, category text, short_desc text, extra_desc text, context text, vartype text, source text, min_val text, max_val text, enumvals text[], boot_val text, reset_val text, sourcefile text, sourceline integer, pending_restart boolean };
 -- convert a size in human-readable format with size units into bytes
@@ -3138,10 +3338,14 @@ export extern strict immutable fn pg_snapshot_xip($arg1 pg_snapshot) returns tab
 export extern strict immutable expr pg_snapshot_xmax($arg1 pg_snapshot) returns xid8;
 -- get xmin of snapshot
 export extern strict immutable expr pg_snapshot_xmin($arg1 pg_snapshot) returns xid8;
+-- sequence number and timeline ID given a wal filename
+export extern strict stable fn pg_split_walfile_name($file_name text) returns table { segment_number numeric, timeline_id bigint };
 -- statistics: discard current transaction's statistics snapshot
 export extern volatile expr pg_stat_clear_snapshot() returns void?;
+-- statistics: force stats to be flushed after the next commit
+export extern volatile expr pg_stat_force_next_flush() returns void?;
 -- statistics: information about currently active backends
-export extern stable fn pg_stat_get_activity($pid integer) returns table { datid oid, pid integer, usesysid oid, application_name text, state text, query text, wait_event_type text, wait_event text, xact_start timestamptz, query_start timestamptz, backend_start timestamptz, state_change timestamptz, client_addr inet, client_hostname text, client_port integer, backend_xid xid, backend_xmin xid, backend_type text, ssl boolean, sslversion text, sslcipher text, sslbits integer, ssl_client_dn text, ssl_client_serial numeric, ssl_issuer_dn text, gss_auth boolean, gss_princ text, gss_enc boolean, leader_pid integer, query_id bigint };
+export extern stable fn pg_stat_get_activity($pid integer) returns table { datid oid, pid integer, usesysid oid, application_name text, state text, query text, wait_event_type text, wait_event text, xact_start timestamptz, query_start timestamptz, backend_start timestamptz, state_change timestamptz, client_addr inet, client_hostname text, client_port integer, backend_xid xid, backend_xmin xid, backend_type text, ssl boolean, sslversion text, sslcipher text, sslbits integer, ssl_client_dn text, ssl_client_serial numeric, ssl_issuer_dn text, gss_auth boolean, gss_princ text, gss_enc boolean, gss_delegation boolean, leader_pid integer, query_id bigint };
 -- statistics: number of manual analyzes for a table
 export extern strict stable expr pg_stat_get_analyze_count($arg1 oid) returns bigint;
 -- statistics: information about WAL archiver
@@ -3150,6 +3354,8 @@ export extern stable fn pg_stat_get_archiver() returns table { archived_count bi
 export extern strict stable expr pg_stat_get_autoanalyze_count($arg1 oid) returns bigint;
 -- statistics: number of auto vacuums for a table
 export extern strict stable expr pg_stat_get_autovacuum_count($arg1 oid) returns bigint;
+-- autovacuum scores
+export extern strict stable fn pg_stat_get_autovacuum_scores() returns table { oid oid, score double precision, xid_score double precision, mxid_score double precision, vacuum_score double precision, vacuum_insert_score double precision, analyze_score double precision, do_vacuum boolean, do_analyze boolean, for_wraparound boolean };
 -- statistics: current query of backend
 export extern strict stable expr pg_stat_get_backend_activity($arg1 integer) returns text;
 -- statistics: start time for current query of backend
@@ -3162,44 +3368,58 @@ export extern strict stable expr pg_stat_get_backend_client_port($arg1 integer) 
 export extern strict stable expr pg_stat_get_backend_dbid($arg1 integer) returns oid;
 -- statistics: currently active backend IDs
 export extern strict stable fn pg_stat_get_backend_idset() returns table { pg_stat_get_backend_idset integer };
+-- statistics: backend IO statistics
+export extern strict volatile fn pg_stat_get_backend_io($backend_pid integer) returns table { backend_type text, object text, context text, reads bigint, read_bytes numeric, read_time double precision, writes bigint, write_bytes numeric, write_time double precision, writebacks bigint, writeback_time double precision, extends bigint, extend_bytes numeric, extend_time double precision, hits bigint, evictions bigint, reuses bigint, fsyncs bigint, fsync_time double precision, stats_reset timestamptz };
 -- statistics: PID of backend
 export extern strict stable expr pg_stat_get_backend_pid($arg1 integer) returns integer;
 -- statistics: start time for current backend session
 export extern strict stable expr pg_stat_get_backend_start($arg1 integer) returns timestamptz;
+-- statistics: get subtransaction status of backend
+export extern strict stable fn pg_stat_get_backend_subxact($bid integer) returns table { subxact_count integer, subxact_overflowed boolean };
 -- statistics: user ID of backend
 export extern strict stable expr pg_stat_get_backend_userid($arg1 integer) returns oid;
 -- statistics: wait event on which backend is currently waiting
 export extern strict stable expr pg_stat_get_backend_wait_event($arg1 integer) returns text;
 -- statistics: wait event type on which backend is currently waiting
 export extern strict stable expr pg_stat_get_backend_wait_event_type($arg1 integer) returns text;
+-- statistics: backend WAL activity
+export extern strict volatile fn pg_stat_get_backend_wal($backend_pid integer) returns table { wal_records bigint, wal_fpi bigint, wal_bytes numeric, wal_fpi_bytes numeric, wal_buffers_full bigint, stats_reset timestamptz };
 -- statistics: start time for backend's current transaction
 export extern strict stable expr pg_stat_get_backend_xact_start($arg1 integer) returns timestamptz;
--- statistics: number of buffers written by the bgwriter during checkpoints
-export extern strict stable expr pg_stat_get_bgwriter_buf_written_checkpoints() returns bigint;
 -- statistics: number of buffers written by the bgwriter for cleaning dirty buffers
 export extern strict stable expr pg_stat_get_bgwriter_buf_written_clean() returns bigint;
 -- statistics: number of times the bgwriter stopped processing when it had written too many buffers while cleaning
 export extern strict stable expr pg_stat_get_bgwriter_maxwritten_clean() returns bigint;
--- statistics: number of backend requested checkpoints started by the bgwriter
-export extern strict stable expr pg_stat_get_bgwriter_requested_checkpoints() returns bigint;
 -- statistics: last reset for the bgwriter
 export extern strict stable expr pg_stat_get_bgwriter_stat_reset_time() returns timestamptz;
--- statistics: number of timed checkpoints started by the bgwriter
-export extern strict stable expr pg_stat_get_bgwriter_timed_checkpoints() returns bigint;
 -- statistics: number of blocks fetched
 export extern strict stable expr pg_stat_get_blocks_fetched($arg1 oid) returns bigint;
 -- statistics: number of blocks found in cache
 export extern strict stable expr pg_stat_get_blocks_hit($arg1 oid) returns bigint;
 -- statistics: number of buffer allocations
 export extern strict stable expr pg_stat_get_buf_alloc() returns bigint;
--- statistics: number of backend buffer writes that did their own fsync
-export extern strict stable expr pg_stat_get_buf_fsync_backend() returns bigint;
--- statistics: number of buffers written by backends
-export extern strict stable expr pg_stat_get_buf_written_backend() returns bigint;
--- statistics: checkpoint time spent synchronizing buffers to disk, in milliseconds
-export extern strict stable expr pg_stat_get_checkpoint_sync_time() returns double precision;
--- statistics: checkpoint time spent writing buffers to disk, in milliseconds
-export extern strict stable expr pg_stat_get_checkpoint_write_time() returns double precision;
+-- statistics: number of buffers written during checkpoints and restartpoints
+export extern strict stable expr pg_stat_get_checkpointer_buffers_written() returns bigint;
+-- statistics: number of checkpoints performed by the checkpointer
+export extern strict stable expr pg_stat_get_checkpointer_num_performed() returns bigint;
+-- statistics: number of requested checkpoints started by the checkpointer
+export extern strict stable expr pg_stat_get_checkpointer_num_requested() returns bigint;
+-- statistics: number of timed checkpoints started by the checkpointer
+export extern strict stable expr pg_stat_get_checkpointer_num_timed() returns bigint;
+-- statistics: number of restartpoints performed by the checkpointer
+export extern strict stable expr pg_stat_get_checkpointer_restartpoints_performed() returns bigint;
+-- statistics: number of requested restartpoints started by the checkpointer
+export extern strict stable expr pg_stat_get_checkpointer_restartpoints_requested() returns bigint;
+-- statistics: number of timed restartpoints started by the checkpointer
+export extern strict stable expr pg_stat_get_checkpointer_restartpoints_timed() returns bigint;
+-- statistics: number of SLRU buffers written during checkpoints and restartpoints
+export extern strict stable expr pg_stat_get_checkpointer_slru_written() returns bigint;
+-- statistics: last reset for the checkpointer
+export extern strict stable expr pg_stat_get_checkpointer_stat_reset_time() returns timestamptz;
+-- statistics: checkpoint/restartpoint time spent synchronizing buffers to disk, in milliseconds
+export extern strict stable expr pg_stat_get_checkpointer_sync_time() returns double precision;
+-- statistics: checkpoint/restartpoint time spent writing buffers to disk, in milliseconds
+export extern strict stable expr pg_stat_get_checkpointer_write_time() returns double precision;
 -- statistics: session active time, in milliseconds
 export extern strict stable expr pg_stat_get_db_active_time($arg1 oid) returns double precision;
 -- statistics: block read time, in milliseconds
@@ -3220,6 +3440,8 @@ export extern strict stable expr pg_stat_get_db_conflict_all($arg1 oid) returns 
 export extern strict stable expr pg_stat_get_db_conflict_bufferpin($arg1 oid) returns bigint;
 -- statistics: recovery conflicts in database caused by relation lock
 export extern strict stable expr pg_stat_get_db_conflict_lock($arg1 oid) returns bigint;
+-- statistics: recovery conflicts in database caused by logical replication slot
+export extern strict stable expr pg_stat_get_db_conflict_logicalslot($arg1 oid) returns bigint;
 -- statistics: recovery conflicts in database caused by snapshot expiry
 export extern strict stable expr pg_stat_get_db_conflict_snapshot($arg1 oid) returns bigint;
 -- statistics: recovery conflicts in database caused by buffer deadlock
@@ -3232,6 +3454,10 @@ export extern strict stable expr pg_stat_get_db_deadlocks($arg1 oid) returns big
 export extern strict stable expr pg_stat_get_db_idle_in_transaction_time($arg1 oid) returns double precision;
 -- statistics: number of backends in database
 export extern strict stable expr pg_stat_get_db_numbackends($arg1 oid) returns integer;
+-- statistics: number of parallel workers effectively launched by queries
+export extern strict stable expr pg_stat_get_db_parallel_workers_launched($arg1 oid) returns bigint;
+-- statistics: number of parallel workers planned to be launched by queries
+export extern strict stable expr pg_stat_get_db_parallel_workers_to_launch($arg1 oid) returns bigint;
 -- statistics: session time, in milliseconds
 export extern strict stable expr pg_stat_get_db_session_time($arg1 oid) returns double precision;
 -- statistics: total number of sessions
@@ -3268,10 +3494,14 @@ export extern strict stable expr pg_stat_get_dead_tuples($arg1 oid) returns bigi
 export extern strict stable expr pg_stat_get_function_calls($arg1 oid) returns bigint;
 -- statistics: self execution time of function, in milliseconds
 export extern strict stable expr pg_stat_get_function_self_time($arg1 oid) returns double precision;
+-- statistics: last reset for a function
+export extern strict stable expr pg_stat_get_function_stat_reset_time($arg1 oid) returns timestamptz;
 -- statistics: total execution time of function, in milliseconds
 export extern strict stable expr pg_stat_get_function_total_time($arg1 oid) returns double precision;
 -- statistics: number of tuples inserted since last vacuum
 export extern strict stable expr pg_stat_get_ins_since_vacuum($arg1 oid) returns bigint;
+-- statistics: per backend type IO statistics
+export extern strict volatile fn pg_stat_get_io() returns table { backend_type text, object text, context text, reads bigint, read_bytes numeric, read_time double precision, writes bigint, write_bytes numeric, write_time double precision, writebacks bigint, writeback_time double precision, extends bigint, extend_bytes numeric, extend_time double precision, hits bigint, evictions bigint, reuses bigint, fsyncs bigint, fsync_time double precision, stats_reset timestamptz };
 -- statistics: last manual analyze time for a table
 export extern strict stable expr pg_stat_get_last_analyze_time($arg1 oid) returns timestamptz;
 -- statistics: last auto analyze time for a table
@@ -3280,22 +3510,42 @@ export extern strict stable expr pg_stat_get_last_autoanalyze_time($arg1 oid) re
 export extern strict stable expr pg_stat_get_last_autovacuum_time($arg1 oid) returns timestamptz;
 -- statistics: last manual vacuum time for a table
 export extern strict stable expr pg_stat_get_last_vacuum_time($arg1 oid) returns timestamptz;
+-- statistics: time of the last scan for table/index
+export extern strict stable expr pg_stat_get_lastscan($arg1 oid) returns timestamptz;
 -- statistics: number of live tuples
 export extern strict stable expr pg_stat_get_live_tuples($arg1 oid) returns bigint;
+-- statistics: per lock type statistics
+export extern strict volatile fn pg_stat_get_lock() returns table { locktype text, waits bigint, wait_time double precision, fastpath_exceeded bigint, stats_reset timestamptz };
 -- statistics: number of tuples changed since last analyze
 export extern strict stable expr pg_stat_get_mod_since_analyze($arg1 oid) returns bigint;
 -- statistics: number of scans done for table/index
 export extern strict stable expr pg_stat_get_numscans($arg1 oid) returns bigint;
 -- statistics: information about progress of backends running maintenance command
 export extern strict stable fn pg_stat_get_progress_info($cmdtype text) returns table { pid integer, datid oid, relid oid, param1 bigint, param2 bigint, param3 bigint, param4 bigint, param5 bigint, param6 bigint, param7 bigint, param8 bigint, param9 bigint, param10 bigint, param11 bigint, param12 bigint, param13 bigint, param14 bigint, param15 bigint, param16 bigint, param17 bigint, param18 bigint, param19 bigint, param20 bigint };
+-- statistics: information about WAL recovery
+export extern stable fn pg_stat_get_recovery() returns table { promote_triggered boolean, last_replayed_read_lsn pg_lsn, last_replayed_end_lsn pg_lsn, last_replayed_tli integer, replay_end_lsn pg_lsn, replay_end_tli integer, recovery_last_xact_time timestamptz, current_chunk_start_time timestamptz, pause_state text };
+-- statistics: information about WAL prefetching
+export extern strict volatile fn pg_stat_get_recovery_prefetch() returns table { stats_reset timestamptz, prefetch bigint, hit bigint, skip_init bigint, skip_new bigint, skip_fpw bigint, skip_rep bigint, wal_distance integer, block_distance integer, io_depth integer };
 -- statistics: information about replication slot
-export extern stable fn pg_stat_get_replication_slot($slot_name text) returns table { slot_name text, spill_txns bigint, spill_count bigint, spill_bytes bigint, stream_txns bigint, stream_count bigint, stream_bytes bigint, total_txns bigint, total_bytes bigint, stats_reset timestamptz };
+export extern strict stable fn pg_stat_get_replication_slot($slot_name text) returns table { slot_name text, spill_txns bigint, spill_count bigint, spill_bytes bigint, stream_txns bigint, stream_count bigint, stream_bytes bigint, mem_exceeded_count bigint, total_txns bigint, total_bytes bigint, slotsync_skip_count bigint, slotsync_last_skip timestamptz, stats_reset timestamptz };
 -- statistics: information about SLRU caches
 export extern stable fn pg_stat_get_slru() returns table { name text, blks_zeroed bigint, blks_hit bigint, blks_read bigint, blks_written bigint, blks_exists bigint, flushes bigint, truncates bigint, stats_reset timestamptz };
 -- statistics: timestamp of the current statistics snapshot
 export extern strict stable expr pg_stat_get_snapshot_timestamp() returns timestamptz;
+-- statistics: last reset for a relation
+export extern strict stable expr pg_stat_get_stat_reset_time($arg1 oid) returns timestamptz;
 -- statistics: information about subscription
-export extern stable fn pg_stat_get_subscription($subid oid) returns table { subid oid, relid oid, pid integer, received_lsn pg_lsn, last_msg_send_time timestamptz, last_msg_receipt_time timestamptz, latest_end_lsn pg_lsn, latest_end_time timestamptz };
+export extern stable fn pg_stat_get_subscription($subid oid) returns table { subid oid, relid oid, pid integer, leader_pid integer, received_lsn pg_lsn, last_msg_send_time timestamptz, last_msg_receipt_time timestamptz, latest_end_lsn pg_lsn, latest_end_time timestamptz, worker_type text };
+-- statistics: information about subscription stats
+export extern strict stable fn pg_stat_get_subscription_stats($subid oid) returns table { subid oid, apply_error_count bigint, sync_seq_error_count bigint, sync_table_error_count bigint, confl_insert_exists bigint, confl_update_origin_differs bigint, confl_update_exists bigint, confl_update_deleted bigint, confl_update_missing bigint, confl_delete_origin_differs bigint, confl_delete_missing bigint, confl_multiple_unique_conflicts bigint, stats_reset timestamptz };
+-- total analyze time, in milliseconds
+export extern strict stable expr pg_stat_get_total_analyze_time($arg1 oid) returns double precision;
+-- total autoanalyze time, in milliseconds
+export extern strict stable expr pg_stat_get_total_autoanalyze_time($arg1 oid) returns double precision;
+-- total autovacuum time, in milliseconds
+export extern strict stable expr pg_stat_get_total_autovacuum_time($arg1 oid) returns double precision;
+-- total vacuum time, in milliseconds
+export extern strict stable expr pg_stat_get_total_vacuum_time($arg1 oid) returns double precision;
 -- statistics: number of tuples deleted
 export extern strict stable expr pg_stat_get_tuples_deleted($arg1 oid) returns bigint;
 -- statistics: number of tuples fetched by idxscan
@@ -3304,6 +3554,8 @@ export extern strict stable expr pg_stat_get_tuples_fetched($arg1 oid) returns b
 export extern strict stable expr pg_stat_get_tuples_hot_updated($arg1 oid) returns bigint;
 -- statistics: number of tuples inserted
 export extern strict stable expr pg_stat_get_tuples_inserted($arg1 oid) returns bigint;
+-- statistics: number of tuples updated onto a new page
+export extern strict stable expr pg_stat_get_tuples_newpage_updated($arg1 oid) returns bigint;
 -- statistics: number of tuples read by seqscan
 export extern strict stable expr pg_stat_get_tuples_returned($arg1 oid) returns bigint;
 -- statistics: number of tuples updated
@@ -3311,7 +3563,7 @@ export extern strict stable expr pg_stat_get_tuples_updated($arg1 oid) returns b
 -- statistics: number of manual vacuums for a table
 export extern strict stable expr pg_stat_get_vacuum_count($arg1 oid) returns bigint;
 -- statistics: information about WAL activity
-export extern stable fn pg_stat_get_wal() returns table { wal_records bigint, wal_fpi bigint, wal_bytes numeric, wal_buffers_full bigint, wal_write bigint, wal_sync bigint, wal_write_time double precision, wal_sync_time double precision, stats_reset timestamptz };
+export extern stable fn pg_stat_get_wal() returns table { wal_records bigint, wal_fpi bigint, wal_bytes numeric, wal_fpi_bytes numeric, wal_buffers_full bigint, stats_reset timestamptz };
 -- statistics: information about WAL receiver
 export extern stable fn pg_stat_get_wal_receiver() returns table { pid integer, status text, receive_start_lsn pg_lsn, receive_start_tli integer, written_lsn pg_lsn, flushed_lsn pg_lsn, received_tli integer, last_msg_send_time timestamptz, last_msg_receipt_time timestamptz, latest_end_lsn pg_lsn, latest_end_time timestamptz, slot_name text, sender_host text, sender_port integer, conninfo text };
 -- statistics: information about currently active replication
@@ -3336,12 +3588,18 @@ export extern strict volatile expr pg_stat_get_xact_tuples_fetched($arg1 oid) re
 export extern strict volatile expr pg_stat_get_xact_tuples_hot_updated($arg1 oid) returns bigint;
 -- statistics: number of tuples inserted in current transaction
 export extern strict volatile expr pg_stat_get_xact_tuples_inserted($arg1 oid) returns bigint;
+-- statistics: number of tuples updated onto a new page in current transaction
+export extern strict volatile expr pg_stat_get_xact_tuples_newpage_updated($arg1 oid) returns bigint;
 -- statistics: number of tuples read by seqscan in current transaction
 export extern strict volatile expr pg_stat_get_xact_tuples_returned($arg1 oid) returns bigint;
 -- statistics: number of tuples updated in current transaction
 export extern strict volatile expr pg_stat_get_xact_tuples_updated($arg1 oid) returns bigint;
 -- is statistics object visible in search path?
 export extern strict stable expr pg_statistics_obj_is_visible($arg1 oid) returns boolean;
+-- stop making pinned objects during initdb
+export extern strict volatile expr pg_stop_making_pinned_objects() returns void;
+-- sync replication slots from the primary to the standby
+export extern strict volatile expr pg_sync_replication_slots() returns void;
 -- is table visible in search path?
 export extern strict stable expr pg_table_is_visible($arg1 oid) returns boolean;
 -- disk space usage for the specified table, including TOAST, free space and visibility map
@@ -3354,8 +3612,10 @@ export extern strict stable expr pg_tablespace_location($arg1 oid) returns text;
 export extern strict volatile expr pg_tablespace_size($arg1 oid) returns bigint;
 -- total disk space usage for the specified tablespace
 export extern strict volatile expr pg_tablespace_size($arg1 text) returns bigint;
--- get the available time zone abbreviations
-export extern strict stable fn pg_timezone_abbrevs() returns table { abbrev text, utc_offset interval, is_dst boolean };
+-- get abbreviations from timezone_abbreviations
+export extern strict stable fn pg_timezone_abbrevs_abbrevs() returns table { abbrev text, utc_offset interval, is_dst boolean };
+-- get abbreviations from current timezone
+export extern strict stable fn pg_timezone_abbrevs_zone() returns table { abbrev text, utc_offset interval, is_dst boolean };
 -- get the available time zone names
 export extern strict stable fn pg_timezone_names() returns table { name text, abbrev text, utc_offset interval, is_dst boolean };
 -- total disk space usage for the specified table and associated indexes
@@ -3378,6 +3638,8 @@ export extern stable expr pg_typeof($arg1 any) returns regtype?;
 export extern strict immutable expr pg_visible_in_snapshot($arg1 xid8, $arg2 pg_snapshot) returns boolean;
 -- difference in bytes, given two wal locations
 export extern strict immutable expr pg_wal_lsn_diff($arg1 pg_lsn, $arg2 pg_lsn) returns numeric;
+-- contents of a WAL summary file
+export extern strict volatile fn pg_wal_summary_contents($tli bigint, $start_lsn pg_lsn, $end_lsn pg_lsn) returns table { relfilenode oid, reltablespace oid, reldatabase oid, relforknumber smallint, relblocknumber bigint, is_limit_block boolean };
 -- wal filename, given a wal location
 export extern strict immutable expr pg_walfile_name($arg1 pg_lsn) returns text;
 -- wal filename and byte offset, given a wal location
@@ -3405,8 +3667,6 @@ export extern strict immutable expr point($arg1 box) returns point;
 export extern strict immutable expr point($arg1 circle) returns point;
 -- center of
 export extern strict immutable expr point($arg1 lseg) returns point;
--- center of
-export extern strict immutable expr point($arg1 path) returns point;
 -- center of
 export extern strict immutable expr point($arg1 polygon) returns point;
 -- convert x, y to point
@@ -3527,6 +3787,24 @@ export extern strict immutable expr radians($arg1 double precision) returns doub
 export extern strict immutable expr radius($arg1 circle) returns double precision;
 -- random value
 export extern volatile expr random() returns double precision!;
+-- random bigint in range
+export extern strict volatile expr random($min bigint, $max bigint) returns bigint;
+-- random date in range
+export extern strict volatile expr random($min date, $max date) returns date;
+-- random integer in range
+export extern strict volatile expr random($min integer, $max integer) returns integer;
+-- random numeric in range
+export extern strict volatile expr random($min numeric, $max numeric) returns numeric;
+-- random timestamp in range
+export extern strict volatile expr random($min timestamp, $max timestamp) returns timestamp;
+-- random timestamptz in range
+export extern strict volatile expr random($min timestamptz, $max timestamptz) returns timestamptz;
+-- random value from normal distribution
+export extern strict volatile expr random_normal() returns double precision;
+-- random value from normal distribution
+export extern strict volatile expr random_normal($mean double precision) returns double precision;
+-- random value from normal distribution
+export extern strict volatile expr random_normal($mean double precision, $stddev double precision) returns double precision;
 -- integer rank with gaps
 export extern immutable window rank() returns bigint!;
 -- convert text to regclass
@@ -3538,27 +3816,67 @@ export extern strict immutable expr regcollationsend($arg1 regcollation) returns
 -- I/O
 export extern strict immutable expr regconfigsend($arg1 regconfig) returns bytea;
 -- I/O
+export extern strict immutable expr regdatabasesend($arg1 regdatabase) returns bytea;
+-- I/O
 export extern strict immutable expr regdictionarysend($arg1 regdictionary) returns bytea;
+-- count regexp matches
+export extern strict immutable expr regexp_count($string text, $pattern text) returns integer;
+-- count regexp matches
+export extern strict immutable expr regexp_count($string text, $pattern text, $start integer) returns integer;
+-- count regexp matches
+export extern strict immutable expr regexp_count($string text, $pattern text, $start integer, $flags text) returns integer;
+-- position of regexp match
+export extern strict immutable expr regexp_instr($string text, $pattern text) returns integer;
+-- position of regexp match
+export extern strict immutable expr regexp_instr($string text, $pattern text, $start integer) returns integer;
+-- position of regexp match
+export extern strict immutable expr regexp_instr($string text, $pattern text, $start integer, $n integer) returns integer;
+-- position of regexp match
+export extern strict immutable expr regexp_instr($string text, $pattern text, $start integer, $n integer, $endoption integer) returns integer;
+-- position of regexp match
+export extern strict immutable expr regexp_instr($string text, $pattern text, $start integer, $n integer, $endoption integer, $flags text) returns integer;
+-- position of regexp match
+export extern strict immutable expr regexp_instr($string text, $pattern text, $start integer, $n integer, $endoption integer, $flags text, $subexpr integer) returns integer;
+-- test for regexp match
+export extern strict immutable expr regexp_like($string text, $pattern text) returns boolean;
+-- test for regexp match
+export extern strict immutable expr regexp_like($string text, $pattern text, $flags text) returns boolean;
 -- Regex lookups return NULL when there is no match.
 export extern strict immutable expr regexp_match($string text, $pattern text) returns text[]?;
 -- find first match for regexp
 export extern strict immutable expr regexp_match($string text, $pattern text, $flags text) returns text[]?;
 -- find match(es) for regexp
-export extern strict immutable fn regexp_matches($arg1 text, $arg2 text) returns table { regexp_matches text[] };
+export extern strict immutable fn regexp_matches($string text, $pattern text) returns table { regexp_matches text[] };
 -- find match(es) for regexp
-export extern strict immutable fn regexp_matches($arg1 text, $arg2 text, $arg3 text) returns table { regexp_matches text[] };
+export extern strict immutable fn regexp_matches($string text, $pattern text, $flags text) returns table { regexp_matches text[] };
 -- replace text using regexp
-export extern strict immutable expr regexp_replace($arg1 text, $arg2 text, $arg3 text) returns text;
+export extern strict immutable expr regexp_replace($string text, $pattern text, $replacement text) returns text;
 -- replace text using regexp
-export extern strict immutable expr regexp_replace($arg1 text, $arg2 text, $arg3 text, $arg4 text) returns text;
+export extern strict immutable expr regexp_replace($string text, $pattern text, $replacement text, $start integer) returns text;
+-- replace text using regexp
+export extern strict immutable expr regexp_replace($string text, $pattern text, $replacement text, $flags text) returns text;
+-- replace text using regexp
+export extern strict immutable expr regexp_replace($string text, $pattern text, $replacement text, $start integer, $n integer) returns text;
+-- replace text using regexp
+export extern strict immutable expr regexp_replace($string text, $pattern text, $replacement text, $start integer, $n integer, $flags text) returns text;
 -- split string by pattern
-export extern strict immutable expr regexp_split_to_array($arg1 text, $arg2 text) returns text[];
+export extern strict immutable expr regexp_split_to_array($string text, $pattern text) returns text[];
 -- split string by pattern
-export extern strict immutable expr regexp_split_to_array($arg1 text, $arg2 text, $arg3 text) returns text[];
+export extern strict immutable expr regexp_split_to_array($string text, $pattern text, $flags text) returns text[];
 -- split string by pattern
-export extern strict immutable fn regexp_split_to_table($arg1 text, $arg2 text) returns table { regexp_split_to_table text };
+export extern strict immutable fn regexp_split_to_table($string text, $pattern text) returns table { regexp_split_to_table text };
 -- split string by pattern
-export extern strict immutable fn regexp_split_to_table($arg1 text, $arg2 text, $arg3 text) returns table { regexp_split_to_table text };
+export extern strict immutable fn regexp_split_to_table($string text, $pattern text, $flags text) returns table { regexp_split_to_table text };
+-- extract substring that matches regexp
+export extern strict immutable expr regexp_substr($string text, $pattern text) returns text?;
+-- extract substring that matches regexp
+export extern strict immutable expr regexp_substr($string text, $pattern text, $start integer) returns text?;
+-- extract substring that matches regexp
+export extern strict immutable expr regexp_substr($string text, $pattern text, $start integer, $n integer) returns text?;
+-- extract substring that matches regexp
+export extern strict immutable expr regexp_substr($string text, $pattern text, $start integer, $n integer, $flags text) returns text?;
+-- extract substring that matches regexp
+export extern strict immutable expr regexp_substr($string text, $pattern text, $start integer, $n integer, $flags text, $subexpr integer) returns text?;
 -- I/O
 export extern strict immutable expr regnamespacesend($arg1 regnamespace) returns bytea;
 -- I/O
@@ -3595,6 +3913,8 @@ export extern strict immutable expr regtypesend($arg1 regtype) returns bytea;
 export extern strict immutable expr repeat($arg1 text, $arg2 integer) returns text;
 -- replace all occurrences in string of old_substr with new_substr
 export extern strict immutable expr replace($arg1 text, $arg2 text, $arg3 text) returns text;
+-- reverse bytea
+export extern strict immutable expr reverse($arg1 bytea) returns bytea;
 -- reverse text
 export extern strict immutable expr reverse($arg1 text) returns text;
 -- extract the last n characters
@@ -3722,9 +4042,9 @@ export extern immutable agg stddev_samp($arg1 real) returns double precision;
 -- sample standard deviation of smallint input values
 export extern immutable agg stddev_samp($arg1 smallint) returns numeric;
 -- concatenate aggregate input into a bytea
-export extern immutable agg string_agg($arg1 bytea, $arg2 bytea) returns bytea;
+export extern immutable agg string_agg($value bytea, $delimiter bytea) returns bytea;
 -- concatenate aggregate input into a string
-export extern immutable agg string_agg($arg1 text, $arg2 text) returns text;
+export extern immutable agg string_agg($value text, $delimiter text) returns text;
 -- split delimited text
 export extern immutable expr string_to_array($arg1 text, $arg2 text) returns text[]?;
 -- split delimited text, with null string
@@ -3777,6 +4097,8 @@ export extern immutable agg sum($arg1 numeric) returns numeric;
 export extern immutable agg sum($arg1 real) returns real;
 -- sum as bigint across all smallint input values
 export extern immutable agg sum($arg1 smallint) returns bigint;
+-- system user name
+export extern strict stable expr system_user() returns text;
 -- map table contents to XML
 export extern strict stable expr table_to_xml($tbl regclass, $nulls boolean, $tableforest boolean, $targetns text) returns xml;
 -- map table contents and structure to XML and XML Schema
@@ -3857,6 +4179,10 @@ export extern strict immutable expr textregexeq($arg1 text, $arg2 text) returns 
 export extern strict immutable expr textregexne($arg1 text, $arg2 text) returns boolean;
 -- I/O
 export extern strict stable expr textsend($arg1 text) returns bytea;
+-- extract block number from tid
+export extern strict immutable expr tid_block($arg1 tid) returns bigint;
+-- extract offset number from tid
+export extern strict immutable expr tid_offset($arg1 tid) returns integer;
 -- implementation of = operator
 export extern strict immutable expr tideq($arg1 tid, $arg2 tid) returns boolean;
 -- implementation of >= operator
@@ -4019,6 +4345,10 @@ export extern strict immutable expr timestamptz_gt($arg1 timestamptz, $arg2 time
 export extern strict stable expr timestamptz_gt_date($arg1 timestamptz, $arg2 date) returns boolean;
 -- implementation of > operator
 export extern strict stable expr timestamptz_gt_timestamp($arg1 timestamptz, $arg2 timestamp) returns boolean;
+-- hash
+export extern strict immutable expr timestamptz_hash($arg1 timestamptz) returns integer;
+-- hash
+export extern strict immutable expr timestamptz_hash_extended($arg1 timestamptz, $arg2 bigint) returns bigint;
 -- larger of two
 export extern strict immutable expr timestamptz_larger($arg1 timestamptz, $arg2 timestamptz) returns timestamptz;
 -- implementation of <= operator
@@ -4085,6 +4415,12 @@ export extern strict immutable expr timetz_send($arg1 timetz) returns bytea;
 export extern strict immutable expr timetz_smaller($arg1 timetz, $arg2 timetz) returns timetz;
 -- implementation of + operator
 export extern strict immutable expr timetzdate_pl($arg1 timetz, $arg2 date) returns timestamptz;
+-- adjust timestamp to local time zone
+export extern strict stable expr timezone($arg1 timestamp) returns timestamptz;
+-- adjust timestamp to local time zone
+export extern strict stable expr timezone($arg1 timestamptz) returns timestamp;
+-- adjust time to local time zone
+export extern strict stable expr timezone($arg1 timetz) returns timetz;
 -- adjust timestamp to new time zone
 export extern strict immutable expr timezone($arg1 interval, $arg2 timestamp) returns timestamptz;
 -- adjust timestamp to new time zone
@@ -4096,13 +4432,17 @@ export extern strict immutable expr timezone($arg1 text, $arg2 timestamp) return
 -- adjust timestamp to new time zone
 export extern strict immutable expr timezone($arg1 text, $arg2 timestamptz) returns timestamp;
 -- adjust time with time zone to new zone
-export extern strict volatile expr timezone($arg1 text, $arg2 timetz) returns timetz;
+export extern strict stable expr timezone($arg1 text, $arg2 timetz) returns timetz;
 -- encode text from DB encoding to ASCII text
 export extern strict immutable expr to_ascii($arg1 text) returns text;
 -- encode text from encoding to ASCII text
 export extern strict immutable expr to_ascii($arg1 text, $arg2 integer) returns text;
 -- encode text from encoding to ASCII text
 export extern strict immutable expr to_ascii($arg1 text, $arg2 text) returns text;
+-- convert int8 number to binary
+export extern strict immutable expr to_bin($arg1 bigint) returns text;
+-- convert int4 number to binary
+export extern strict immutable expr to_bin($arg1 integer) returns text;
 -- format int8 to text
 export extern strict stable expr to_char($arg1 bigint, $arg2 text) returns text;
 -- format float8 to text
@@ -4131,10 +4471,16 @@ export extern strict stable expr to_json<T>($arg1 T) returns json;
 export extern strict stable expr to_jsonb<T>($arg1 T) returns jsonb;
 -- convert text to numeric
 export extern strict stable expr to_number($arg1 text, $arg2 text) returns numeric;
+-- convert int8 number to oct
+export extern strict immutable expr to_oct($arg1 bigint) returns text;
+-- convert int4 number to oct
+export extern strict immutable expr to_oct($arg1 integer) returns text;
 -- Registry lookups return NULL when the object does not exist.
 export extern strict stable expr to_regclass($name text) returns regclass?;
 -- convert classname to regcollation
 export extern strict stable expr to_regcollation($name text) returns regcollation?;
+-- convert database name to regdatabase
+export extern strict stable expr to_regdatabase($arg1 text) returns regdatabase;
 -- convert namespace name to regnamespace
 export extern strict stable expr to_regnamespace($name text) returns regnamespace?;
 -- convert operator name to regoper
@@ -4149,6 +4495,8 @@ export extern strict stable expr to_regprocedure($name text) returns regprocedur
 export extern strict stable expr to_regrole($name text) returns regrole?;
 -- convert type name to regtype
 export extern strict stable expr to_regtype($name text) returns regtype?;
+-- convert type name to type modifier
+export extern strict stable expr to_regtypemod($name text) returns integer?;
 -- convert UNIX epoch to timestamptz
 export extern strict immutable expr to_timestamp($arg1 double precision) returns timestamptz;
 -- convert text to timestamp with time zone
@@ -4353,6 +4701,10 @@ export extern strict immutable expr txid_snapshot_xmin($arg1 txid_snapshot) retu
 export extern strict volatile expr txid_status($arg1 bigint) returns text;
 -- is txid visible in snapshot?
 export extern strict immutable expr txid_visible_in_snapshot($arg1 bigint, $arg2 txid_snapshot) returns boolean;
+-- check valid Unicode
+export extern strict immutable expr unicode_assigned($arg1 text) returns boolean;
+-- Unicode version used by Postgres
+export extern strict immutable expr unicode_version() returns text;
 -- unescape Unicode characters
 export extern strict immutable expr unistr($arg1 text) returns text;
 -- Set-returning functions whose elements may be NULL even for non-null inputs.
@@ -4361,10 +4713,16 @@ export extern strict immutable fn unnest<T>($arr T[]) returns table { unnest T? 
 export extern strict immutable fn unnest($tsvector tsvector) returns table { lexeme text, positions smallint[], weights text[] };
 -- uppercase
 export extern strict immutable expr upper($arg1 text) returns text;
+-- convert bytea to uuid
+export extern strict immutable expr uuid($arg1 bytea) returns uuid;
 -- less-equal-greater
 export extern strict immutable expr uuid_cmp($arg1 uuid, $arg2 uuid) returns integer;
 -- implementation of = operator
 export extern strict immutable expr uuid_eq($arg1 uuid, $arg2 uuid) returns boolean;
+-- extract timestamp from UUID
+export extern strict immutable expr uuid_extract_timestamp($arg1 uuid) returns timestamptz;
+-- extract version from RFC 9562 UUID
+export extern strict immutable expr uuid_extract_version($arg1 uuid) returns smallint;
 -- implementation of >= operator
 export extern strict immutable expr uuid_ge($arg1 uuid, $arg2 uuid) returns boolean;
 -- implementation of > operator
@@ -4381,6 +4739,12 @@ export extern strict immutable expr uuid_lt($arg1 uuid, $arg2 uuid) returns bool
 export extern strict immutable expr uuid_ne($arg1 uuid, $arg2 uuid) returns boolean;
 -- I/O
 export extern strict immutable expr uuid_send($arg1 uuid) returns bytea;
+-- generate UUID version 4
+export extern strict volatile expr uuidv4() returns uuid;
+-- generate UUID version 7
+export extern strict volatile expr uuidv7() returns uuid;
+-- generate UUID version 7 with a timestamp shifted by specified interval
+export extern strict volatile expr uuidv7($shift interval) returns uuid;
 -- population variance of bigint input values (square of the population standard deviation)
 export extern immutable agg var_pop($arg1 bigint) returns numeric;
 -- population variance of float8 input values (square of the population standard deviation)
@@ -4459,6 +4823,10 @@ export extern strict immutable expr width_bucket($arg1 double precision, $arg2 d
 export extern strict immutable expr width_bucket($arg1 numeric, $arg2 numeric, $arg3 numeric, $arg4 integer) returns integer;
 -- convert xid8 to xid
 export extern strict immutable expr xid($arg1 xid8) returns xid;
+-- larger of two
+export extern strict immutable expr xid8_larger($arg1 xid8, $arg2 xid8) returns xid8;
+-- smaller of two
+export extern strict immutable expr xid8_smaller($arg1 xid8, $arg2 xid8) returns xid8;
 -- less-equal-greater
 export extern strict immutable expr xid8cmp($arg1 xid8, $arg2 xid8) returns integer;
 -- implementation of = operator
@@ -4503,6 +4871,8 @@ export extern strict immutable expr xmlcomment($arg1 text) returns xml;
 export extern immutable expr xmlconcat2($arg1 xml, $arg2 xml) returns xml?;
 -- test XML value against XPath expression
 export extern strict immutable expr xmlexists($arg1 text, $arg2 xml) returns boolean;
+-- generate XML text node
+export extern strict immutable expr xmltext($arg1 text) returns xml;
 -- validate an XML value
 export extern strict immutable expr xmlvalidate($arg1 xml, $arg2 text) returns boolean;
 -- evaluate XPath expression

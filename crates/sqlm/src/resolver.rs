@@ -41,6 +41,12 @@ pub struct PackageInfo {
     pub requires_path: Option<PathBuf>,
     /// Tables declared via `requires table` in `requires_path`.
     pub required_tables: BTreeMap<String, TableSchema>,
+    /// Path to an explicit `[dependencies] pg` root export module (overrides bundled snapshot).
+    pub active_pg_safe_path: Option<PathBuf>,
+    /// Path to an explicit `[dependencies] pg` `"unsafe"` export module (if any).
+    pub active_pg_unsafe_path: Option<PathBuf>,
+    /// Bundled Postgres snapshot active for this package when `pg` is not overridden in `[dependencies]`.
+    pub bundled_pg: Option<&'static ParsedPgSnapshot>,
 }
 
 impl PackageInfo {
@@ -171,18 +177,160 @@ impl ResolvedProject {
         module_path: &Path,
         name: &str,
     ) -> Option<(&PathBuf, Vec<&ExternDecl>)> {
-        let resolved = self.extern_env.get(module_path)?.get(name)?;
-        let module = self.modules.get(&resolved.module_path)?;
-        let decls: Vec<&ExternDecl> = module
-            .externs
-            .iter()
-            .filter(|e| e.name == resolved.extern_name)
-            .collect();
-        if decls.is_empty() {
-            None
-        } else {
-            Some((&resolved.module_path, decls))
+        if let Some(resolved) = self.extern_env.get(module_path).and_then(|m| m.get(name)) {
+            if let Some(module) = self.modules.get(&resolved.module_path) {
+                let decls: Vec<&ExternDecl> = module
+                    .externs
+                    .iter()
+                    .filter(|e| e.name == resolved.extern_name)
+                    .collect();
+                if !decls.is_empty() {
+                    return Some((&resolved.module_path, decls));
+                }
+            }
         }
+        self.get_global_dialect_extern(module_path, name)
+    }
+
+    /// Look up a safe built-in from the active dialect package (`[dependencies] pg`
+    /// or the bundled `pg` snapshot) for `module_path`'s package.
+    pub fn get_global_dialect_extern(
+        &self,
+        module_path: &Path,
+        name: &str,
+    ) -> Option<(&PathBuf, Vec<&ExternDecl>)> {
+        let lower = name.to_ascii_lowercase();
+        let pkg = self.package_for(module_path).or_else(|| self.packages.first());
+        if let Some(pkg) = pkg {
+            if let Some(ref safe_path) = pkg.active_pg_safe_path {
+                if let Some(exports) = self.extern_exports_env.get(safe_path) {
+                    if let Some(resolved) = exports.get(&lower) {
+                        if let Some(m) = self.modules.get(&resolved.module_path) {
+                            let decls: Vec<&ExternDecl> = m
+                                .externs
+                                .iter()
+                                .filter(|e| e.name == resolved.extern_name)
+                                .collect();
+                            if !decls.is_empty() {
+                                return Some((&resolved.module_path, decls));
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            if let Some(snap) = pkg.bundled_pg {
+                if let Some(decls) = snap.safe_by_name.get(&lower) {
+                    return Some((&snap.safe_path, decls.iter().collect()));
+                }
+                return None;
+            }
+        }
+        if let Some(snap) = self.bundled_pg {
+            if let Some(decls) = snap.safe_by_name.get(&lower) {
+                return Some((&snap.safe_path, decls.iter().collect()));
+            }
+        }
+        None
+    }
+
+    /// True if `name` is declared in `pg/unsafe` for `module_path`'s active `pg` package.
+    pub fn is_unsafe_dialect_builtin(&self, module_path: &Path, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let pkg = self.package_for(module_path).or_else(|| self.packages.first());
+        if let Some(pkg) = pkg {
+            if let Some(ref unsafe_path) = pkg.active_pg_unsafe_path {
+                return self
+                    .extern_exports_env
+                    .get(unsafe_path)
+                    .is_some_and(|e| e.contains_key(&lower));
+            }
+            if pkg.active_pg_safe_path.is_some() {
+                return false;
+            }
+            if let Some(snap) = pkg.bundled_pg {
+                return snap.unsafe_by_name.contains_key(&lower);
+            }
+        }
+        self.bundled_pg
+            .is_some_and(|snap| snap.unsafe_by_name.contains_key(&lower))
+    }
+
+    /// True if `extern_source_path` belongs to a `pg` dialect package (bundled or overridden).
+    pub fn is_dialect_extern_source(&self, extern_source_path: &Path) -> bool {
+        if extern_source_path
+            .to_str()
+            .is_some_and(|s| s.starts_with("<bundled:pg/"))
+        {
+            return true;
+        }
+        self.package_for(extern_source_path)
+            .is_some_and(|p| p.name == "pg")
+    }
+
+    /// All function names currently callable from `module_path` (local/imported `fn`/`expr`/`extern`
+    /// plus global safe dialect built-ins and SQL syntax forms), used for typo suggestions.
+    pub fn all_in_scope_function_names(&self, module_path: &Path) -> Vec<&str> {
+        let mut names: Vec<&str> = vec!["coalesce", "nullif", "greatest", "least", "trim"];
+        if let Some(env) = self.fn_env.get(module_path) {
+            names.extend(env.keys().map(String::as_str));
+        }
+        if let Some(env) = self.extern_env.get(module_path) {
+            names.extend(env.keys().map(String::as_str));
+        }
+        let pkg = self.package_for(module_path).or_else(|| self.packages.first());
+        if let Some(pkg) = pkg {
+            if let Some(ref safe_path) = pkg.active_pg_safe_path {
+                if let Some(exports) = self.extern_exports_env.get(safe_path) {
+                    names.extend(exports.keys().map(String::as_str));
+                }
+            } else if let Some(snap) = pkg.bundled_pg {
+                names.extend(snap.safe_by_name.keys().map(String::as_str));
+            }
+        } else if let Some(snap) = self.bundled_pg {
+            names.extend(snap.safe_by_name.keys().map(String::as_str));
+        }
+        names
+    }
+
+    /// Collect the root project's active target `pg` overload map (safe + unsafe) and label
+    /// for cross-package call-site verification.
+    pub fn root_active_pg_overloads(&self) -> Option<(String, HashMap<String, Vec<ExternDecl>>)> {
+        let root_pkg = self.packages.first()?;
+        let label = match self.active_pg_major {
+            Some(m) => format!("target pg {m}"),
+            None => "target pg".to_string(),
+        };
+        if let Some(ref safe_path) = root_pkg.active_pg_safe_path {
+            let mut map: HashMap<String, Vec<ExternDecl>> = HashMap::new();
+            for p in [Some(safe_path), root_pkg.active_pg_unsafe_path.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(exports) = self.extern_exports_env.get(p) {
+                    for (export_name, resolved) in exports {
+                        if let Some(m) = self.modules.get(&resolved.module_path) {
+                            let decls: Vec<ExternDecl> = m
+                                .externs
+                                .iter()
+                                .filter(|e| e.name == resolved.extern_name)
+                                .cloned()
+                                .collect();
+                            if !decls.is_empty() {
+                                map.entry(export_name.clone()).or_default().extend(decls);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some((label, map));
+        }
+        let snap = root_pkg.bundled_pg.or(self.bundled_pg)?;
+        let mut map = snap.safe_by_name.clone();
+        for (k, v) in &snap.unsafe_by_name {
+            map.entry(k.clone()).or_default().extend(v.iter().cloned());
+        }
+        Some((format!("target pg {}", snap.version), map))
     }
 
     pub fn get_extern_original_name(&self, module_path: &Path, name: &str) -> Option<&str> {
@@ -387,6 +535,9 @@ impl<'a> Loader<'a> {
             deps: BTreeMap::new(),
             requires_path: None,
             required_tables: BTreeMap::new(),
+            active_pg_safe_path: None,
+            active_pg_unsafe_path: None,
+            bundled_pg: None,
         };
 
         let mut packages_by_root = HashMap::new();
@@ -440,33 +591,75 @@ impl<'a> Loader<'a> {
         }
 
         if loader.root_dialect == "postgres" {
-            if let Some(DepTarget::Package(pg_id)) = loader.packages[0].deps.get("pg").cloned() {
+            let root_bundled = if let Some(DepTarget::Package(pg_id)) =
+                loader.packages[0].deps.get("pg").cloned()
+            {
                 loader.active_pg_major = loader.packages[pg_id.0]
                     .meta
                     .as_ref()
                     .and_then(|m| parse_major_version(&m.version));
-                loader.bundled_pg = Some(default_bundled_pg());
+                loader.preload_active_pg_for_pkg(PackageId(0), pg_id);
+                default_bundled_pg()
             } else {
-                match select_bundled_pg(config.and_then(|c| c.dialect_version.as_deref())) {
-                    Ok(snap) => {
-                        loader.bundled_pg = Some(snap);
-                        loader.active_pg_major = Some(snap.major);
-                    }
+                let snap = match select_bundled_pg(config.and_then(|c| c.dialect_version.as_deref()))
+                {
+                    Ok(snap) => snap,
                     Err(msg) => {
                         let mut d = Diagnostic::error(msg, TextRange::default());
                         if let Some(ref rd) = loader.root_dir {
                             d = d.with_path(rd.join("sqlm.toml"));
                         }
                         loader.diagnostics.push(d);
-                        let fallback = default_bundled_pg();
-                        loader.bundled_pg = Some(fallback);
-                        loader.active_pg_major = Some(fallback.major);
+                        default_bundled_pg()
                     }
+                };
+                loader.packages[0].bundled_pg = Some(snap);
+                loader.active_pg_major = Some(snap.major);
+                snap
+            };
+            loader.bundled_pg = Some(root_bundled);
+
+            // Wire active `pg` for every dependency package (either its own `[dependencies] pg`
+            // override, or the bundled snapshot).
+            let pkg_count = loader.packages.len();
+            for pid in 1..pkg_count {
+                if loader.packages[pid].name == "pg" {
+                    continue;
+                }
+                if let Some(DepTarget::Package(dep_pg_id)) =
+                    loader.packages[pid].deps.get("pg").cloned()
+                {
+                    loader.preload_active_pg_for_pkg(PackageId(pid), dep_pg_id);
+                } else if loader.packages[pid].bundled_pg.is_none() {
+                    loader.packages[pid].bundled_pg = Some(root_bundled);
                 }
             }
         }
 
         loader
+    }
+
+    fn preload_active_pg_for_pkg(&mut self, pkg_id: PackageId, pg_pkg_id: PackageId) {
+        let Some(pg_root) = self.packages[pg_pkg_id.0].root.clone() else {
+            return;
+        };
+        let Some(meta) = self.packages[pg_pkg_id.0].meta.clone() else {
+            return;
+        };
+        if let Some(rel_safe) = meta.exports.get(".") {
+            let target = canonical_or_normalized(&pg_root.join(rel_safe));
+            if target.starts_with(&pg_root) && (self.overrides.contains_key(&target) || target.exists()) {
+                self.load_module(&target, pg_pkg_id);
+                self.packages[pkg_id.0].active_pg_safe_path = Some(target);
+            }
+        }
+        if let Some(rel_unsafe) = meta.exports.get("unsafe") {
+            let target = canonical_or_normalized(&pg_root.join(rel_unsafe));
+            if target.starts_with(&pg_root) && (self.overrides.contains_key(&target) || target.exists()) {
+                self.load_module(&target, pg_pkg_id);
+                self.packages[pkg_id.0].active_pg_unsafe_path = Some(target);
+            }
+        }
     }
 
     fn ensure_bundled_pg_module(&mut self, subpath: &str) -> Option<(PathBuf, PackageId)> {
@@ -484,6 +677,9 @@ impl<'a> Loader<'a> {
                     deps: BTreeMap::new(),
                     requires_path: None,
                     required_tables: BTreeMap::new(),
+                    active_pg_safe_path: None,
+                    active_pg_unsafe_path: None,
+                    bundled_pg: None,
                 });
                 self.bundled_pg_pkg_id = Some(id);
                 id
@@ -677,6 +873,12 @@ impl<'a> Loader<'a> {
                         deps: BTreeMap::new(),
                         requires_path: None,
                         required_tables: BTreeMap::new(),
+                        active_pg_safe_path: None,
+                        active_pg_unsafe_path: None,
+                        bundled_pg: dep_cfg
+                            .dialect_version
+                            .as_deref()
+                            .and_then(|v| select_bundled_pg(Some(v)).ok()),
                     });
                     self.packages_by_root.insert(canon_dir.clone(), pkg_id);
                     if let Some(req_rel) = dep_requires {
@@ -869,6 +1071,12 @@ impl<'a> Loader<'a> {
                         deps: BTreeMap::new(),
                         requires_path: None,
                         required_tables: BTreeMap::new(),
+                        active_pg_safe_path: None,
+                        active_pg_unsafe_path: None,
+                        bundled_pg: dep_cfg
+                            .dialect_version
+                            .as_deref()
+                            .and_then(|v| select_bundled_pg(Some(v)).ok()),
                     });
                     self.packages_by_root.insert(canon_dir.clone(), pkg_id);
                     if let Some(req_rel) = dep_requires {

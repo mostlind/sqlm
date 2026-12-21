@@ -299,6 +299,8 @@ pub struct ResolvedExternCall {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedExternCall {
     pub package_name: String,
+    pub is_dependency: bool,
+    pub from_dialect_pkg: bool,
     pub extern_name: String,
     pub position: CallPosition,
     pub args: Vec<CallArgInfo>,
@@ -1264,41 +1266,18 @@ impl Dialect {
     }
 
     // =========================================================================
-    // Legacy 33 hardcoded Postgres built-ins (removed in Phase 8 once pg ships)
+    // Dialect SQL syntax forms that have no row in `pg_proc`
     // =========================================================================
 
-    pub fn infer_legacy_scalar_builtin(
+    /// Type-check SQL syntax expressions that Postgres parses specially rather
+    /// than via `pg_proc`: `coalesce`, `nullif`, `greatest`, `least`, and `trim`.
+    pub fn infer_syntax_builtin(
         &self,
         name: &str,
         args: &[CallArgInfo],
-        has_group_by: bool,
-        has_filter: bool,
     ) -> Option<ValueType> {
         let lower = name.to_ascii_lowercase();
-        let any_nullable = args.iter().any(|a| a.nullable);
         match lower.as_str() {
-            "count" => Some(ValueType {
-                pg_type: "bigint".to_string(),
-                nullable: false,
-            }),
-            "sum" | "avg" | "min" | "max" => {
-                let inner = args.first().map(|a| (a.pg_type.as_str(), a.nullable));
-                let (inner_ty, inner_null) = inner.unwrap_or(("unknown", true));
-                let nullable = inner_null || !has_group_by || has_filter;
-                let pg_type = match lower.as_str() {
-                    "sum" => match inner_ty {
-                        "smallint" | "integer" => "bigint".to_string(),
-                        "bigint" => "numeric".to_string(),
-                        other => other.to_string(),
-                    },
-                    "avg" => match inner_ty {
-                        "smallint" | "integer" | "bigint" | "numeric" => "numeric".to_string(),
-                        _ => "double precision".to_string(),
-                    },
-                    _ => inner_ty.to_string(),
-                };
-                Some(ValueType { pg_type, nullable })
-            }
             "coalesce" => {
                 let nullable = if args.is_empty() {
                     true
@@ -1333,123 +1312,73 @@ impl Dialect {
                     nullable,
                 })
             }
-            "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => {
-                Some(ValueType {
-                    pg_type: "timestamptz".to_string(),
-                    nullable: false,
-                })
-            }
-            "date_trunc" => {
-                let res_type = match args.get(1).map(|a| a.pg_type.as_str()) {
-                    Some("timestamp") => "timestamp".to_string(),
-                    Some("interval") => "interval".to_string(),
-                    _ => "timestamptz".to_string(),
-                };
-                Some(ValueType {
-                    pg_type: res_type,
-                    nullable: any_nullable,
-                })
-            }
-            "random" => Some(ValueType {
-                pg_type: "double precision".to_string(),
-                nullable: false,
-            }),
-            "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "concat" | "substring" => {
-                Some(ValueType {
-                    pg_type: "text".to_string(),
-                    nullable: any_nullable,
-                })
-            }
-            "length" | "char_length" => Some(ValueType {
-                pg_type: "integer".to_string(),
-                nullable: any_nullable,
+            "trim" => Some(ValueType {
+                pg_type: "text".to_string(),
+                nullable: args.iter().any(|a| a.nullable),
             }),
             _ => None,
         }
     }
+}
 
-    pub fn infer_legacy_window_builtin(
-        &self,
-        name: &str,
-        args: &[CallArgInfo],
-        has_filter: bool,
-        has_frame: bool,
-    ) -> Option<ValueType> {
-        let lower = name.to_ascii_lowercase();
-        match lower.as_str() {
-            "row_number" | "rank" | "dense_rank" => Some(ValueType {
-                pg_type: "bigint".to_string(),
-                nullable: false,
-            }),
-            "ntile" => Some(ValueType {
-                pg_type: "integer".to_string(),
-                nullable: false,
-            }),
-            "percent_rank" | "cume_dist" => Some(ValueType {
-                pg_type: "double precision".to_string(),
-                nullable: false,
-            }),
-            "lag" | "lead" => {
-                let (first_ty, first_null) = args
-                    .first()
-                    .map(|a| (a.pg_type.clone(), a.nullable))
-                    .unwrap_or_else(|| ("unknown".to_string(), true));
-                let nullable = match args.get(2) {
-                    Some(default_arg) => first_null || default_arg.nullable,
-                    None => true,
-                };
-                Some(ValueType {
-                    pg_type: first_ty,
-                    nullable,
-                })
+/// Find the closest matching candidate name for "did you mean '...'?" diagnostics.
+pub fn suggest_similar_name<'a>(
+    query: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let q = query.to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let max_dist = if q.len() <= 3 { 1 } else { 2 };
+    let mut best: Option<(usize, &str)> = None;
+
+    for cand in candidates {
+        let c = cand;
+        if c == q {
+            continue;
+        }
+        let len_diff = c.len().abs_diff(q.len());
+        if len_diff > max_dist {
+            continue;
+        }
+        let d = damerau_levenshtein(&q, c);
+        if d <= max_dist {
+            match best {
+                None => best = Some((d, c)),
+                Some((bd, bc)) if d < bd || (d == bd && c < bc) => best = Some((d, c)),
+                _ => {}
             }
-            "first_value" | "last_value" => {
-                let (first_ty, first_null) = args
-                    .first()
-                    .map(|a| (a.pg_type.clone(), a.nullable))
-                    .unwrap_or_else(|| ("unknown".to_string(), true));
-                Some(ValueType {
-                    pg_type: first_ty,
-                    nullable: first_null || has_frame,
-                })
-            }
-            "nth_value" => {
-                let first_ty = args
-                    .first()
-                    .map(|a| a.pg_type.clone())
-                    .unwrap_or_else(|| "unknown".to_string());
-                Some(ValueType {
-                    pg_type: first_ty,
-                    nullable: true,
-                })
-            }
-            "count" => Some(ValueType {
-                pg_type: "bigint".to_string(),
-                nullable: false,
-            }),
-            "sum" | "avg" | "min" | "max" => {
-                let (inner_ty, inner_null) = args
-                    .first()
-                    .map(|a| (a.pg_type.as_str(), a.nullable))
-                    .unwrap_or(("unknown", true));
-                let nullable = inner_null || has_filter || has_frame;
-                let pg_type = match lower.as_str() {
-                    "sum" => match inner_ty {
-                        "smallint" | "integer" => "bigint".to_string(),
-                        "bigint" => "numeric".to_string(),
-                        other => other.to_string(),
-                    },
-                    "avg" => match inner_ty {
-                        "smallint" | "integer" | "bigint" | "numeric" => "numeric".to_string(),
-                        _ => "double precision".to_string(),
-                    },
-                    _ => inner_ty.to_string(),
-                };
-                Some(ValueType { pg_type, nullable })
-            }
-            _ => None,
         }
     }
+    best.map(|(_, c)| c.to_string())
+}
+
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let m = a.len();
+    let n = b.len();
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for i in 0..=m {
+        dp[i][0] = i;
+    }
+    for j in 0..=n {
+        dp[0][j] = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            let mut val = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = val;
+        }
+    }
+    dp[m][n]
 }
 
 fn compute_scalar_nullability(

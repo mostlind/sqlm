@@ -1,0 +1,214 @@
+-- Privileged / side-effecting PostgreSQL built-in declarations (`pg/unsafe`).
+-- Generated from PostgreSQL 18.7 (pg_catalog) by packages/sqlm-pg/scripts/generate.
+-- Do not edit by hand; update overrides.sqlm and re-run the generator.
+
+-- large object export
+export extern strict volatile expr lo_export($arg1 oid, $arg2 text) returns integer;
+-- large object import
+export extern strict volatile expr lo_import($arg1 text) returns oid;
+-- large object import
+export extern strict volatile expr lo_import($arg1 text, $arg2 oid) returns oid;
+-- large object unlink (delete)
+export extern strict volatile expr lo_unlink($arg1 oid) returns integer;
+-- sequence next value
+export extern strict volatile expr nextval($arg1 regclass) returns bigint;
+-- obtain exclusive advisory lock
+export extern strict volatile expr pg_advisory_lock($arg1 bigint) returns void;
+-- obtain exclusive advisory lock
+export extern strict volatile expr pg_advisory_lock($arg1 integer, $arg2 integer) returns void;
+-- obtain shared advisory lock
+export extern strict volatile expr pg_advisory_lock_shared($arg1 bigint) returns void;
+-- obtain shared advisory lock
+export extern strict volatile expr pg_advisory_lock_shared($arg1 integer, $arg2 integer) returns void;
+-- release exclusive advisory lock
+export extern strict volatile expr pg_advisory_unlock($arg1 bigint) returns boolean;
+-- release exclusive advisory lock
+export extern strict volatile expr pg_advisory_unlock($arg1 integer, $arg2 integer) returns boolean;
+-- release all advisory locks
+export extern strict volatile expr pg_advisory_unlock_all() returns void;
+-- release shared advisory lock
+export extern strict volatile expr pg_advisory_unlock_shared($arg1 bigint) returns boolean;
+-- release shared advisory lock
+export extern strict volatile expr pg_advisory_unlock_shared($arg1 integer, $arg2 integer) returns boolean;
+-- obtain exclusive advisory lock
+export extern strict volatile expr pg_advisory_xact_lock($arg1 bigint) returns void;
+-- obtain exclusive advisory lock
+export extern strict volatile expr pg_advisory_xact_lock($arg1 integer, $arg2 integer) returns void;
+-- obtain shared advisory lock
+export extern strict volatile expr pg_advisory_xact_lock_shared($arg1 bigint) returns void;
+-- obtain shared advisory lock
+export extern strict volatile expr pg_advisory_xact_lock_shared($arg1 integer, $arg2 integer) returns void;
+-- prepare for taking an online backup
+export extern strict volatile expr pg_backup_start($label text) returns pg_lsn;
+-- prepare for taking an online backup
+export extern strict volatile expr pg_backup_start($label text, $fast boolean) returns pg_lsn;
+-- finish taking an online backup
+export extern strict volatile fn pg_backup_stop() returns table { lsn pg_lsn, labelfile text, spcmapfile text };
+-- finish taking an online backup
+export extern strict volatile fn pg_backup_stop($wait_for_archive boolean) returns table { lsn pg_lsn, labelfile text, spcmapfile text };
+-- cancel a server process' current query
+export extern strict volatile expr pg_cancel_backend($arg1 integer) returns boolean;
+-- pg_config binary as a function
+export extern strict stable fn pg_config() returns table { name text, setting text };
+-- create a named restore point
+export extern strict volatile expr pg_create_restore_point($arg1 text) returns pg_lsn;
+-- current logging collector file location
+export extern volatile expr pg_current_logfile() returns text?;
+-- current logging collector file location
+export extern volatile expr pg_current_logfile($arg1 text) returns text?;
+-- information about in-progress asynchronous IOs
+export extern strict volatile fn pg_get_aios() returns table { pid integer, io_id integer, io_generation bigint, state text, operation text, off bigint, length bigint, target text, handle_data_len smallint, raw_result integer, result text, target_desc text, f_sync boolean, f_localmem boolean, f_buffered boolean };
+-- information about all memory contexts of local backend
+export extern strict volatile fn pg_get_backend_memory_contexts() returns table { name text, ident text, type text, level integer, path integer[], total_bytes bigint, total_nblocks bigint, free_bytes bigint, free_chunks bigint, used_bytes bigint };
+-- allocations from the main shared memory segment
+export extern strict volatile fn pg_get_shmem_allocations() returns table { name text, off bigint, size bigint, allocated_size bigint };
+-- NUMA mappings for the main shared memory segment
+export extern strict volatile fn pg_get_shmem_allocations_numa() returns table { name text, numa_node integer, size bigint };
+-- show pg_hba.conf rules
+export extern strict volatile fn pg_hba_file_rules() returns table { rule_number integer, file_name text, line_number integer, type text, database text[], user_name text[], address text, netmask text, auth_method text, options text[], error text };
+-- show pg_ident.conf mappings
+export extern strict volatile fn pg_ident_file_mappings() returns table { map_number integer, file_name text, line_number integer, map_name text, sys_name text, pg_username text, error text };
+-- log memory contexts of the specified backend
+export extern strict volatile expr pg_log_backend_memory_contexts($arg1 integer) returns boolean;
+-- log details of the current snapshot to WAL
+export extern strict volatile expr pg_log_standby_snapshot() returns pg_lsn;
+-- list of files in the archive_status directory
+export extern strict volatile fn pg_ls_archive_statusdir() returns table { name text, size bigint, modification timestamptz };
+-- list all files in a directory
+export extern strict volatile fn pg_ls_dir($arg1 text) returns table { pg_ls_dir text };
+-- list all files in a directory
+export extern strict volatile fn pg_ls_dir($arg1 text, $arg2 boolean, $arg3 boolean) returns table { pg_ls_dir text };
+-- list files in the log directory
+export extern strict volatile fn pg_ls_logdir() returns table { name text, size bigint, modification timestamptz };
+-- list of files in the pg_logical/mappings directory
+export extern strict volatile fn pg_ls_logicalmapdir() returns table { name text, size bigint, modification timestamptz };
+-- list of files in the pg_logical/snapshots directory
+export extern strict volatile fn pg_ls_logicalsnapdir() returns table { name text, size bigint, modification timestamptz };
+-- list of files in the pg_replslot/slot_name directory
+export extern strict volatile fn pg_ls_replslotdir($slot_name text) returns table { name text, size bigint, modification timestamptz };
+-- list of files in the pg_wal/summaries directory
+export extern strict volatile fn pg_ls_summariesdir() returns table { name text, size bigint, modification timestamptz };
+-- list files in the pgsql_tmp directory
+export extern strict volatile fn pg_ls_tmpdir() returns table { name text, size bigint, modification timestamptz };
+-- list files in the pgsql_tmp directory
+export extern strict volatile fn pg_ls_tmpdir($tablespace oid) returns table { name text, size bigint, modification timestamptz };
+-- list of files in the WAL directory
+export extern strict volatile fn pg_ls_waldir() returns table { name text, size bigint, modification timestamptz };
+-- send a notification event
+export extern volatile expr pg_notify($arg1 text, $arg2 text) returns void?;
+-- promote standby server
+export extern strict volatile expr pg_promote() returns boolean;
+-- promote standby server
+export extern strict volatile expr pg_promote($wait boolean) returns boolean;
+-- promote standby server
+export extern strict volatile expr pg_promote($wait boolean, $wait_seconds integer) returns boolean;
+-- read bytea from a file
+export extern strict volatile expr pg_read_binary_file($arg1 text) returns bytea;
+-- read bytea from a file
+export extern strict volatile expr pg_read_binary_file($arg1 text, $arg2 boolean) returns bytea;
+-- read bytea from a file
+export extern strict volatile expr pg_read_binary_file($arg1 text, $arg2 bigint, $arg3 bigint) returns bytea;
+-- read bytea from a file
+export extern strict volatile expr pg_read_binary_file($arg1 text, $arg2 bigint, $arg3 bigint, $arg4 boolean) returns bytea;
+-- read text from a file
+export extern strict volatile expr pg_read_file($arg1 text) returns text;
+-- read text from a file
+export extern strict volatile expr pg_read_file($arg1 text, $arg2 boolean) returns text;
+-- read text from a file
+export extern strict volatile expr pg_read_file($arg1 text, $arg2 bigint, $arg3 bigint) returns text;
+-- read text from a file
+export extern strict volatile expr pg_read_file($arg1 text, $arg2 bigint, $arg3 bigint, $arg4 boolean) returns text;
+-- reload configuration files
+export extern strict volatile expr pg_reload_conf() returns boolean;
+-- advance replication origin to specific location
+export extern strict volatile expr pg_replication_origin_advance($arg1 text, $arg2 pg_lsn) returns void;
+-- create a replication origin
+export extern strict volatile expr pg_replication_origin_create($arg1 text) returns oid;
+-- drop replication origin identified by its name
+export extern strict volatile expr pg_replication_origin_drop($arg1 text) returns void;
+-- translate the replication origin's name to its id
+export extern strict stable expr pg_replication_origin_oid($arg1 text) returns oid;
+-- get an individual replication origin's replication progress
+export extern strict volatile expr pg_replication_origin_progress($arg1 text, $arg2 boolean) returns pg_lsn;
+-- is a replication origin configured in this session
+export extern strict volatile expr pg_replication_origin_session_is_setup() returns boolean;
+-- get the replication progress of the current session
+export extern strict volatile expr pg_replication_origin_session_progress($arg1 boolean) returns pg_lsn;
+-- teardown configured replication progress tracking
+export extern strict volatile expr pg_replication_origin_session_reset() returns void;
+-- configure session to maintain replication progress tracking for the passed in origin
+export extern strict volatile expr pg_replication_origin_session_setup($arg1 text) returns void;
+-- reset the transaction's origin lsn and timestamp
+export extern strict volatile expr pg_replication_origin_xact_reset() returns void;
+-- setup the transaction's origin lsn and timestamp
+export extern strict volatile expr pg_replication_origin_xact_setup($arg1 pg_lsn, $arg2 timestamptz) returns void;
+-- rotate log file
+export extern strict volatile expr pg_rotate_logfile() returns boolean;
+-- show config file settings
+export extern strict volatile fn pg_show_all_file_settings() returns table { sourcefile text, sourceline integer, seqno integer, name text, setting text, applied boolean, error text };
+-- get progress for all replication origins
+export extern volatile fn pg_show_replication_origin_status() returns table { local_id oid, external_id text, remote_lsn pg_lsn, local_lsn pg_lsn };
+-- sleep for the specified time in seconds
+export extern strict volatile expr pg_sleep($arg1 double precision) returns void;
+-- sleep for the specified interval
+export extern strict volatile expr pg_sleep_for($arg1 interval) returns void;
+-- sleep until the specified time
+export extern strict volatile expr pg_sleep_until($arg1 timestamptz) returns void;
+-- get information about file
+export extern strict volatile fn pg_stat_file($filename text) returns table { size bigint, access timestamptz, modification timestamptz, change timestamptz, creation timestamptz, isdir boolean };
+-- get information about file
+export extern strict volatile fn pg_stat_file($filename text, $missing_ok boolean) returns table { size bigint, access timestamptz, modification timestamptz, change timestamptz, creation timestamptz, isdir boolean };
+-- statistics: check if a stats object exists
+export extern strict volatile expr pg_stat_have_stats($arg1 text, $arg2 oid, $arg3 bigint) returns boolean;
+-- statistics: reset collected statistics for current database
+export extern volatile expr pg_stat_reset() returns void?;
+-- statistics: reset statistics for a single backend
+export extern strict volatile expr pg_stat_reset_backend_stats($arg1 integer) returns void;
+-- statistics: reset collected statistics for a single replication slot
+export extern volatile expr pg_stat_reset_replication_slot($arg1 text) returns void?;
+-- statistics: reset collected statistics shared across the cluster
+export extern volatile expr pg_stat_reset_shared() returns void?;
+-- statistics: reset collected statistics shared across the cluster
+export extern volatile expr pg_stat_reset_shared($target text) returns void?;
+-- statistics: reset collected statistics for a single function in the current database
+export extern strict volatile expr pg_stat_reset_single_function_counters($arg1 oid) returns void;
+-- statistics: reset collected statistics for a single table or index in the current database or shared across all databases in the cluster
+export extern strict volatile expr pg_stat_reset_single_table_counters($arg1 oid) returns void;
+-- statistics: reset collected statistics for a single SLRU
+export extern volatile expr pg_stat_reset_slru() returns void?;
+-- statistics: reset collected statistics for a single SLRU
+export extern volatile expr pg_stat_reset_slru($target text) returns void?;
+-- statistics: reset collected statistics for a single subscription
+export extern volatile expr pg_stat_reset_subscription_stats($arg1 oid) returns void?;
+-- switch to new wal file
+export extern strict volatile expr pg_switch_wal() returns pg_lsn;
+-- terminate a server process
+export extern strict volatile expr pg_terminate_backend($pid integer) returns boolean;
+-- terminate a server process
+export extern strict volatile expr pg_terminate_backend($pid integer, $timeout bigint) returns boolean;
+-- obtain exclusive advisory lock if available
+export extern strict volatile expr pg_try_advisory_lock($arg1 bigint) returns boolean;
+-- obtain exclusive advisory lock if available
+export extern strict volatile expr pg_try_advisory_lock($arg1 integer, $arg2 integer) returns boolean;
+-- obtain shared advisory lock if available
+export extern strict volatile expr pg_try_advisory_lock_shared($arg1 bigint) returns boolean;
+-- obtain shared advisory lock if available
+export extern strict volatile expr pg_try_advisory_lock_shared($arg1 integer, $arg2 integer) returns boolean;
+-- obtain exclusive advisory lock if available
+export extern strict volatile expr pg_try_advisory_xact_lock($arg1 bigint) returns boolean;
+-- obtain exclusive advisory lock if available
+export extern strict volatile expr pg_try_advisory_xact_lock($arg1 integer, $arg2 integer) returns boolean;
+-- obtain shared advisory lock if available
+export extern strict volatile expr pg_try_advisory_xact_lock_shared($arg1 bigint) returns boolean;
+-- obtain shared advisory lock if available
+export extern strict volatile expr pg_try_advisory_xact_lock_shared($arg1 integer, $arg2 integer) returns boolean;
+-- pause wal replay
+export extern strict volatile expr pg_wal_replay_pause() returns void;
+-- resume wal replay, if it was paused
+export extern strict volatile expr pg_wal_replay_resume() returns void;
+-- SET X as a function
+export extern volatile expr set_config($arg1 text, $arg2 text, $arg3 boolean) returns text?;
+-- set sequence value
+export extern strict volatile expr setval($arg1 regclass, $arg2 bigint) returns bigint;
+-- set sequence value and is_called status
+export extern strict volatile expr setval($arg1 regclass, $arg2 bigint, $arg3 boolean) returns bigint;

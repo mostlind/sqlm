@@ -9,8 +9,10 @@ use crate::ast::{
     table_default_alias,
 };
 use crate::diagnostic::Diagnostic;
-use crate::dialect::{CallArgInfo, CallPosition, Dialect, RecordedExternCall};
-use crate::resolver::{ResolvedProject, TableLookup, is_postgres_srf};
+use crate::dialect::{
+    CallArgInfo, CallPosition, Dialect, RecordedExternCall, suggest_similar_name,
+};
+use crate::resolver::{ResolvedProject, TableLookup};
 
 pub fn normalize_pg_type(raw: &str) -> String {
     Dialect::builtin_pg().normalize_type(raw)
@@ -340,22 +342,88 @@ impl<'a> TypeChecker<'a> {
     fn record_extern_call(
         &mut self,
         module_path: &Path,
+        extern_source_path: &Path,
         position: CallPosition,
         args: Vec<CallArgInfo>,
         resolved: crate::dialect::ResolvedExternCall,
     ) {
-        let pkg_name = self
-            .project
-            .package_for(module_path)
+        let pkg = self.project.package_for(module_path);
+        let pkg_name = pkg
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "<root>".to_string());
+        let is_dependency = pkg.is_some_and(|p| p.is_dependency);
+        let from_dialect_pkg = self.project.is_dialect_extern_source(extern_source_path);
         self.recorded_extern_calls.push(RecordedExternCall {
             package_name: pkg_name,
+            is_dependency,
+            from_dialect_pkg,
             extern_name: resolved.extern_name.clone(),
             position,
             args,
             resolved,
         });
+    }
+
+    /// Re-resolve every recorded `pg` call site made inside dependency packages against
+    /// the root project's active `pg` package.
+    pub fn verify_package_pg_calls(&self) -> Vec<Diagnostic> {
+        let dep_calls: Vec<RecordedExternCall> = self
+            .recorded_extern_calls
+            .iter()
+            .filter(|r| r.is_dependency && r.from_dialect_pkg)
+            .cloned()
+            .collect();
+        if dep_calls.is_empty() {
+            return Vec::new();
+        }
+        let Some((target_label, target_overloads)) = self.project.root_active_pg_overloads() else {
+            return Vec::new();
+        };
+        let root_manifest = self
+            .project
+            .packages
+            .first()
+            .and_then(|p| p.root.as_ref().map(|r| r.join("sqlm.toml")));
+        self.project
+            .dialect
+            .verify_recorded_calls(&dep_calls, &target_overloads, &target_label)
+            .into_iter()
+            .map(|msg| {
+                let mut d = Diagnostic::error(msg, TextRange::default());
+                if let Some(ref p) = root_manifest {
+                    d = d.with_path(p.clone());
+                }
+                d
+            })
+            .collect()
+    }
+
+    fn unknown_function_diagnostic(
+        &self,
+        module_path: &Path,
+        call_name: &str,
+        range: TextRange,
+    ) -> Diagnostic {
+        if self
+            .project
+            .is_unsafe_dialect_builtin(module_path, call_name)
+        {
+            return Diagnostic::error(
+                format!(
+                    "Function '{call_name}' is in 'pg/unsafe' and is not in global scope; add `from 'pg/unsafe' import {call_name};` to use it"
+                ),
+                range,
+            );
+        }
+        let candidates = self.project.all_in_scope_function_names(module_path);
+        if let Some(suggestion) = suggest_similar_name(call_name, candidates) {
+            Diagnostic::error(
+                format!("Unknown function '{call_name}' (did you mean '{suggestion}'?)"),
+                range,
+            )
+        } else {
+            Diagnostic::error(format!("Unknown function '{call_name}'"), range)
+        }
     }
 
     fn infer_call_arg_infos(
@@ -421,6 +489,8 @@ impl<'a> TypeChecker<'a> {
                 errors.append(&mut diags);
             }
         }
+
+        errors.extend(self.verify_package_pg_calls());
 
         if errors.is_empty() {
             Ok(self.cache.clone())
@@ -887,7 +957,8 @@ impl<'a> TypeChecker<'a> {
             return Ok((sig.name, row));
         }
 
-        if let Some((_, overloads)) = self.project.get_extern(module_path, &call.name) {
+        if let Some((ext_path, overloads)) = self.project.get_extern(module_path, &call.name) {
+            let ext_path = ext_path.clone();
             let owned_overloads: Vec<_> = overloads.into_iter().cloned().collect();
             let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, false)?;
             let pos = CallPosition::Table;
@@ -901,23 +972,13 @@ impl<'a> TypeChecker<'a> {
                 .clone()
                 .unwrap_or_else(|| RowType::new(Vec::new()));
             let alias = resolved.extern_name.clone();
-            self.record_extern_call(module_path, pos, arg_infos, resolved);
+            self.record_extern_call(module_path, &ext_path, pos, arg_infos, resolved);
             return Ok((alias, row));
         }
 
-        if is_postgres_srf(&call.name) {
-            return Ok((
-                call.name.clone(),
-                RowType::new(vec![ColumnType {
-                    name: call.name.clone(),
-                    pg_type: "unknown".to_string(),
-                    nullable: false,
-                }]),
-            ));
-        }
-
-        Err(vec![Diagnostic::error(
-            format!("Unknown function '{}'", call.name),
+        Err(vec![self.unknown_function_diagnostic(
+            module_path,
+            &call.name,
             call.range,
         )])
     }
@@ -1775,7 +1836,8 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        if let Some((_, overloads)) = self.project.get_extern(module_path, &call.name) {
+        if let Some((ext_path, overloads)) = self.project.get_extern(module_path, &call.name) {
+            let ext_path = ext_path.clone();
             let owned_overloads: Vec<_> = overloads.into_iter().cloned().collect();
             let arg_infos =
                 self.infer_call_arg_infos(&call.args, module_path, scope, has_group_by)?;
@@ -1792,24 +1854,24 @@ impl<'a> TypeChecker<'a> {
                 pg_type: "unknown".to_string(),
                 nullable: true,
             });
-            self.record_extern_call(module_path, pos, arg_infos, resolved);
+            self.record_extern_call(module_path, &ext_path, pos, arg_infos, resolved);
             return Ok(vt);
         }
 
-        let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, false)?;
-        if let Some(vt) = self.project.dialect.infer_legacy_scalar_builtin(
+        let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, has_group_by)?;
+        if let Some(vt) = self
+            .project
+            .dialect
+            .infer_syntax_builtin(&call.name, &arg_infos)
+        {
+            return Ok(vt);
+        }
+
+        Err(vec![self.unknown_function_diagnostic(
+            module_path,
             &call.name,
-            &arg_infos,
-            has_group_by,
-            has_filter,
-        ) {
-            return Ok(vt);
-        }
-
-        Ok(ValueType {
-            pg_type: "unknown".to_string(),
-            nullable: arg_infos.iter().any(|a| a.nullable),
-        })
+            call.range,
+        )])
     }
 
     fn infer_window_expr(
@@ -1831,7 +1893,8 @@ impl<'a> TypeChecker<'a> {
             other => return self.infer_expr(other, module_path, scope, false),
         };
 
-        if let Some((_, overloads)) = self.project.get_extern(module_path, &call.name) {
+        if let Some((ext_path, overloads)) = self.project.get_extern(module_path, &call.name) {
+            let ext_path = ext_path.clone();
             let owned_overloads: Vec<_> = overloads.into_iter().cloned().collect();
             let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, false)?;
             let pos = CallPosition::Window {
@@ -1847,21 +1910,15 @@ impl<'a> TypeChecker<'a> {
                 pg_type: "unknown".to_string(),
                 nullable: true,
             });
-            self.record_extern_call(module_path, pos, arg_infos, resolved);
+            self.record_extern_call(module_path, &ext_path, pos, arg_infos, resolved);
             return Ok(vt);
         }
 
-        let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, false)?;
-        if let Some(vt) = self.project.dialect.infer_legacy_window_builtin(
+        Err(vec![self.unknown_function_diagnostic(
+            module_path,
             &call.name,
-            &arg_infos,
-            has_filter,
-            has_frame,
-        ) {
-            return Ok(vt);
-        }
-
-        self.infer_call_expr(call, module_path, scope, false, has_filter)
+            call.range,
+        )])
     }
 }
 
