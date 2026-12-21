@@ -6,7 +6,7 @@ use rowan::TextRange;
 use crate::ast::{
     CallExpr, Cte, CteBody, DefKind, Definition, DeleteStmt, Expr, InsertStmt, JoinClause,
     JoinKind, Literal, OrderItem, Param, SelectItem, SelectStmt, SetOpStmt, Stmt, TableAlias,
-    TableFactor, UpdateStmt, WithClause, sql_ident,
+    TableFactor, UpdateStmt, WithClause, sql_ident, sql_qualified_ident,
 };
 use crate::diagnostic::Diagnostic;
 use crate::dialect::{Dialect, Volatility};
@@ -517,10 +517,17 @@ fn substitute_select_item(item: &SelectItem, map: &HashMap<String, Expr>) -> Sel
 
 fn tf_to_expr(tf: &TableFactor) -> Expr {
     match tf {
-        TableFactor::Table { name, range, .. } => Expr::Column {
-            table: None,
-            name: name.clone(),
-            range: *range,
+        TableFactor::Table { name, range, .. } => match name.split_once('.') {
+            Some((schema, tbl)) => Expr::Column {
+                table: Some(schema.to_string()),
+                name: tbl.to_string(),
+                range: *range,
+            },
+            None => Expr::Column {
+                table: None,
+                name: name.clone(),
+                range: *range,
+            },
         },
         TableFactor::FnCall { call, .. } => Expr::Call(call.clone()),
         TableFactor::Subquery { stmt, range, .. } => Expr::Subquery {
@@ -983,6 +990,15 @@ impl<'a> Compiler<'a> {
                 range,
             } => Ok(TableFactor::Table {
                 name: name.clone(),
+                alias: None,
+                range: *range,
+            }),
+            Expr::Column {
+                table: Some(schema),
+                name,
+                range,
+            } => Ok(TableFactor::Table {
+                name: format!("{schema}.{name}"),
                 alias: None,
                 range: *range,
             }),
@@ -2001,7 +2017,7 @@ fn format_table_factor(tf: &TableFactor, indent: usize) -> String {
     let pad = indent_str(indent);
     match tf {
         TableFactor::Table { name, alias, .. } => {
-            format!("{}{}", sql_ident(name), format_alias(alias))
+            format!("{}{}", sql_qualified_ident(name), format_alias(alias))
         }
         TableFactor::FnCall { call, alias, .. } => {
             format!("{}{}", format_call(call), format_alias(alias))
@@ -2017,7 +2033,7 @@ fn format_table_factor(tf: &TableFactor, indent: usize) -> String {
 fn format_select_item(item: &SelectItem) -> String {
     match item {
         SelectItem::Star { .. } => "*".to_string(),
-        SelectItem::QualifiedStar { table, .. } => format!("{}.*", sql_ident(table)),
+        SelectItem::QualifiedStar { table, .. } => format!("{}.*", sql_qualified_ident(table)),
         SelectItem::Expr { expr, alias, .. } => match alias {
             Some(a) => format!("{} AS {}", format_expr(expr), sql_ident(a)),
             None => format_expr(expr),
@@ -2057,7 +2073,7 @@ pub fn format_expr(expr: &Expr) -> String {
         Expr::Param { name, .. } => format!("${name}"),
         Expr::BindParam { index, .. } => format!("${index}"),
         Expr::Column { table, name, .. } => match table {
-            Some(t) => format!("{}.{}", sql_ident(t), sql_ident(name)),
+            Some(t) => format!("{}.{}", sql_qualified_ident(t), sql_ident(name)),
             None => sql_ident(name),
         },
         Expr::Star { .. } => "*".to_string(),

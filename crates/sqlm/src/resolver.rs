@@ -1022,7 +1022,7 @@ pub fn resolve_project_with_options(
 
         for def in &module.definitions {
             if matches!(def.kind, DefKind::Fn | DefKind::Expr) {
-                if !is_dep && def.kind == DefKind::Fn && schema.tables.contains_key(&def.name) {
+                if !is_dep && def.kind == DefKind::Fn && schema.contains_table(&def.name) {
                     diagnostics.push(
                         Diagnostic::error(
                             format!("fn '{}' collides with schema table '{}'", def.name, def.name),
@@ -1071,7 +1071,7 @@ pub fn resolve_project_with_options(
 
                     if !is_dep
                         && orig_kind == Some(DefKind::Fn)
-                        && schema.tables.contains_key(&local)
+                        && schema.contains_table(&local)
                     {
                         diagnostics.push(
                             Diagnostic::error(

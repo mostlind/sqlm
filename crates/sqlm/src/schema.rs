@@ -36,6 +36,27 @@ pub struct Schema {
     pub tables: BTreeMap<String, TableSchema>,
 }
 
+impl Schema {
+    /// Look up a table by exact name, falling back across the default `public` schema
+    /// (`public.users` <-> `users`). Non-`public` schemas always require qualification.
+    pub fn get_table(&self, name: &str) -> Option<&TableSchema> {
+        if let Some(tbl) = self.tables.get(name) {
+            return Some(tbl);
+        }
+        if let Some(bare) = name.strip_prefix("public.") {
+            return self.tables.get(bare);
+        }
+        if !name.contains('.') {
+            return self.tables.get(&format!("public.{name}"));
+        }
+        None
+    }
+
+    pub fn contains_table(&self, name: &str) -> bool {
+        self.get_table(name).is_some()
+    }
+}
+
 fn non_trivia_tokens(node: &SyntaxNode) -> Vec<SyntaxToken> {
     node.children_with_tokens()
         .filter_map(|el| match el {
@@ -59,10 +80,14 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
             continue;
         }
         let toks = non_trivia_tokens(&child);
-        // CREATE TABLE <name> ...
-        let (table_name, name_range) = match toks.get(2) {
-            Some(t) => (ident_text(t), t.text_range()),
-            None => continue,
+        // CREATE TABLE [<schema>.]<name> ...
+        let (table_name, name_range) = match (toks.get(2), toks.get(3), toks.get(4)) {
+            (Some(s), Some(dot), Some(t)) if dot.kind() == SyntaxKind::DOT => (
+                format!("{}.{}", ident_text(s), ident_text(t)),
+                TextRange::new(s.text_range().start(), t.text_range().end()),
+            ),
+            (Some(t), _, _) => (ident_text(t), t.text_range()),
+            _ => continue,
         };
 
         // Check table-level PRIMARY KEY (col1, col2)

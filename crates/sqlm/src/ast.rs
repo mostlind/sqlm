@@ -544,6 +544,37 @@ pub fn sql_ident(name: &str) -> String {
     }
 }
 
+/// Format a possibly schema-qualified identifier (`schema.table`) for emitted SQL,
+/// quoting each segment individually only when needed.
+pub fn sql_qualified_ident(name: &str) -> String {
+    if name.contains('.') {
+        name.split('.').map(sql_ident).collect::<Vec<_>>().join(".")
+    } else {
+        sql_ident(name)
+    }
+}
+
+/// Default unqualified relation alias for a table reference (`stripe.charges` -> `charges`).
+pub fn table_default_alias(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// Extract a possibly schema-qualified table name (`schema.table` or `table`) and its
+/// span from a `TABLE_REF` CST node.
+pub fn table_ref_name_and_range(node: &SyntaxNode) -> Option<(String, TextRange)> {
+    let toks = non_trivia_tokens(node);
+    let first = toks.first()?;
+    if toks.get(1).is_some_and(|t| t.kind() == SyntaxKind::DOT) {
+        let second = toks.get(2)?;
+        Some((
+            format!("{}.{}", ident_text(first), ident_text(second)),
+            TextRange::new(first.text_range().start(), second.text_range().end()),
+        ))
+    } else {
+        Some((ident_text(first), first.text_range()))
+    }
+}
+
 fn lower_import(node: &SyntaxNode) -> Option<(ImportStmt, bool)> {
     let mut items = Vec::new();
     for child in node.children() {
@@ -1279,8 +1310,16 @@ fn lower_select_item(node: &SyntaxNode) -> Option<SelectItem> {
             });
         }
         if child.kind() == SyntaxKind::QUALIFIED_STAR_EXPR {
-            let toks = non_trivia_tokens(&child);
-            let table = toks.first().map(ident_text)?;
+            let idents: Vec<String> = non_trivia_tokens(&child)
+                .into_iter()
+                .filter(|t| t.kind() != SyntaxKind::DOT && t.kind() != SyntaxKind::STAR)
+                .map(|t| ident_text(&t))
+                .collect();
+            let table = match idents.as_slice() {
+                [t] => t.clone(),
+                [s, t] => format!("{s}.{t}"),
+                _ => return None,
+            };
             return Some(SelectItem::QualifiedStar {
                 table,
                 range: node.text_range(),
@@ -1322,7 +1361,7 @@ fn lower_table_factor(node: &SyntaxNode) -> Option<TableFactor> {
 
     match node.kind() {
         SyntaxKind::TABLE_REF => {
-            let name = non_trivia_tokens(node).first().map(ident_text)?;
+            let (name, _) = table_ref_name_and_range(node)?;
             Some(TableFactor::Table {
                 name,
                 alias,
@@ -1654,6 +1693,11 @@ pub fn lower_expr(node: &SyntaxNode) -> Option<Expr> {
                 }),
                 [table, name] => Some(Expr::Column {
                     table: Some(table.clone()),
+                    name: name.clone(),
+                    range,
+                }),
+                [schema, table, name] => Some(Expr::Column {
+                    table: Some(format!("{schema}.{table}")),
                     name: name.clone(),
                     range,
                 }),

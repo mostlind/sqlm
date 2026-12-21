@@ -6,6 +6,7 @@ use rowan::TextRange;
 use crate::ast::{
     CallExpr, CteBody, DefKind, Definition, DeleteStmt, Expr, InsertStmt, JoinKind, Literal, Param,
     SelectItem, SelectStmt, SetOpStmt, Stmt, TableFactor, UpdateStmt, WithClause,
+    table_default_alias,
 };
 use crate::diagnostic::Diagnostic;
 use crate::dialect::{CallArgInfo, CallPosition, Dialect, RecordedExternCall};
@@ -159,6 +160,9 @@ struct Scope<'a> {
     table_params: HashMap<String, RowType>,
     ctes: HashMap<String, RowType>,
     relations: Vec<(String, RowType)>,
+    /// Maps unaliased schema-qualified table names (`stripe.charges`) to their
+    /// default unqualified relation alias (`charges`).
+    qualified_relations: HashMap<String, String>,
     aliased_sources: HashMap<String, String>,
     parent: Option<&'a Scope<'a>>,
 }
@@ -170,6 +174,7 @@ impl<'a> Scope<'a> {
             table_params,
             ctes: HashMap::new(),
             relations: Vec::new(),
+            qualified_relations: HashMap::new(),
             aliased_sources: HashMap::new(),
             parent: None,
         }
@@ -181,6 +186,7 @@ impl<'a> Scope<'a> {
             table_params: self.table_params.clone(),
             ctes: self.ctes.clone(),
             relations: Vec::new(),
+            qualified_relations: HashMap::new(),
             aliased_sources: HashMap::new(),
             parent: Some(self),
         }
@@ -193,16 +199,41 @@ impl<'a> Scope<'a> {
     }
 
     fn record_alias(&mut self, source: &TableFactor, resolved_alias: &str) {
-        let orig = match source {
-            TableFactor::Table { name, alias: Some(_), .. } => Some(name.as_str()),
-            TableFactor::FnCall { call, alias: Some(_), .. } => Some(call.name.as_str()),
-            _ => None,
-        };
-        if let Some(orig_name) = orig {
-            if orig_name != resolved_alias {
-                self.aliased_sources
-                    .insert(orig_name.to_string(), resolved_alias.to_string());
+        match source {
+            TableFactor::Table {
+                name,
+                alias: Some(_),
+                ..
+            } => {
+                if name != resolved_alias {
+                    self.aliased_sources
+                        .insert(name.clone(), resolved_alias.to_string());
+                }
+                let bare = table_default_alias(name);
+                if bare != resolved_alias {
+                    self.aliased_sources
+                        .insert(bare.to_string(), resolved_alias.to_string());
+                }
             }
+            TableFactor::Table {
+                name, alias: None, ..
+            } => {
+                if name != resolved_alias {
+                    self.qualified_relations
+                        .insert(name.clone(), resolved_alias.to_string());
+                }
+            }
+            TableFactor::FnCall {
+                call,
+                alias: Some(_),
+                ..
+            } => {
+                if call.name != resolved_alias {
+                    self.aliased_sources
+                        .insert(call.name.clone(), resolved_alias.to_string());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -220,9 +251,14 @@ impl<'a> Scope<'a> {
     }
 
     fn get_relation(&self, alias: &str) -> Option<&RowType> {
+        let lookup = self
+            .qualified_relations
+            .get(alias)
+            .map(String::as_str)
+            .unwrap_or(alias);
         self.relations
             .iter()
-            .find(|(a, _)| a == alias)
+            .find(|(a, _)| a == lookup)
             .map(|(_, r)| r)
             .or_else(|| self.parent.and_then(|p| p.get_relation(alias)))
     }
@@ -454,8 +490,7 @@ impl<'a> TypeChecker<'a> {
         let tbl = self
             .project
             .schema
-            .tables
-            .get(name)
+            .get_table(name)
             .ok_or_else(|| Diagnostic::error(format!("Unknown table '{name}'"), range))?;
         Ok(RowType::new(
             tbl.columns
@@ -674,6 +709,15 @@ impl<'a> TypeChecker<'a> {
                     self.schema_table_row(name, *range).map_err(|d| vec![d])
                 }
             }
+            Expr::Column {
+                table: Some(schema),
+                name,
+                range,
+            } => {
+                let qualified = format!("{schema}.{name}");
+                self.schema_table_row(&qualified, *range)
+                    .map_err(|d| vec![d])
+            }
             Expr::Call(inner_call) => Ok(self.infer_fn_call(inner_call, module_path, scope)?.1),
             Expr::Param { name, range } => scope.get_table_param(name).cloned().ok_or_else(|| {
                 vec![Diagnostic::error(
@@ -873,7 +917,7 @@ impl<'a> TypeChecker<'a> {
                 let rel_alias = alias
                     .as_ref()
                     .map(|a| a.name.clone())
-                    .unwrap_or_else(|| name.clone());
+                    .unwrap_or_else(|| table_default_alias(name).to_string());
                 let row = if let Some(cte_row) = scope.get_cte(name) {
                     cte_row.clone()
                 } else {
@@ -1183,18 +1227,27 @@ impl<'a> TypeChecker<'a> {
         let mut errors = Vec::new();
 
         match self.infer_source(&upd.target, module_path, &block_scope) {
-            Ok(pair) => block_scope.relations.push(pair),
+            Ok((alias, row)) => {
+                block_scope.record_alias(&upd.target, &alias);
+                block_scope.relations.push((alias, row));
+            }
             Err(mut diags) => errors.append(&mut diags),
         }
         for src in &upd.from {
             match self.infer_source(src, module_path, &block_scope) {
-                Ok(pair) => block_scope.relations.push(pair),
+                Ok((alias, row)) => {
+                    block_scope.record_alias(src, &alias);
+                    block_scope.relations.push((alias, row));
+                }
                 Err(mut diags) => errors.append(&mut diags),
             }
         }
         for join in &upd.joins {
             match self.infer_source(&join.table, module_path, &block_scope) {
-                Ok(pair) => block_scope.relations.push(pair),
+                Ok((alias, row)) => {
+                    block_scope.record_alias(&join.table, &alias);
+                    block_scope.relations.push((alias, row));
+                }
                 Err(mut diags) => errors.append(&mut diags),
             }
         }
@@ -1227,12 +1280,18 @@ impl<'a> TypeChecker<'a> {
         let mut errors = Vec::new();
 
         match self.infer_source(&del.target, module_path, &block_scope) {
-            Ok(pair) => block_scope.relations.push(pair),
+            Ok((alias, row)) => {
+                block_scope.record_alias(&del.target, &alias);
+                block_scope.relations.push((alias, row));
+            }
             Err(mut diags) => errors.append(&mut diags),
         }
         for src in &del.using {
             match self.infer_source(src, module_path, &block_scope) {
-                Ok(pair) => block_scope.relations.push(pair),
+                Ok((alias, row)) => {
+                    block_scope.record_alias(src, &alias);
+                    block_scope.relations.push((alias, row));
+                }
                 Err(mut diags) => errors.append(&mut diags),
             }
         }
@@ -1260,7 +1319,10 @@ impl<'a> TypeChecker<'a> {
         let mut errors = Vec::new();
 
         match self.infer_source(&ins.target, module_path, &block_scope) {
-            Ok(pair) => block_scope.relations.push(pair),
+            Ok((alias, row)) => {
+                block_scope.record_alias(&ins.target, &alias);
+                block_scope.relations.push((alias, row));
+            }
             Err(mut diags) => errors.append(&mut diags),
         }
         if let Some(ref q) = ins.query {

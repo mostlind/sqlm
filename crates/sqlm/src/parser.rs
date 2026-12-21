@@ -859,7 +859,10 @@ impl<'a> Parser<'a> {
             self.builder.finish_node();
         } else if self.at_ident() {
             self.builder.start_node(SyntaxKind::TABLE_REF.into());
-            self.bump(); // table name
+            self.bump(); // table or schema name
+            if self.eat(SyntaxKind::DOT) {
+                self.expect_ident("table name after '.'");
+            }
             self.parse_optional_table_alias();
             self.builder.finish_node();
         } else {
@@ -1480,7 +1483,7 @@ impl<'a> Parser<'a> {
                 } else if self.peek() == Some(SyntaxKind::L_PAREN) {
                     self.parse_call_expr();
                 } else {
-                    // Column reference: ident or table.ident or table.*
+                    // Column reference: ident, table.ident, table.*, schema.table.ident, or schema.table.*
                     let cp = self.builder.checkpoint();
                     self.bump(); // first ident
                     if self.eat(SyntaxKind::DOT) {
@@ -1489,10 +1492,23 @@ impl<'a> Parser<'a> {
                                 .start_node_at(cp, SyntaxKind::QUALIFIED_STAR_EXPR.into());
                             self.builder.finish_node();
                         } else {
-                            self.builder
-                                .start_node_at(cp, SyntaxKind::COLUMN_REF.into());
-                            self.expect_ident("column name after '.'");
-                            self.builder.finish_node();
+                            self.expect_ident("column or table name after '.'");
+                            if self.eat(SyntaxKind::DOT) {
+                                if self.eat(SyntaxKind::STAR) {
+                                    self.builder
+                                        .start_node_at(cp, SyntaxKind::QUALIFIED_STAR_EXPR.into());
+                                    self.builder.finish_node();
+                                } else {
+                                    self.builder
+                                        .start_node_at(cp, SyntaxKind::COLUMN_REF.into());
+                                    self.expect_ident("column name after '.'");
+                                    self.builder.finish_node();
+                                }
+                            } else {
+                                self.builder
+                                    .start_node_at(cp, SyntaxKind::COLUMN_REF.into());
+                                self.builder.finish_node();
+                            }
                         }
                     } else {
                         self.builder
@@ -1575,6 +1591,9 @@ impl<'a> Parser<'a> {
         self.bump(); // create
         self.expect(SyntaxKind::TABLE_KW, "'table'");
         self.expect_ident("table name");
+        if self.eat(SyntaxKind::DOT) {
+            self.expect_ident("table name after '.'");
+        }
         if self.expect(SyntaxKind::L_PAREN, "'('") {
             while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
                 if matches!(
@@ -1624,6 +1643,9 @@ impl<'a> Parser<'a> {
                 Some(SyntaxKind::REFERENCES_KW) => {
                     self.bump();
                     self.expect_ident("referenced table");
+                    if self.eat(SyntaxKind::DOT) {
+                        self.expect_ident("referenced table name after '.'");
+                    }
                     if self.eat(SyntaxKind::L_PAREN) {
                         while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
                             self.bump();

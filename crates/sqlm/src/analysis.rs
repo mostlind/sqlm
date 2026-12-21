@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 use rowan::{NodeOrToken, TextRange, TextSize, TokenAtOffset};
 
-use crate::ast::{CteBody, DefKind, Definition, Stmt, TableFactor, ident_text, lower_stmt};
+use crate::ast::{
+    CteBody, DefKind, Definition, Stmt, TableFactor, ident_text, lower_stmt, table_default_alias,
+    table_ref_name_and_range,
+};
 use crate::compiler::Compiler;
 use crate::diagnostic::Diagnostic;
 use crate::parser::parse_sqlm;
@@ -321,9 +324,11 @@ impl Analysis {
             }
         }
 
-        // 4. Schema table or CTE reference: `from users`, `from my_cte`
+        // 4. Schema table or CTE reference: `from users`, `from stripe.charges`, `from my_cte`
         if parent.kind() == SyntaxKind::TABLE_REF {
-            if let Some(tbl) = self.project.schema.tables.get(name) {
+            let (tbl_name, tbl_range) = table_ref_name_and_range(&parent)
+                .unwrap_or_else(|| (name.to_string(), token.text_range()));
+            if let Some(tbl) = self.project.schema.get_table(&tbl_name) {
                 let row = RowType::new(
                     tbl.columns
                         .iter()
@@ -335,16 +340,16 @@ impl Analysis {
                         .collect(),
                 );
                 return Some(HoverInfo {
-                    range: token.text_range(),
+                    range: tbl_range,
                     contents: format!("table {} → {}", tbl.name, row.format()),
                     doc: None,
                 });
             }
             let relations = self.relations_in_scope(&canonical, &parsed.syntax, offset);
-            if let Some((_, row)) = relations.iter().find(|(a, _)| a == name) {
+            if let Some((_, row)) = relations.iter().find(|(a, _)| a == &tbl_name || a == name) {
                 return Some(HoverInfo {
-                    range: token.text_range(),
-                    contents: format!("cte {name} → {}", row.format()),
+                    range: tbl_range,
+                    contents: format!("cte {tbl_name} → {}", row.format()),
                     doc: None,
                 });
             }
@@ -495,9 +500,12 @@ impl Analysis {
 
         // 2. Table reference -> jump to CREATE TABLE in schema.sql
         if parent.kind() == SyntaxKind::TABLE_REF {
+            let tbl_name = table_ref_name_and_range(&parent)
+                .map(|(n, _)| n)
+                .unwrap_or_else(|| name.to_string());
             if let (Some(schema_path), Some(tbl)) = (
                 self.project.schema.path.as_ref(),
-                self.project.schema.tables.get(name),
+                self.project.schema.get_table(&tbl_name),
             ) {
                 return Some(GotoTarget {
                     path: schema_path.clone(),
@@ -852,7 +860,7 @@ impl Analysis {
                 if include_declaration {
                     if let (Some(schema_path), Some(tbl)) = (
                         self.project.schema.path.as_ref(),
-                        self.project.schema.tables.get(&table_name),
+                        self.project.schema.get_table(&table_name),
                     ) {
                         refs.push(GotoTarget {
                             path: schema_path.clone(),
@@ -867,11 +875,17 @@ impl Analysis {
                         .descendants()
                         .filter(|n| n.kind() == SyntaxKind::TABLE_REF)
                     {
-                        if let Some(name_tok) = non_trivia_tokens(&tbl_node).into_iter().next() {
-                            if ident_text(&name_tok) == table_name {
+                        if let Some((ref_name, ref_range)) = table_ref_name_and_range(&tbl_node) {
+                            if self
+                                .project
+                                .schema
+                                .get_table(&ref_name)
+                                .map(|t| t.name.as_str())
+                                == Some(table_name.as_str())
+                            {
                                 refs.push(GotoTarget {
                                     path: mod_path.clone(),
-                                    range: name_tok.text_range(),
+                                    range: ref_range,
                                 });
                             }
                         }
@@ -1365,10 +1379,15 @@ impl Analysis {
             }
         }
 
-        if parent.kind() == SyntaxKind::TABLE_REF && self.project.schema.tables.contains_key(name) {
-            return Some(SymbolKind::Table {
-                table_name: name.to_string(),
-            });
+        if parent.kind() == SyntaxKind::TABLE_REF {
+            let tbl_name = table_ref_name_and_range(&parent)
+                .map(|(n, _)| n)
+                .unwrap_or_else(|| name.to_string());
+            if let Some(tbl) = self.project.schema.get_table(&tbl_name) {
+                return Some(SymbolKind::Table {
+                    table_name: tbl.name.clone(),
+                });
+            }
         }
 
         None
@@ -1439,9 +1458,9 @@ impl Analysis {
                     let rel_alias = alias
                         .as_ref()
                         .map(|a| a.name.clone())
-                        .unwrap_or_else(|| name.clone());
+                        .unwrap_or_else(|| table_default_alias(name).to_string());
                     let row = ctes.get(name).cloned().or_else(|| {
-                        self.project.schema.tables.get(name).map(|tbl| {
+                        self.project.schema.get_table(name).map(|tbl| {
                             RowType::new(
                                 tbl.columns
                                     .iter()
