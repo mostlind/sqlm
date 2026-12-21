@@ -11,12 +11,33 @@ pub enum TypeCategory {
     DateTime,
     Timespan,
     Boolean,
+    Geometric,
+    Network,
+    BitString,
     Json,
     Binary,
     Uuid,
     Array,
     User,
     Unknown,
+}
+
+impl TypeCategory {
+    pub fn from_pg_code(code: char) -> Self {
+        match code {
+            'N' => TypeCategory::Numeric,
+            'S' => TypeCategory::String,
+            'D' => TypeCategory::DateTime,
+            'T' => TypeCategory::Timespan,
+            'B' => TypeCategory::Boolean,
+            'G' => TypeCategory::Geometric,
+            'I' => TypeCategory::Network,
+            'V' => TypeCategory::BitString,
+            'A' => TypeCategory::Array,
+            'X' => TypeCategory::Unknown,
+            _ => TypeCategory::User,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,75 +388,34 @@ impl Dialect {
             ("inet", "inet"),
             ("cidr", "cidr"),
             ("macaddr", "macaddr"),
+            ("macaddr8", "macaddr8"),
+            ("bit varying", "varbit"),
+            ("varbit", "varbit"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
 
-        // Postgres typcategory & typispreferred metadata
-        let base_types: HashMap<String, BaseTypeInfo> = [
-            ("smallint", TypeCategory::Numeric, false),
-            ("integer", TypeCategory::Numeric, false),
-            ("bigint", TypeCategory::Numeric, false),
-            ("numeric", TypeCategory::Numeric, false),
-            ("real", TypeCategory::Numeric, false),
-            ("double precision", TypeCategory::Numeric, true),
-            ("oid", TypeCategory::Numeric, true),
-            ("text", TypeCategory::String, true),
-            ("boolean", TypeCategory::Boolean, true),
-            ("date", TypeCategory::DateTime, false),
-            ("timestamp", TypeCategory::DateTime, false),
-            ("timestamptz", TypeCategory::DateTime, true),
-            ("time", TypeCategory::DateTime, false),
-            ("timetz", TypeCategory::DateTime, false),
-            ("interval", TypeCategory::Timespan, true),
-            ("json", TypeCategory::Json, false),
-            ("jsonb", TypeCategory::Json, false),
-            ("bytea", TypeCategory::Binary, false),
-            ("uuid", TypeCategory::Uuid, false),
-            ("inet", TypeCategory::User, true),
-            ("cidr", TypeCategory::User, false),
-            ("macaddr", TypeCategory::User, false),
-        ]
-        .into_iter()
-        .map(|(name, category, is_preferred)| {
-            (
-                name.to_string(),
-                BaseTypeInfo {
-                    name: name.to_string(),
-                    category,
-                    is_preferred,
-                },
-            )
-        })
-        .collect();
+        // Postgres typcategory & typispreferred metadata generated from pg_type
+        let base_types: HashMap<String, BaseTypeInfo> = crate::pg_catalog_data::PG_TYPE_CATEGORIES
+            .iter()
+            .map(|&(name, cat_code, is_preferred)| {
+                (
+                    name.to_string(),
+                    BaseTypeInfo {
+                        name: name.to_string(),
+                        category: TypeCategory::from_pg_code(cat_code),
+                        is_preferred,
+                    },
+                )
+            })
+            .collect();
 
-        // Implicit casts matching Postgres pg_cast (castcontext = 'i')
-        let implicit_casts: HashSet<(String, String)> = [
-            ("smallint", "integer"),
-            ("smallint", "bigint"),
-            ("smallint", "numeric"),
-            ("smallint", "real"),
-            ("smallint", "double precision"),
-            ("integer", "bigint"),
-            ("integer", "numeric"),
-            ("integer", "real"),
-            ("integer", "double precision"),
-            ("bigint", "numeric"),
-            ("bigint", "real"),
-            ("bigint", "double precision"),
-            ("numeric", "real"),
-            ("numeric", "double precision"),
-            ("real", "double precision"),
-            ("date", "timestamp"),
-            ("date", "timestamptz"),
-            ("timestamp", "timestamptz"),
-            ("time", "timetz"),
-            ("cidr", "inet"),
-        ]
-        .into_iter()
-        .map(|(a, b)| (a.to_string(), b.to_string()))
-        .collect();
+        // Implicit casts generated from Postgres pg_cast (castcontext = 'i')
+        let implicit_casts: HashSet<(String, String)> = crate::pg_catalog_data::PG_IMPLICIT_CASTS
+            .iter()
+            .map(|&(a, b)| (a.to_string(), b.to_string()))
+            .collect();
 
         let string_literal_coercible: HashSet<String> = [
             "text",
@@ -603,12 +583,15 @@ impl Dialect {
 
     pub fn is_string_literal_coercible(&self, ty: &str) -> bool {
         let norm = self.normalize_type(ty);
+        if norm == "unknown" || norm == "void" {
+            return false;
+        }
         if self.string_literal_coercible.contains(&norm) {
             return true;
         }
-        // Any opaque extension type (like `vector` or `geometry`) accepts string literals
-        // via Postgres's type input function when cast or passed as unknown literal.
-        !self.is_base_type(&norm) && norm != "unknown"
+        // In Postgres, untyped string literals ('...') coerce via the target type's
+        // input function to any concrete type (built-in or extension type).
+        true
     }
 
     pub fn can_implicitly_cast(&self, from: &str, to: &str) -> bool {

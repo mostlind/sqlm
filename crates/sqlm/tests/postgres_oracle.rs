@@ -1348,3 +1348,543 @@ fn test_oracle_unused_type_checker_smoke() {
         .unwrap();
     assert_eq!(sig.name, "spend_by_user");
 }
+
+#[test]
+fn test_oracle_generated_pg_stubs_and_overload_resolution() {
+    let Some(pg) = PgHarness::start("pg_stubs_oracle") else {
+        return;
+    };
+
+    let snap = sqlm::default_bundled_pg();
+    let dialect = sqlm::Dialect::builtin_pg();
+
+    // 1. Sweep generated non-polymorphic scalar `extern expr` signatures from the bundled `pg`
+    //    snapshot and compare sqlm's resolved return type against real Postgres (`CREATE TEMP VIEW`
+    //    + `pg_attribute`, which runs Postgres's exact parser & overload resolver without executing
+    //    the function body).
+    //
+    //    Pick types with clean typed-null literal syntax in Postgres.
+    let supported_test_types: HashSet<&str> = [
+        "smallint",
+        "integer",
+        "bigint",
+        "numeric",
+        "real",
+        "double precision",
+        "text",
+        "boolean",
+        "date",
+        "timestamp",
+        "timestamptz",
+        "time",
+        "timetz",
+        "interval",
+        "uuid",
+        "json",
+        "jsonb",
+        "bytea",
+        "inet",
+        "cidr",
+        "macaddr",
+        "oid",
+        "bit",
+        "varbit",
+        "point",
+        "box",
+        "circle",
+        "path",
+        "polygon",
+        "tsvector",
+        "tsquery",
+    ]
+    .into_iter()
+    .collect();
+
+    // SQL reserved keywords that cannot be called as bare `name(...)` in Postgres SQL
+    let reserved_call_names: HashSet<&str> = [
+        "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both",
+        "case", "cast", "check", "collate", "column", "constraint", "create", "current_catalog",
+        "current_date", "current_role", "current_time", "current_timestamp", "current_user",
+        "default", "deferrable", "desc", "distinct", "do", "else", "end", "except", "false",
+        "fetch", "for", "foreign", "from", "grant", "group", "having", "in", "initially",
+        "intersect", "into", "lateral", "leading", "limit", "localtime", "localtimestamp", "not",
+        "null", "offset", "on", "only", "or", "order", "placing", "primary", "references",
+        "returning", "select", "session_user", "some", "symmetric", "table", "then", "to",
+        "trailing", "true", "union", "unique", "user", "using", "variadic", "when", "where",
+        "window", "with", "overlay", "position", "substring", "trim", "extract", "treat",
+        "xmlexists", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmlconcat", "xmlforest",
+        "xmlelement", "xmlagg", "normalize", "collation",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut cases: Vec<(String, String, String)> = Vec::new(); // (label, sql_expr, expected_pg_type)
+    let mut seen_exprs: HashSet<String> = HashSet::new();
+
+    let mut names: Vec<&String> = snap.safe_by_name.keys().collect();
+    names.sort();
+
+    for fn_name in names {
+        if reserved_call_names.contains(fn_name.as_str()) {
+            continue;
+        }
+        let overloads = &snap.safe_by_name[fn_name];
+        for decl in overloads {
+            if decl.kind != sqlm::ExternKind::Expr || !decl.type_params.is_empty() {
+                continue;
+            }
+            if decl.params.iter().any(|p| p.variadic) {
+                continue;
+            }
+            let mut param_types = Vec::new();
+            let mut all_ok = true;
+            for p in &decl.params {
+                match &p.ty {
+                    sqlm::TypeExpr::Concrete(t) if supported_test_types.contains(t.as_str()) => {
+                        param_types.push(t.clone());
+                    }
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !all_ok {
+                continue;
+            }
+            let arg_infos: Vec<sqlm::CallArgInfo> = param_types
+                .iter()
+                .map(|t| sqlm::CallArgInfo {
+                    pg_type: t.clone(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                })
+                .collect();
+            let Ok(resolved) = dialect.resolve_overload(
+                fn_name,
+                overloads,
+                &arg_infos,
+                sqlm::CallPosition::Scalar {
+                    has_group_by: false,
+                    has_filter: false,
+                },
+            ) else {
+                continue;
+            };
+            let Some(ret_vt) = resolved.return_value else {
+                continue;
+            };
+            if ret_vt.pg_type == "void" || ret_vt.pg_type == "unknown" {
+                continue;
+            }
+            let sql_args = param_types
+                .iter()
+                .map(|t| format!("NULL::{t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql_expr = format!("pg_catalog.{fn_name}({sql_args})");
+            if seen_exprs.insert(sql_expr.clone()) {
+                cases.push((
+                    format!("{fn_name}({})", param_types.join(", ")),
+                    sql_expr,
+                    ret_vt.pg_type,
+                ));
+            }
+        }
+    }
+
+    assert!(
+        cases.len() >= 500,
+        "expected >= 500 generated non-polymorphic signatures to oracle-check, got {}",
+        cases.len()
+    );
+
+    // 2. Explicit untyped-literal & widened-input overload resolution checks against real Postgres!
+    let overload_probes: &[(&str, &str, Vec<sqlm::CallArgInfo>)] = &[
+        // Untyped integer & numeric literals against overloaded functions
+        (
+            "abs",
+            "abs(1)",
+            vec![sqlm::CallArgInfo {
+                pg_type: "integer".into(),
+                nullable: false,
+                is_string_literal: false,
+                is_null_literal: false,
+                is_star: false,
+            }],
+        ),
+        (
+            "abs",
+            "abs(1.5)",
+            vec![sqlm::CallArgInfo {
+                pg_type: "numeric".into(),
+                nullable: false,
+                is_string_literal: false,
+                is_null_literal: false,
+                is_star: false,
+            }],
+        ),
+        (
+            "round",
+            "round(1.5)",
+            vec![sqlm::CallArgInfo {
+                pg_type: "numeric".into(),
+                nullable: false,
+                is_string_literal: false,
+                is_null_literal: false,
+                is_star: false,
+            }],
+        ),
+        (
+            "round",
+            "round(1)",
+            vec![sqlm::CallArgInfo {
+                pg_type: "integer".into(),
+                nullable: false,
+                is_string_literal: false,
+                is_null_literal: false,
+                is_star: false,
+            }],
+        ),
+        (
+            "sqrt",
+            "sqrt(1)",
+            vec![sqlm::CallArgInfo {
+                pg_type: "integer".into(),
+                nullable: false,
+                is_string_literal: false,
+                is_null_literal: false,
+                is_star: false,
+            }],
+        ),
+        (
+            "sqrt",
+            "sqrt(1.5)",
+            vec![sqlm::CallArgInfo {
+                pg_type: "numeric".into(),
+                nullable: false,
+                is_string_literal: false,
+                is_null_literal: false,
+                is_star: false,
+            }],
+        ),
+        (
+            "power",
+            "power(2, 3)",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "integer".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "integer".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+        // Untyped string literals ('foo') and date widening
+        (
+            "length",
+            "length('foo')",
+            vec![sqlm::CallArgInfo {
+                pg_type: "unknown".into(),
+                nullable: false,
+                is_string_literal: true,
+                is_null_literal: false,
+                is_star: false,
+            }],
+        ),
+        (
+            "left",
+            "left('hello', 2)",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "integer".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+        (
+            "date_trunc",
+            "date_trunc('day', NULL::date)",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "date".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+        (
+            "date_trunc",
+            "date_trunc('day', NULL::timestamp)",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "timestamp".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+        (
+            "date_trunc",
+            "date_trunc('day', NULL::timestamptz)",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "timestamptz".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+        (
+            "date_trunc",
+            "date_trunc('day', NULL::interval)",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "interval".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+        (
+            "age",
+            "age(NULL::date)",
+            vec![sqlm::CallArgInfo {
+                pg_type: "date".into(),
+                nullable: false,
+                is_string_literal: false,
+                is_null_literal: false,
+                is_star: false,
+            }],
+        ),
+        (
+            "replace",
+            "replace('abc', 'a', 'b')",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+        (
+            "split_part",
+            "split_part('a,b,c', ',', 2)",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "integer".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+        (
+            "lower",
+            "lower(NULL)",
+            vec![sqlm::CallArgInfo {
+                pg_type: "unknown".into(),
+                nullable: true,
+                is_string_literal: false,
+                is_null_literal: true,
+                is_star: false,
+            }],
+        ),
+        (
+            "to_char",
+            "to_char(NULL::timestamptz, 'YYYY-MM-DD')",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "timestamptz".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+        (
+            "to_char",
+            "to_char(1, '999')",
+            vec![
+                sqlm::CallArgInfo {
+                    pg_type: "integer".into(),
+                    nullable: false,
+                    is_string_literal: false,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+                sqlm::CallArgInfo {
+                    pg_type: "unknown".into(),
+                    nullable: false,
+                    is_string_literal: true,
+                    is_null_literal: false,
+                    is_star: false,
+                },
+            ],
+        ),
+    ];
+
+    for (fn_name, sql_expr, arg_infos) in overload_probes {
+        let overloads = snap
+            .safe_by_name
+            .get(*fn_name)
+            .unwrap_or_else(|| panic!("missing '{fn_name}' in bundled pg snapshot"));
+        let resolved = dialect
+            .resolve_overload(
+                fn_name,
+                overloads,
+                arg_infos,
+                sqlm::CallPosition::Scalar {
+                    has_group_by: false,
+                    has_filter: false,
+                },
+            )
+            .unwrap_or_else(|e| panic!("sqlm failed to resolve probe '{sql_expr}': {e}"));
+        let expected = resolved.return_value.unwrap().pg_type;
+        cases.push((format!("probe:{sql_expr}"), (*sql_expr).to_string(), expected));
+    }
+
+    // Batch-check every single case in ONE Postgres query using CREATE TEMP VIEW + pg_attribute!
+    let mut script = String::from(
+        "CREATE TEMP TABLE _oracle_results (idx int, pg_type text, err text);\nDO $$\nBEGIN\n",
+    );
+    for (idx, (_, sql_expr, _)) in cases.iter().enumerate() {
+        let escaped = sql_expr.replace('\'', "''");
+        script.push_str(&format!(
+            "  BEGIN\n    EXECUTE 'DROP VIEW IF EXISTS _v';\n    EXECUTE 'CREATE TEMP VIEW _v AS SELECT {escaped} AS r';\n    INSERT INTO _oracle_results SELECT {idx}, format_type(a.atttypid, NULL), NULL FROM pg_attribute a WHERE a.attrelid = '_v'::regclass AND a.attnum = 1;\n  EXCEPTION WHEN OTHERS THEN\n    INSERT INTO _oracle_results VALUES ({idx}, NULL, SQLERRM);\n  END;\n"
+        ));
+    }
+    script.push_str("END $$;\nSELECT idx, pg_type, err FROM _oracle_results ORDER BY idx;\n");
+
+    let rows = pg.query_rows(&script);
+    assert_eq!(rows.len(), cases.len(), "expected one oracle row per test case");
+
+    let mut checked = 0usize;
+    let mut mismatches = Vec::new();
+    for (row, (label, sql_expr, sqlm_ty)) in rows.iter().zip(cases.iter()) {
+        let pg_raw = row[1].as_deref();
+        let pg_err = row[2].as_deref();
+        if let Some(err) = pg_err {
+            // Overload probes must NEVER fail in Postgres; generated catalog rows should also succeed.
+            mismatches.push(format!("{label} ({sql_expr}): Postgres error '{err}' (sqlm expected '{sqlm_ty}')"));
+            continue;
+        }
+        let pg_norm = normalize_pg_type(pg_raw.unwrap());
+        let sqlm_norm = normalize_pg_type(sqlm_ty);
+        checked += 1;
+        if pg_norm != sqlm_norm {
+            mismatches.push(format!(
+                "{label} ({sql_expr}): sqlm='{sqlm_norm}' vs postgres='{pg_norm}' (raw: '{}')",
+                pg_raw.unwrap()
+            ));
+        }
+    }
+
+    assert!(
+        mismatches.is_empty(),
+        "Postgres type oracle found {} mismatch(es) out of {} cases:\n{}",
+        mismatches.len(),
+        cases.len(),
+        mismatches.join("\n")
+    );
+    eprintln!(
+        "Postgres type oracle verified {checked}/{} generated + overload-probe signatures with 100% agreement!",
+        cases.len()
+    );
+}

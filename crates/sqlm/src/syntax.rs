@@ -384,6 +384,17 @@ impl SyntaxKind {
                 | SyntaxKind::FOLLOWING_KW
         )
     }
+
+    /// True for any identifier token or keyword token (used in `extern` function
+    /// declarations and `returns table { ... }` column names where Postgres built-ins
+    /// can share names with SQL keywords like `left`, `right`, `default`, `order`, etc.).
+    pub fn is_ident_or_keyword(self) -> bool {
+        if matches!(self, SyntaxKind::IDENT | SyntaxKind::QUOTED_IDENT) {
+            return true;
+        }
+        (self as u16) >= (SyntaxKind::IMPORT_KW as u16)
+            && (self as u16) <= (SyntaxKind::FOREIGN_KW as u16)
+    }
 }
 
 impl From<SyntaxKind> for rowan::SyntaxKind {

@@ -1,0 +1,140 @@
+-- Hand-written overrides for facts the Postgres catalog (`pg_proc`) lacks.
+--
+-- Directives recognized by `scripts/generate`:
+--   -- @unsafe <fn_name>   Moves all overloads of <fn_name> to `src/unsafe.sqlm`.
+--
+-- Every `export extern ...` declaration in this file replaces any generated
+-- overload with the same `(name, normalized parameter types)` when present in
+-- the target Postgres version's `pg_proc`. Prefix with `-- @add` to synthesize
+-- a special-form overload not present in `pg_proc` (such as `count()` for `count(*)`).
+
+-- =============================================================================
+-- Hand-picked unsafe functions (executable by PUBLIC, but act outside the query)
+-- =============================================================================
+
+-- @unsafe pg_terminate_backend
+-- @unsafe pg_cancel_backend
+-- @unsafe set_config
+-- @unsafe pg_sleep
+-- @unsafe pg_sleep_for
+-- @unsafe pg_sleep_until
+-- @unsafe pg_advisory_lock
+-- @unsafe pg_advisory_lock_shared
+-- @unsafe pg_try_advisory_lock
+-- @unsafe pg_try_advisory_lock_shared
+-- @unsafe pg_advisory_xact_lock
+-- @unsafe pg_advisory_xact_lock_shared
+-- @unsafe pg_try_advisory_xact_lock
+-- @unsafe pg_try_advisory_xact_lock_shared
+-- @unsafe pg_advisory_unlock
+-- @unsafe pg_advisory_unlock_shared
+-- @unsafe pg_advisory_unlock_all
+-- @unsafe pg_notify
+-- @unsafe nextval
+-- @unsafe setval
+-- @unsafe lo_unlink
+
+-- =============================================================================
+-- Standard aggregates (never-null count + count(*))
+-- =============================================================================
+
+-- @add
+-- Number of input rows (`count(*)`).
+export extern immutable agg count() returns bigint!;
+-- Number of input rows for which the value is not null.
+export extern immutable agg count($x any) returns bigint!;
+
+-- =============================================================================
+-- Window functions (edge nullability and never-null rankings)
+-- =============================================================================
+
+export extern immutable window row_number() returns bigint!;
+export extern immutable window rank() returns bigint!;
+export extern immutable window dense_rank() returns bigint!;
+export extern immutable window percent_rank() returns double precision!;
+export extern immutable window cume_dist() returns double precision!;
+export extern strict immutable window ntile($num_buckets integer) returns integer!;
+
+export extern strict immutable window lag<T>($value T) returns T?;
+export extern strict immutable window lag<T>($value T, $offset integer) returns T?;
+export extern strict immutable window lag<T>($value T, $offset integer, $default T) returns T?;
+
+export extern strict immutable window lead<T>($value T) returns T?;
+export extern strict immutable window lead<T>($value T, $offset integer) returns T?;
+export extern strict immutable window lead<T>($value T, $offset integer, $default T) returns T?;
+
+export extern strict immutable window first_value<T>($value T) returns T?;
+export extern strict immutable window last_value<T>($value T) returns T?;
+export extern strict immutable window nth_value<T>($value T, $n integer) returns T?;
+
+-- =============================================================================
+-- Non-strict functions with guaranteed non-null (or nullable) returns
+-- =============================================================================
+
+export extern stable expr concat(...$args any) returns text!;
+export extern stable expr concat_ws($sep text, ...$args any) returns text?;
+export extern stable expr format($formatstr text) returns text?;
+export extern stable expr format($formatstr text, ...$formatarg any) returns text?;
+
+export extern stable expr now() returns timestamptz!;
+export extern volatile expr clock_timestamp() returns timestamptz!;
+export extern stable expr statement_timestamp() returns timestamptz!;
+export extern stable expr transaction_timestamp() returns timestamptz!;
+export extern volatile expr timeofday() returns text!;
+export extern volatile expr random() returns double precision!;
+export extern volatile expr gen_random_uuid() returns uuid!;
+export extern stable expr current_database() returns text!;
+export extern stable expr current_schema() returns text?;
+export extern stable expr version() returns text!;
+
+-- =============================================================================
+-- Strict functions that can still return NULL on non-null input
+-- =============================================================================
+
+-- Regex lookups return NULL when there is no match.
+export extern strict immutable expr regexp_match($string text, $pattern text) returns text[]?;
+export extern strict immutable expr regexp_match($string text, $pattern text, $flags text) returns text[]?;
+export extern strict immutable expr regexp_substr($string text, $pattern text) returns text?;
+export extern strict immutable expr regexp_substr($string text, $pattern text, $start integer) returns text?;
+export extern strict immutable expr regexp_substr($string text, $pattern text, $start integer, $n integer) returns text?;
+export extern strict immutable expr regexp_substr($string text, $pattern text, $start integer, $n integer, $flags text) returns text?;
+export extern strict immutable expr regexp_substr($string text, $pattern text, $start integer, $n integer, $flags text, $subexpr integer) returns text?;
+export extern strict immutable expr substring($string text, $pattern text) returns text?;
+export extern strict immutable expr substring($string text, $pattern text, $escape_char text) returns text?;
+
+-- JSON / JSONB path extraction returns NULL when path is missing.
+export extern strict immutable expr json_extract_path($from_json json, ...$path_elems text) returns json?;
+export extern strict immutable expr json_extract_path_text($from_json json, ...$path_elems text) returns text?;
+export extern strict immutable expr jsonb_extract_path($from_json jsonb, ...$path_elems text) returns jsonb?;
+export extern strict immutable expr jsonb_extract_path_text($from_json jsonb, ...$path_elems text) returns text?;
+export extern strict immutable expr jsonb_path_query_first($target jsonb, $path jsonpath) returns jsonb?;
+export extern strict immutable expr jsonb_path_query_first($target jsonb, $path jsonpath, $vars jsonb) returns jsonb?;
+export extern strict immutable expr jsonb_path_query_first($target jsonb, $path jsonpath, $vars jsonb, $silent boolean) returns jsonb?;
+
+-- Array lookups and dimension queries return NULL on miss / empty array.
+export extern strict immutable expr array_position<C: compatible>($arr C[], $elem C) returns integer?;
+export extern strict immutable expr array_position<C: compatible>($arr C[], $elem C, $start integer) returns integer?;
+export extern strict immutable expr array_lower<T>($arr T[], $dim integer) returns integer?;
+export extern strict immutable expr array_upper<T>($arr T[], $dim integer) returns integer?;
+export extern strict immutable expr array_length<T>($arr T[], $dim integer) returns integer?;
+export extern strict immutable expr array_dims<T>($arr T[]) returns text?;
+
+-- Registry lookups return NULL when the object does not exist.
+export extern strict stable expr to_regclass($name text) returns regclass?;
+export extern strict stable expr to_regcollation($name text) returns regcollation?;
+export extern strict stable expr to_regnamespace($name text) returns regnamespace?;
+export extern strict stable expr to_regoper($name text) returns regoper?;
+export extern strict stable expr to_regoperator($name text) returns regoperator?;
+export extern strict stable expr to_regproc($name text) returns regproc?;
+export extern strict stable expr to_regprocedure($name text) returns regprocedure?;
+export extern strict stable expr to_regrole($name text) returns regrole?;
+export extern strict stable expr to_regtype($name text) returns regtype?;
+export extern strict stable expr to_regtypemod($name text) returns integer?;
+
+-- `current_setting(name, missing_ok)` returns NULL when `missing_ok` is true.
+export extern strict stable expr current_setting($setting_name text, $missing_ok boolean) returns text?;
+
+-- Set-returning functions whose elements may be NULL even for non-null inputs.
+export extern strict immutable fn unnest<T>($arr T[]) returns table { unnest T? };
+export extern immutable fn string_to_table($str text, $delim text) returns table { string_to_table text? };
+export extern immutable fn string_to_table($str text, $delim text, $null_string text) returns table { string_to_table text? };

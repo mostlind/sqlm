@@ -172,6 +172,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_ident_or_keyword(&mut self, what: &str) -> bool {
+        if self.current().is_some_and(SyntaxKind::is_ident_or_keyword) {
+            self.bump();
+            true
+        } else {
+            self.error(format!("Expected {what}"));
+            false
+        }
+    }
+
     fn at_top_level_start(&self) -> bool {
         matches!(
             self.current(),
@@ -259,12 +269,16 @@ impl<'a> Parser<'a> {
         }
 
         loop {
-            if self.at_ident() {
+            if self.current().is_some_and(SyntaxKind::is_ident_or_keyword) {
                 self.skip_trivia();
                 self.builder.start_node(SyntaxKind::IMPORT_ITEM.into());
                 self.bump(); // name
                 if self.eat(SyntaxKind::AS_KW) {
-                    self.expect_ident(if is_export { "export alias" } else { "import alias" });
+                    self.expect_ident_or_keyword(if is_export {
+                        "export alias"
+                    } else {
+                        "import alias"
+                    });
                 }
                 self.builder.finish_node();
             } else {
@@ -298,7 +312,7 @@ impl<'a> Parser<'a> {
             while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
                 self.skip_trivia();
                 self.builder.start_node(SyntaxKind::TABLE_TYPE_COL.into());
-                if self.expect_ident("column name") {
+                if self.expect_ident_or_keyword("column name") {
                     self.parse_type_ref();
                     if !self.eat(SyntaxKind::BANG) {
                         self.eat(SyntaxKind::QUESTION);
@@ -363,7 +377,7 @@ impl<'a> Parser<'a> {
             _ => self.error("Expected 'expr', 'agg', 'window', or 'fn' in extern declaration"),
         }
 
-        self.expect_ident("extern function name");
+        self.expect_ident_or_keyword("extern function name");
 
         // Optional type parameter list: <T, U: nonarray, C: compatible>
         if self.at(SyntaxKind::LT) {
@@ -524,7 +538,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.builder.start_node(SyntaxKind::TABLE_TYPE_COL.into());
-                if self.expect_ident("column name") {
+                if self.expect_ident_or_keyword("column name") {
                     self.parse_type_ref();
                     if !self.eat(SyntaxKind::BANG) {
                         self.eat(SyntaxKind::QUESTION);
@@ -552,10 +566,12 @@ impl<'a> Parser<'a> {
             let first = self.current_text().unwrap_or("").to_ascii_lowercase();
             self.bump();
             // Multi-word Postgres types:
-            // double precision, character varying, timestamp [with|without] time zone, time [with|without] time zone
+            // double precision, character varying, bit varying, timestamp [with|without] time zone, time [with|without] time zone
             if first == "double" && self.current_text().is_some_and(|t| t.eq_ignore_ascii_case("precision")) {
                 self.bump();
             } else if first == "character" && self.current_text().is_some_and(|t| t.eq_ignore_ascii_case("varying")) {
+                self.bump();
+            } else if first == "bit" && self.current_text().is_some_and(|t| t.eq_ignore_ascii_case("varying")) {
                 self.bump();
             } else if matches!(first.as_str(), "timestamp" | "time") {
                 if self.at(SyntaxKind::WITH_KW)
@@ -1499,6 +1515,11 @@ impl<'a> Parser<'a> {
                 self.builder.start_node(SyntaxKind::STAR_EXPR.into());
                 self.bump();
                 self.builder.finish_node();
+            }
+            Some(SyntaxKind::LEFT_KW | SyntaxKind::RIGHT_KW)
+                if self.peek() == Some(SyntaxKind::L_PAREN) =>
+            {
+                self.parse_call_expr();
             }
             _ if self.at_ident() => {
                 // Typed literal like `date '2026-11-01'` or `timestamptz '...'`

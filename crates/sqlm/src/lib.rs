@@ -11,6 +11,8 @@ pub mod lexer;
 pub mod lsp;
 pub mod packages;
 pub mod parser;
+pub mod pg_catalog_data;
+pub mod pg_snapshots;
 pub mod resolver;
 pub mod schema;
 pub mod syntax;
@@ -42,6 +44,10 @@ pub use packages::{
     sync_project_with_cache, write_lockfile,
 };
 pub use parser::{ParseResult, parse_schema_sql, parse_sqlm};
+pub use pg_snapshots::{
+    BUNDLED_PG_SNAPSHOTS, BundledPgSnapshot, ParsedPgSnapshot, bundled_pg_versions,
+    default_bundled_pg, parse_major_version, select_bundled_pg,
+};
 pub use resolver::{
     ImportSpecifier, PackageId, PackageInfo, ResolvedExternSet, ResolvedFn, ResolvedProject,
     TableLookup, fold_table_name, parse_import_specifier, resolve_project,

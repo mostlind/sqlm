@@ -1,0 +1,804 @@
+#!/usr/bin/env python3
+"""
+Generate `sqlm-pg` stubs (`src/pg.sqlm`, `src/unsafe.sqlm`, `sqlm.toml`) and
+optionally compiler dialect metadata (`pg_catalog_data.rs`) from a live Postgres
+catalog (`pg_catalog`).
+
+Usage:
+  scripts/generate --database-url postgres://localhost/postgres
+  scripts/generate --ephemeral
+  scripts/generate --ephemeral --out-dir ../.. --emit-dialect-rs ../../crates/sqlm/src/pg_catalog_data.rs
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+# Types dropped in v1 (internal/handler/trigger/record/enum/range/multirange).
+EXCLUDED_BASE_TYPES = {
+    "internal",
+    "cstring",
+    "trigger",
+    "event_trigger",
+    "language_handler",
+    "fdw_handler",
+    "index_am_handler",
+    "tsm_handler",
+    "table_am_handler",
+    "opaque",
+    "pg_ddl_command",
+    "unknown",
+    "record",
+    "anyenum",
+    "anyrange",
+    "anymultirange",
+    "anycompatiblerange",
+    "anycompatiblemultirange",
+    "pg_ndistinct",
+    "pg_dependencies",
+    "pg_mcv_list",
+    "pg_brin_bloom_summary",
+    "pg_brin_minmax_multi_summary",
+    "pg_lsn",  # kept below if desired, wait - let's allow pg_lsn!
+}
+EXCLUDED_BASE_TYPES.discard("pg_lsn")
+
+# Canonical type aliases matching `Dialect::builtin_pg().normalize_type`.
+TYPE_ALIASES = {
+    "int8": "bigint",
+    "bigint": "bigint",
+    "int4": "integer",
+    "int": "integer",
+    "integer": "integer",
+    "int2": "smallint",
+    "smallint": "smallint",
+    "decimal": "numeric",
+    "numeric": "numeric",
+    "float8": "double precision",
+    "double precision": "double precision",
+    "float4": "real",
+    "real": "real",
+    "text": "text",
+    "varchar": "text",
+    "character varying": "text",
+    "char": "text",
+    "character": "text",
+    "bpchar": "text",
+    "name": "text",
+    "bool": "boolean",
+    "boolean": "boolean",
+    "date": "date",
+    "timestamptz": "timestamptz",
+    "timestamp with time zone": "timestamptz",
+    "timestamp": "timestamp",
+    "timestamp without time zone": "timestamp",
+    "time": "time",
+    "time without time zone": "time",
+    "timetz": "timetz",
+    "time with time zone": "timetz",
+    "interval": "interval",
+    "uuid": "uuid",
+    "json": "json",
+    "jsonb": "jsonb",
+    "bytea": "bytea",
+    "oid": "oid",
+    "inet": "inet",
+    "cidr": "cidr",
+    "macaddr": "macaddr",
+    "macaddr8": "macaddr8",
+    "bit varying": "varbit",
+}
+
+CATALOG_QUERY = r"""
+SELECT json_build_object(
+  'server_version', current_setting('server_version'),
+  'server_version_num', current_setting('server_version_num')::int,
+  'types', (
+    SELECT json_agg(json_build_object(
+      'oid', t.oid::bigint,
+      'typname', t.typname,
+      'formatted', pg_catalog.format_type(t.oid, NULL),
+      'typcategory', t.typcategory,
+      'typispreferred', t.typispreferred,
+      'typtype', t.typtype,
+      'typelem', t.typelem::bigint,
+      'nspname', n.nspname
+    ) ORDER BY t.oid)
+    FROM pg_catalog.pg_type t
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+  ),
+  'casts', (
+    SELECT json_agg(json_build_object(
+      'src', pg_catalog.format_type(c.castsource, NULL),
+      'dst', pg_catalog.format_type(c.casttarget, NULL),
+      'context', c.castcontext
+    ) ORDER BY pg_catalog.format_type(c.castsource, NULL), pg_catalog.format_type(c.casttarget, NULL))
+    FROM pg_catalog.pg_cast c
+    JOIN pg_catalog.pg_type s ON s.oid = c.castsource
+    JOIN pg_catalog.pg_type t ON t.oid = c.casttarget
+    JOIN pg_catalog.pg_namespace sn ON sn.oid = s.typnamespace
+    JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+    WHERE c.castcontext = 'i'
+      AND sn.nspname = 'pg_catalog'
+      AND tn.nspname = 'pg_catalog'
+  ),
+  'procs', (
+    SELECT json_agg(json_build_object(
+      'oid', p.oid::bigint,
+      'name', p.proname,
+      'kind', p.prokind,
+      'retset', p.proretset,
+      'strict', p.proisstrict,
+      'volatile', p.provolatile,
+      'nargs', p.pronargs,
+      'nargdefaults', p.pronargdefaults,
+      'rettype_oid', p.prorettype::bigint,
+      'argtypes', COALESCE((SELECT array_agg(x::bigint ORDER BY ord) FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS u(x, ord)), ARRAY[]::bigint[]),
+      'allargtypes', COALESCE((SELECT array_agg(x::bigint ORDER BY ord) FROM unnest(p.proallargtypes::oid[]) WITH ORDINALITY AS u(x, ord)), ARRAY[]::bigint[]),
+      'argmodes', COALESCE(p.proargmodes::text[], ARRAY[]::text[]),
+      'argnames', COALESCE(p.proargnames::text[], ARRAY[]::text[]),
+      'variadic_oid', p.provariadic::bigint,
+      'aggkind', agg.aggkind,
+      'description', pg_catalog.obj_description(p.oid, 'pg_proc'),
+      'public_exec', pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')
+    ) ORDER BY p.proname, p.oid)
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    LEFT JOIN pg_catalog.pg_aggregate agg ON agg.aggfnoid = p.oid
+    WHERE n.nspname = 'pg_catalog'
+      AND p.prokind IN ('f', 'a', 'w')
+  )
+)::text;
+"""
+
+
+def find_pg_bin(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for d in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/lib/postgresql/16/bin", "/usr/lib/postgresql/15/bin", "/usr/lib/postgresql/14/bin"):
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            return cand
+    raise SystemExit(f"error: could not find '{name}' on PATH")
+
+
+def query_catalog_psql(psql_bin: str, conn_args: list[str]) -> dict[str, Any]:
+    cmd = [psql_bin, *conn_args, "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-c", CATALOG_QUERY]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"error: psql query failed:\n{res.stderr}")
+    raw = res.stdout.strip()
+    return json.loads(raw)
+
+
+def query_ephemeral() -> dict[str, Any]:
+    initdb = find_pg_bin("initdb")
+    pg_ctl = find_pg_bin("pg_ctl")
+    psql = find_pg_bin("psql")
+
+    tmp = tempfile.mkdtemp(prefix="sqlm_pg_gen_")
+    data_dir = os.path.join(tmp, "data")
+    sock_dir = os.path.join(tmp, "sock")
+    log_file = os.path.join(tmp, "pg.log")
+    os.makedirs(data_dir)
+    os.makedirs(sock_dir)
+
+    try:
+        init = subprocess.run(
+            [initdb, "-D", data_dir, "-A", "trust", "-U", "postgres", "--no-locale", "--encoding=UTF8"],
+            capture_output=True,
+            text=True,
+        )
+        if init.returncode != 0:
+            raise SystemExit(f"error: initdb failed:\n{init.stderr}")
+
+        start = subprocess.run(
+            [pg_ctl, "-D", data_dir, "-l", log_file, "-o", f"-k {sock_dir} -h ''", "start"],
+            capture_output=True,
+            text=True,
+        )
+        if start.returncode != 0:
+            raise SystemExit(f"error: pg_ctl start failed:\n{start.stderr}")
+
+        try:
+            return query_catalog_psql(psql, ["-h", sock_dir, "-U", "postgres", "-d", "postgres"])
+        finally:
+            subprocess.run([pg_ctl, "-D", data_dir, "-m", "immediate", "stop"], capture_output=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def split_array(ty: str) -> tuple[str, int]:
+    s = ty.strip()
+    dims = 0
+    while s.endswith("[]"):
+        s = s[:-2].strip()
+        dims += 1
+    return s, dims
+
+
+def normalize_type_str(raw: str) -> str:
+    cleaned = " ".join(raw.strip().split())
+    if cleaned == '"char"' or cleaned == '"char"[]':
+        # Internal 1-byte pg_catalog char type
+        return cleaned
+    lower = cleaned.lower()
+    base, dims = split_array(lower)
+    # Strip modifiers if any
+    if "(" in base:
+        prefix = base[: base.index("(")].strip()
+        rest = base[base.index(")") + 1 :].strip() if ")" in base else ""
+        base = f"{prefix} {rest}".strip() if rest else prefix
+    mapped = TYPE_ALIASES.get(base, base)
+    return mapped + ("[]" * dims)
+
+
+def is_valid_ident_name(name: str) -> bool:
+    return bool(re.match(r"^[a-z_][a-z0-9_]*$", name))
+
+
+def sanitize_param_name(raw: str | None, idx: int, used: set[str]) -> str:
+    if raw and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", raw):
+        cand = raw.lower()
+    else:
+        cand = f"arg{idx}"
+    base = cand
+    suffix = 2
+    while cand in used:
+        cand = f"{base}_{suffix}"
+        suffix += 1
+    used.add(cand)
+    return cand
+
+
+def sanitize_col_name(raw: str | None, idx: int) -> str:
+    if raw and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", raw):
+        return raw.lower()
+    return f"col{idx}"
+
+
+def map_pg_type(raw_formatted: str, tparams: dict[str, str | None]) -> str | None:
+    """
+    Map a Postgres `format_type()` string to a sqlm `TypeExpr` string, recording
+    any required type parameter constraints in `tparams`.
+    Returns None if this type is excluded in v1.
+    """
+    s = " ".join(raw_formatted.strip().split())
+    if not s:
+        return None
+    # Drop quoted internal types like `"char"` or schema-qualified exotic types
+    if '"' in s and s != '"any"':
+        return None
+    if "." in s:
+        return None
+
+    base, dims = split_array(s.lower())
+
+    # Pseudo-types
+    if base in ('"any"', "any"):
+        return "any" if dims == 0 else None
+    if base == "anyelement":
+        tparams.setdefault("T", None)
+        return "T" + ("[]" * dims)
+    if base == "anyarray":
+        tparams.setdefault("T", None)
+        return "T[]" + ("[]" * dims)
+    if base == "anynonarray":
+        tparams["T"] = "nonarray"
+        return "T" + ("[]" * dims)
+    if base == "anycompatible":
+        tparams["C"] = "compatible"
+        return "C" + ("[]" * dims)
+    if base == "anycompatiblearray":
+        tparams["C"] = "compatible"
+        return "C[]" + ("[]" * dims)
+    if base == "anycompatiblenonarray":
+        # v1 treats anycompatiblenonarray as C: compatible
+        tparams["C"] = "compatible"
+        return "C" + ("[]" * dims)
+
+    if base in EXCLUDED_BASE_TYPES:
+        return None
+
+    norm = normalize_type_str(s)
+    norm_base, _ = split_array(norm)
+    if norm_base in EXCLUDED_BASE_TYPES:
+        return None
+    # Verify type name parses cleanly in sqlm's `parse_type_ref`
+    for word in norm_base.split():
+        if not re.match(r"^[a-z_][a-z0-9_]*$", word):
+            return None
+    return norm
+
+
+def parse_overrides(overrides_path: Path) -> tuple[set[str], list[dict[str, Any]]]:
+    """
+    Parse `overrides.sqlm` for:
+      - `-- @unsafe <name>` directives
+      - `export extern ...` declarations (keyed by `(name, normalized_param_signature)`)
+    """
+    unsafe_names: set[str] = set()
+    decls: list[dict[str, Any]] = []
+
+    if not overrides_path.is_file():
+        return unsafe_names, decls
+
+    lines = overrides_path.read_text(encoding="utf-8").splitlines()
+    pending_docs: list[str] = []
+    pending_add = False
+
+    decl_re = re.compile(
+        r"^export\s+extern\s+(?:(strict|immutable|stable|volatile)\s+)*"
+        r"(expr|agg|window|fn)\s+([a-zA-Z_][a-zA-Z0-9_]*)"
+        r"(?:<([^>]*)>)?\s*\(([^)]*)\)\s*returns\s+(.+);$"
+    )
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("-- @unsafe "):
+            unsafe_names.add(stripped[len("-- @unsafe ") :].strip().lower())
+            pending_docs.clear()
+            pending_add = False
+            continue
+        if stripped == "-- @add":
+            pending_add = True
+            continue
+        if stripped.startswith("--"):
+            if not stripped.startswith("-- ==="):
+                pending_docs.append(stripped)
+            continue
+        if not stripped:
+            pending_docs.clear()
+            pending_add = False
+            continue
+
+        m = decl_re.match(stripped)
+        if not m:
+            pending_docs.clear()
+            pending_add = False
+            continue
+
+        kind = m.group(2).lower()
+        name = m.group(3).lower()
+        params_raw = m.group(5).strip()
+        param_sig: list[tuple[bool, str]] = []
+        if params_raw:
+            for part in params_raw.split(","):
+                p = part.strip()
+                variadic = p.startswith("...")
+                if variadic:
+                    p = p[3:].strip()
+                # `$name <type>`
+                pm = re.match(r"^\$[A-Za-z_][A-Za-z0-9_]*\s+(.+)$", p)
+                if pm:
+                    pty = normalize_override_type(pm.group(1).strip())
+                    param_sig.append((variadic, pty))
+
+        decls.append(
+            {
+                "name": name,
+                "kind": kind,
+                "param_sig": tuple(param_sig),
+                "line": stripped,
+                "docs": list(pending_docs),
+                "add": pending_add,
+            }
+        )
+        pending_docs.clear()
+        pending_add = False
+
+    return unsafe_names, decls
+
+
+def normalize_override_type(raw: str) -> str:
+    base, dims = split_array(raw.strip())
+    if base in ("T", "C", "any"):
+        return base + ("[]" * dims)
+    return normalize_type_str(raw)
+
+
+def format_tparams(tparams: dict[str, str | None]) -> str:
+    if not tparams:
+        return ""
+    parts = []
+    for k in sorted(tparams.keys()):
+        c = tparams[k]
+        parts.append(f"{k}: {c}" if c else k)
+    return "<" + ", ".join(parts) + ">"
+
+
+def format_doc_comment(desc: str | None) -> list[str]:
+    if not desc:
+        return []
+    out = []
+    for ln in desc.splitlines():
+        ln = ln.strip()
+        if ln:
+            out.append(f"-- {ln}")
+    return out
+
+
+def generate_stubs(
+    catalog: dict[str, Any],
+    overrides_path: Path,
+) -> tuple[str, str, int, dict[str, int]]:
+    type_by_oid = {int(t["oid"]): t for t in catalog["types"]}
+    unsafe_overrides, override_decls = parse_overrides(overrides_path)
+
+    # Index overrides by (name, param_sig)
+    override_map: dict[tuple[str, tuple[tuple[bool, str], ...]], dict[str, Any]] = {}
+    for od in override_decls:
+        override_map[(od["name"], od["param_sig"])] = od
+
+    server_ver = catalog["server_version"]
+    server_ver_num = int(catalog["server_version_num"])
+    major = server_ver_num // 10000
+
+    safe_entries: dict[tuple[str, tuple[tuple[bool, str], ...]], dict[str, Any]] = {}
+    unsafe_entries: dict[tuple[str, tuple[tuple[bool, str], ...]], dict[str, Any]] = {}
+
+    stats = {
+        "total_procs": len(catalog["procs"]),
+        "dropped": 0,
+        "safe": 0,
+        "unsafe": 0,
+        "overridden": 0,
+    }
+
+    for proc in catalog["procs"]:
+        name = proc["name"].lower()
+        if not is_valid_ident_name(name):
+            stats["dropped"] += 1
+            continue
+
+        prokind = proc["kind"]
+        aggkind = proc["aggkind"]
+        if prokind == "a" and aggkind in ("o", "h"):
+            # Ordered-set / hypothetical-set aggregates require WITHIN GROUP
+            stats["dropped"] += 1
+            continue
+
+        retset = bool(proc["retset"])
+        is_strict = bool(proc["strict"])
+        vol = {"i": "immutable", "s": "stable", "v": "volatile"}.get(proc["volatile"], "volatile")
+        nargdefaults = int(proc["nargdefaults"] or 0)
+        variadic_oid = int(proc["variadic_oid"] or 0)
+        argtypes = [int(x) for x in (proc["argtypes"] or [])]
+        allargtypes = [int(x) for x in (proc["allargtypes"] or [])]
+        argmodes = list(proc["argmodes"] or [])
+        argnames = list(proc["argnames"] or [])
+        rettype_oid = int(proc["rettype_oid"])
+        public_exec = bool(proc["public_exec"])
+        desc = proc["description"]
+
+        is_unsafe = (not public_exec) or (name in unsafe_overrides)
+
+        # Build input params & OUT/TABLE columns
+        in_params: list[tuple[str | None, int, bool]] = []  # (raw_name, type_oid, is_variadic)
+        out_cols: list[tuple[str | None, int]] = []
+
+        if allargtypes and argmodes:
+            for idx, (toid, mode) in enumerate(zip(allargtypes, argmodes)):
+                aname = argnames[idx] if idx < len(argnames) else None
+                if mode == "i":
+                    in_params.append((aname, toid, False))
+                elif mode == "v":
+                    in_params.append((aname, toid, True))
+                elif mode == "b":  # INOUT
+                    in_params.append((aname, toid, False))
+                    out_cols.append((aname, toid))
+                elif mode in ("o", "t"):
+                    out_cols.append((aname, toid))
+        else:
+            for idx, toid in enumerate(argtypes):
+                aname = argnames[idx] if idx < len(argnames) else None
+                is_var = variadic_oid != 0 and idx == len(argtypes) - 1
+                in_params.append((aname, toid, is_var))
+
+        # Determine sqlm kind
+        if prokind == "a":
+            kind = "agg"
+        elif prokind == "w":
+            kind = "window"
+        elif retset or out_cols:
+            kind = "fn"
+        else:
+            kind = "expr"
+
+        # Expand default arguments into one overload per arity
+        min_args = max(0, len(in_params) - nargdefaults)
+        for arity in range(min_args, len(in_params) + 1):
+            cur_in = in_params[:arity]
+            tparams: dict[str, str | None] = {}
+            mapped_params: list[tuple[str, str, bool]] = []
+            used_pnames: set[str] = set()
+            ok = True
+
+            for p_idx, (raw_pname, toid, is_var) in enumerate(cur_in, start=1):
+                tinfo = type_by_oid.get(toid)
+                if not tinfo:
+                    ok = False
+                    break
+                # Variadic parameter in Postgres has array type in proargtypes; element type is typelem
+                # (except VARIADIC "any", which has format_type = '"any"').
+                if is_var and tinfo["formatted"] != '"any"':
+                    elem_oid = int(tinfo["typelem"] or 0)
+                    elem_info = type_by_oid.get(elem_oid)
+                    if elem_info:
+                        mty = map_pg_type(elem_info["formatted"], tparams)
+                    else:
+                        # Strip one [] dimension if typelem missing
+                        fmt_base, fmt_dims = split_array(tinfo["formatted"])
+                        if fmt_dims > 0:
+                            mty = map_pg_type(fmt_base + ("[]" * (fmt_dims - 1)), tparams)
+                        else:
+                            mty = map_pg_type(tinfo["formatted"], tparams)
+                else:
+                    mty = map_pg_type(tinfo["formatted"], tparams)
+
+                if mty is None:
+                    ok = False
+                    break
+                pname = sanitize_param_name(raw_pname, p_idx, used_pnames)
+                mapped_params.append((pname, mty, is_var))
+
+            if not ok:
+                stats["dropped"] += 1
+                continue
+
+            # Map return type
+            if kind == "fn":
+                ret_cols_mapped: list[tuple[str, str]] = []
+                if out_cols:
+                    used_cnames: set[str] = set()
+                    for c_idx, (raw_cname, toid) in enumerate(out_cols, start=1):
+                        tinfo = type_by_oid.get(toid)
+                        if not tinfo:
+                            ok = False
+                            break
+                        mty = map_pg_type(tinfo["formatted"], tparams)
+                        if mty is None:
+                            ok = False
+                            break
+                        cname = sanitize_col_name(raw_cname, c_idx)
+                        if cname in used_cnames:
+                            cname = f"{cname}_{c_idx}"
+                        used_cnames.add(cname)
+                        ret_cols_mapped.append((cname, mty))
+                else:
+                    ret_info = type_by_oid.get(rettype_oid)
+                    if not ret_info:
+                        ok = False
+                    else:
+                        mty = map_pg_type(ret_info["formatted"], tparams)
+                        if mty is None:
+                            ok = False
+                        else:
+                            ret_cols_mapped.append((name, mty))
+                if not ok:
+                    stats["dropped"] += 1
+                    continue
+                cols_str = ", ".join(f"{cn} {ct}" for cn, ct in ret_cols_mapped)
+                ret_str = f"table {{ {cols_str} }}"
+            else:
+                ret_info = type_by_oid.get(rettype_oid)
+                if not ret_info:
+                    stats["dropped"] += 1
+                    continue
+                mret = map_pg_type(ret_info["formatted"], tparams)
+                if mret is None:
+                    stats["dropped"] += 1
+                    continue
+                # Non-strict scalar functions explicitly declare `?` unless overridden in overrides.sqlm.
+                if kind == "expr" and not is_strict:
+                    ret_str = f"{mret}?"
+                else:
+                    ret_str = mret
+
+            param_sig = tuple((is_var, normalize_override_type(mty)) for _, mty, is_var in mapped_params)
+            key = (name, param_sig)
+
+            target_dict = unsafe_entries if is_unsafe else safe_entries
+
+            if key in override_map:
+                od = override_map[key]
+                docs = od["docs"] if od["docs"] else format_doc_comment(desc)
+                target_dict[key] = {"line": od["line"], "docs": docs}
+                stats["overridden"] += 1
+                continue
+
+            mods = []
+            if is_strict:
+                mods.append("strict")
+            mods.append(vol)
+            mod_str = " ".join(mods)
+            tp_str = format_tparams(tparams)
+            params_str = ", ".join(
+                f"{'...' if is_var else ''}${pn} {pty}" for pn, pty, is_var in mapped_params
+            )
+            decl_line = f"export extern {mod_str} {kind} {name}{tp_str}({params_str}) returns {ret_str};"
+            target_dict[key] = {"line": decl_line, "docs": format_doc_comment(desc)}
+
+    # Add special-form override declarations marked `-- @add` (e.g. `count()` for `count(*)`)
+    for key, od in override_map.items():
+        if not od.get("add"):
+            continue
+        name = od["name"]
+        target_dict = unsafe_entries if name in unsafe_overrides else safe_entries
+        if key not in target_dict:
+            target_dict[key] = {"line": od["line"], "docs": od["docs"]}
+
+    stats["safe"] = len(safe_entries)
+    stats["unsafe"] = len(unsafe_entries)
+
+    def render_file(title: str, entries: dict[tuple[str, Any], dict[str, Any]]) -> str:
+        out_lines = [
+            f"-- {title}",
+            f"-- Generated from PostgreSQL {server_ver} (pg_catalog) by packages/sqlm-pg/scripts/generate.",
+            "-- Do not edit by hand; update overrides.sqlm and re-run the generator.",
+            "",
+        ]
+        for key in sorted(entries.keys(), key=lambda k: (k[0], len(k[1]), k[1])):
+            entry = entries[key]
+            for d in entry["docs"]:
+                out_lines.append(d)
+            out_lines.append(entry["line"])
+        out_lines.append("")
+        return "\n".join(out_lines)
+
+    pg_sqlm = render_file("Safe PostgreSQL built-in declarations (root export of `pg`).", safe_entries)
+    unsafe_sqlm = render_file(
+        "Privileged / side-effecting PostgreSQL built-in declarations (`pg/unsafe`).",
+        unsafe_entries,
+    )
+    return pg_sqlm, unsafe_sqlm, major, stats
+
+
+def render_dialect_rs(catalog: dict[str, Any]) -> str:
+    server_ver = catalog["server_version"]
+
+    # Implicit casts normalized to canonical sqlm type names
+    casts: set[tuple[str, str]] = set()
+    for c in catalog["casts"]:
+        src = normalize_type_str(c["src"])
+        dst = normalize_type_str(c["dst"])
+        if src == dst or '"' in src or '"' in dst or "." in src or "." in dst:
+            continue
+        sb, _ = split_array(src)
+        db, _ = split_array(dst)
+        if sb in EXCLUDED_BASE_TYPES or db in EXCLUDED_BASE_TYPES:
+            continue
+        casts.add((src, dst))
+
+    # Base type categories & preferred flags
+    # Prefer canonical base types (skip array types, internal pseudo types)
+    type_info: dict[str, tuple[str, bool]] = {}
+    for t in catalog["types"]:
+        if t["nspname"] != "pg_catalog" or t["typtype"] not in ("b",):
+            continue
+        if t["typname"].startswith("_"):
+            continue
+        fmt = t["formatted"]
+        if '"' in fmt or "." in fmt:
+            continue
+        norm = normalize_type_str(fmt)
+        base, dims = split_array(norm)
+        if dims > 0 or base in EXCLUDED_BASE_TYPES:
+            continue
+        cat = t["typcategory"]
+        pref = bool(t["typispreferred"])
+        # Keep preferred=True if multiple aliases normalize to the same canonical name (e.g. text & varchar)
+        prev = type_info.get(norm)
+        if prev is None or (pref and not prev[1]):
+            type_info[norm] = (cat, pref)
+
+    lines = [
+        f"// Generated from PostgreSQL {server_ver} (`pg_cast` and `pg_type`) by packages/sqlm-pg/scripts/generate.",
+        "// Do not edit by hand.",
+        "",
+        "/// Implicit casts (`castcontext = 'i'`) between canonical PostgreSQL types.",
+        "pub const PG_IMPLICIT_CASTS: &[(&str, &str)] = &[",
+    ]
+    for src, dst in sorted(casts):
+        lines.append(f'    ("{src}", "{dst}"),')
+    lines.append("];")
+    lines.append("")
+    lines.append("/// PostgreSQL base type categories (`typcategory`) and preference (`typispreferred`).")
+    lines.append("pub const PG_TYPE_CATEGORIES: &[(&str, char, bool)] = &[")
+    for ty, (cat, pref) in sorted(type_info.items()):
+        pref_rs = "true" if pref else "false"
+        lines.append(f"    (\"{ty}\", '{cat}', {pref_rs}),")
+    lines.append("];")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate sqlm-pg stubs from a Postgres catalog.")
+    grp = parser.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--database-url", help="Postgres connection URL (e.g. postgres://localhost/postgres)")
+    grp.add_argument("--ephemeral", action="store_true", help="Spin up a fresh local initdb/pg_ctl instance")
+    parser.add_argument(
+        "--pkg-dir",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Output package directory (default: packages/sqlm-pg)",
+    )
+    parser.add_argument(
+        "--overrides",
+        type=Path,
+        default=None,
+        help="Path to overrides.sqlm (default: <pkg-dir>/overrides.sqlm)",
+    )
+    parser.add_argument(
+        "--emit-dialect-rs",
+        type=Path,
+        default=None,
+        help="Optional path to emit generated pg_cast/pg_type Rust data file",
+    )
+    parser.add_argument(
+        "--snapshot-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to also copy generated pg.sqlm + unsafe.sqlm as a bundled snapshot",
+    )
+    args = parser.parse_args()
+
+    overrides_path = args.overrides or (args.pkg_dir / "overrides.sqlm")
+
+    if args.ephemeral:
+        catalog = query_ephemeral()
+    else:
+        psql = find_pg_bin("psql")
+        catalog = query_catalog_psql(psql, [args.database_url])
+
+    pg_sqlm, unsafe_sqlm, major, stats = generate_stubs(catalog, overrides_path)
+
+    src_dir = args.pkg_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (src_dir / "pg.sqlm").write_text(pg_sqlm, encoding="utf-8")
+    (src_dir / "unsafe.sqlm").write_text(unsafe_sqlm, encoding="utf-8")
+
+    manifest = f"""[package]
+name = "pg"
+version = "{major}.0.0"
+edition = "2026"
+license = "MIT"
+dialects = ["postgres"]
+min_versions = {{ postgres = "{major}" }}
+
+[package.exports]
+"." = "src/pg.sqlm"
+"unsafe" = "src/unsafe.sqlm"
+"""
+    (args.pkg_dir / "sqlm.toml").write_text(manifest, encoding="utf-8")
+
+    if args.snapshot_dir is not None:
+        args.snapshot_dir.mkdir(parents=True, exist_ok=True)
+        (args.snapshot_dir / "pg.sqlm").write_text(pg_sqlm, encoding="utf-8")
+        (args.snapshot_dir / "unsafe.sqlm").write_text(unsafe_sqlm, encoding="utf-8")
+
+    if args.emit_dialect_rs is not None:
+        args.emit_dialect_rs.parent.mkdir(parents=True, exist_ok=True)
+        args.emit_dialect_rs.write_text(render_dialect_rs(catalog), encoding="utf-8")
+
+    print(
+        f"Generated pg {major}.0.0 from PostgreSQL {catalog['server_version']}: "
+        f"{stats['safe']} safe, {stats['unsafe']} unsafe, "
+        f"{stats['overridden']} overridden, {stats['dropped']} dropped "
+        f"(out of {stats['total_procs']} pg_proc rows)."
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+[package]
+name = "pg"
+version = "14.0.0"
+edition = "2026"
+license = "MIT"
+dialects = ["postgres"]
+min_versions = { postgres = "14" }
+
+[package.exports]
+"." = "src/pg.sqlm"
+"unsafe" = "src/unsafe.sqlm"

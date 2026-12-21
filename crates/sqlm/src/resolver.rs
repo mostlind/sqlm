@@ -9,6 +9,9 @@ use crate::diagnostic::{Diagnostic, Severity};
 use crate::dialect::{Dialect, ExternDecl};
 use crate::packages::{FetchPolicy, sync_project};
 use crate::parser::parse_sqlm;
+use crate::pg_snapshots::{
+    ParsedPgSnapshot, default_bundled_pg, parse_major_version, select_bundled_pg,
+};
 use crate::schema::{ColumnSchema, Schema, TableSchema};
 
 pub fn is_postgres_srf(name: &str) -> bool {
@@ -149,6 +152,10 @@ pub struct ResolvedProject {
     pub table_bindings: BTreeMap<String, String>,
     /// Resolved physical table name in root `schema.sql` for each bound `(PackageId, declared_table_name)`.
     pub resolved_bindings: HashMap<(PackageId, String), String>,
+    /// Active target Postgres major version (from `[dependencies] pg`, `dialect_version`, or newest bundled snapshot).
+    pub active_pg_major: Option<u32>,
+    /// Bundled Postgres snapshot active for offline `pg` imports (when `dialect = "postgres"`).
+    pub bundled_pg: Option<&'static ParsedPgSnapshot>,
 }
 
 impl ResolvedProject {
@@ -338,6 +345,9 @@ struct Loader<'a> {
     overrides: &'a HashMap<PathBuf, String>,
     root_dialect: String,
     root_dir: Option<PathBuf>,
+    bundled_pg: Option<&'static ParsedPgSnapshot>,
+    bundled_pg_pkg_id: Option<PackageId>,
+    active_pg_major: Option<u32>,
     policy: FetchPolicy,
     git_dep_dirs: HashMap<(PathBuf, String), PathBuf>,
     git_package_roots: HashSet<PathBuf>,
@@ -396,6 +406,9 @@ impl<'a> Loader<'a> {
             overrides,
             root_dialect,
             root_dir,
+            bundled_pg: None,
+            bundled_pg_pkg_id: None,
+            active_pg_major: None,
             policy,
             git_dep_dirs,
             git_package_roots,
@@ -426,7 +439,70 @@ impl<'a> Loader<'a> {
             loader.loading_pkgs.pop();
         }
 
+        if loader.root_dialect == "postgres" {
+            if let Some(DepTarget::Package(pg_id)) = loader.packages[0].deps.get("pg").cloned() {
+                loader.active_pg_major = loader.packages[pg_id.0]
+                    .meta
+                    .as_ref()
+                    .and_then(|m| parse_major_version(&m.version));
+                loader.bundled_pg = Some(default_bundled_pg());
+            } else {
+                match select_bundled_pg(config.and_then(|c| c.dialect_version.as_deref())) {
+                    Ok(snap) => {
+                        loader.bundled_pg = Some(snap);
+                        loader.active_pg_major = Some(snap.major);
+                    }
+                    Err(msg) => {
+                        let mut d = Diagnostic::error(msg, TextRange::default());
+                        if let Some(ref rd) = loader.root_dir {
+                            d = d.with_path(rd.join("sqlm.toml"));
+                        }
+                        loader.diagnostics.push(d);
+                        let fallback = default_bundled_pg();
+                        loader.bundled_pg = Some(fallback);
+                        loader.active_pg_major = Some(fallback.major);
+                    }
+                }
+            }
+        }
+
         loader
+    }
+
+    fn ensure_bundled_pg_module(&mut self, subpath: &str) -> Option<(PathBuf, PackageId)> {
+        let snap = self.bundled_pg?;
+        let pkg_id = match self.bundled_pg_pkg_id {
+            Some(id) => id,
+            None => {
+                let id = PackageId(self.packages.len());
+                self.packages.push(PackageInfo {
+                    id,
+                    root: None,
+                    name: "pg".to_string(),
+                    is_dependency: true,
+                    meta: None,
+                    deps: BTreeMap::new(),
+                    requires_path: None,
+                    required_tables: BTreeMap::new(),
+                });
+                self.bundled_pg_pkg_id = Some(id);
+                id
+            }
+        };
+
+        let (path, module) = match subpath {
+            "." => (&snap.safe_path, &snap.safe_module),
+            "unsafe" => (&snap.unsafe_path, &snap.unsafe_module),
+            _ => return None,
+        };
+
+        if !self.visited.contains(path) {
+            self.modules.insert(path.clone(), module.clone());
+            self.module_package.insert(path.clone(), pkg_id);
+            self.visited.insert(path.clone());
+            self.load_order.push(path.clone());
+        }
+        Some((path.clone(), pkg_id))
     }
 
     fn load_package_requires(&mut self, pkg_id: PackageId, pkg_root: &Path, rel_path: &Path) {
@@ -883,6 +959,21 @@ impl<'a> Loader<'a> {
                         return None;
                     }
                     None => {
+                        if package == "pg" && self.root_dialect == "postgres" {
+                            if let Some(res) = self.ensure_bundled_pg_module(subpath) {
+                                return Some(res);
+                            }
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "Module not exported: subpath '{subpath}' is not exported by package 'pg' (available: ., unsafe)"
+                                    ),
+                                    range,
+                                )
+                                .with_path(from_module.to_path_buf()),
+                            );
+                            return None;
+                        }
                         self.diagnostics.push(
                             Diagnostic::error(
                                 format!(
@@ -964,6 +1055,9 @@ impl<'a> Loader<'a> {
 
     fn load_module(&mut self, path: &Path, pkg_id: PackageId) {
         let canonical = canonical_or_normalized(path);
+        if self.visited.contains(&canonical) {
+            return;
+        }
         if !self.overrides.contains_key(&canonical) && !canonical.exists() {
             self.diagnostics.push(Diagnostic::error(
                 format!("Module file not found '{}'", path.display()),
@@ -1162,6 +1256,9 @@ pub fn resolve_project_with_options(
     let module_package = loader.module_package;
     let packages = loader.packages;
     let resolved_edges = loader.resolved_edges;
+    let root_dialect = loader.root_dialect;
+    let active_pg_major = loader.active_pg_major;
+    let bundled_pg = loader.bundled_pg;
     let mut diagnostics = loader.diagnostics;
 
     // 1. Build per-module exports tables (fn/expr, extern overload sets, and extern types)
@@ -1536,6 +1633,35 @@ pub fn resolve_project_with_options(
         }
     }
 
+    // 4. Validate dependency `min_versions` against the root project's active dialect major version.
+    if let Some(active_major) = active_pg_major {
+        for pkg in &packages {
+            if !pkg.is_dependency {
+                continue;
+            }
+            let Some(meta) = &pkg.meta else {
+                continue;
+            };
+            if let Some(min_raw) = meta.min_versions.get(&root_dialect) {
+                if let Some(req_major) = parse_major_version(min_raw) {
+                    if active_major < req_major {
+                        let mut d = Diagnostic::error(
+                            format!(
+                                "Database version too old: package '{}' requires {} >= {}, but project targets {} {}",
+                                meta.name, root_dialect, req_major, root_dialect, active_major
+                            ),
+                            TextRange::default(),
+                        );
+                        if let Some(ref p) = config_diag_path {
+                            d = d.with_path(p.clone());
+                        }
+                        diagnostics.push(d);
+                    }
+                }
+            }
+        }
+    }
+
     (
         ResolvedProject {
             schema,
@@ -1551,6 +1677,8 @@ pub fn resolve_project_with_options(
             module_package,
             table_bindings,
             resolved_bindings,
+            active_pg_major,
+            bundled_pg,
         },
         diagnostics,
     )
