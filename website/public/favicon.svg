@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <rect width="128" height="128" fill="#12131A"/>
+  <text x="64" y="69" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="58" letter-spacing="-2.2"><tspan fill="#F2F3F7" font-weight="500">s</tspan><tspan fill="#6366F1" font-weight="800">m</tspan></text>
+  <rect x="0" y="108" width="128" height="20" fill="#6366F1"/>
+</svg>

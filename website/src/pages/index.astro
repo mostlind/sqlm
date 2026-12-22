@@ -1,0 +1,415 @@
+---
+import { Code } from 'astro:components';
+import '../styles/landing.css';
+import wordmarkDark from '../assets/wordmark-dark.svg?raw';
+import wordmarkLight from '../assets/wordmark-light.svg?raw';
+import sqlmGrammar from '../../../editors/vscode/syntaxes/sqlm.tmLanguage.json';
+
+const sqlmLang = {
+  ...sqlmGrammar,
+  name: 'sqlm',
+};
+
+const themes = {
+  light: 'github-light-default',
+  dark: 'github-dark-default',
+};
+
+const filtersCode = `-- Accepts any table with deleted_at,
+-- preserving all of its other columns.
+export fn active(
+  $rows table { deleted_at timestamp?, .. }
+) as (
+  from $rows
+  where deleted_at is null
+);`;
+
+const usersCode = `from './filters.sqlm' import active;
+
+query get_user($id text) as (
+  from active(users)
+  where id = $id
+  select id, email
+);`;
+
+const packageCode = `from 'sqlm-utils' import date_spine, exclude_soft_deleted;
+
+query daily_signups($start date, $end date) as (
+  from date_spine($start, $end) d
+  left join exclude_soft_deleted(users) u
+    on u.created_at::date = d.day
+  group by d.day
+  select d.day, count(u.id) as signups
+  order by d.day
+);`;
+
+const compiledSqlCode = `-- get_user($id text) -> {id text, email text?}
+SELECT id, email
+FROM (
+  SELECT *
+  FROM users
+  WHERE deleted_at IS NULL
+) AS active
+WHERE id = $1::text;`;
+
+const generatedTsCode = `export interface GetUserRow {
+  id: string;
+  email: string | null;
+}
+
+export async function getUser(
+  db: Queryable,
+  args: { id: string },
+): Promise<GetUserRow[]> {
+  const sql = \`SELECT id, email FROM ... WHERE id = $1::text\`;
+  const result = await db.query<GetUserRow>(sql, [args.id]);
+  return result.rows;
+}`;
+
+const generatedPyCode = `@dataclass(frozen=True)
+class GetUserRow:
+    id: str
+    email: str | None
+
+async def get_user(conn: AsyncConnection, id: str) -> list[GetUserRow]:
+    sql = """SELECT id, email FROM ... WHERE id = $1::text"""
+    rows = await conn.fetch(sql, id)
+    return [GetUserRow(id=row["id"], email=row["email"]) for row in rows]`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>sqlm — Typed, modular SQL with packages</title>
+    <meta
+      name="description"
+      content="Split Postgres queries into reusable, schema-checked functions and share them across projects. Compiles to plain SQL, Python, or TypeScript."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  </head>
+  <body>
+    <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a href="/" class="brand-link" aria-label="sqlm home">
+          <span class="wordmark-light brand-wordmark" aria-hidden="true" set:html={wordmarkLight} />
+          <span class="wordmark-dark brand-wordmark" aria-hidden="true" set:html={wordmarkDark} />
+        </a>
+
+        <nav class="primary-nav" aria-label="Primary">
+          <ul>
+            <li><a href="/getting-started/installation/">Docs</a></li>
+            <li><a href="/packages/using-packages/">Packages</a></li>
+            <li><a href="/reference/cli-and-config/">Reference</a></li>
+            <li><a href="https://github.com/mostlind/sqlm">GitHub</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main-content">
+      <!-- Hero -->
+      <section class="hero">
+        <div class="container">
+          <div class="hero-copy">
+            <h1>Typed, modular SQL with packages.</h1>
+            <p class="hero-lead">
+              Split Postgres queries into reusable, schema-checked functions and share them across
+              projects. Compiles to plain SQL, Python, or TypeScript.
+            </p>
+            <div class="hero-actions">
+              <a href="/getting-started/quickstart/" class="btn btn-primary">Get Started</a>
+              <a href="/getting-started/installation/" class="btn btn-secondary">Read the Docs</a>
+            </div>
+            <p class="install-cmd">
+              <code>uv tool install sqlm</code>
+            </p>
+          </div>
+
+          <div class="split-files">
+            <div class="code-frame">
+              <div class="code-frame-header">
+                <span class="code-filename">filters.sqlm</span>
+                <span class="code-tag">defines fn</span>
+              </div>
+              <div class="code-body">
+                <Code code={filtersCode} lang={sqlmLang} themes={themes} />
+              </div>
+            </div>
+
+            <div class="code-frame">
+              <div class="code-frame-header">
+                <span class="code-filename">users.sqlm</span>
+                <span class="code-tag">imports from filters.sqlm</span>
+              </div>
+              <div class="code-body">
+                <Code code={usersCode} lang={sqlmLang} themes={themes} />
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Band 1: Modular by default -->
+      <section class="band band-alt">
+        <div class="container band-grid">
+          <div class="band-copy">
+            <span class="band-eyebrow">Modular by default</span>
+            <h2>Share SQL with packages.</h2>
+            <p>
+              Write row-polymorphic <code>fn</code> helpers and typed <code>expr</code> expressions
+              once, then import them locally or pull versioned packages with <code>sqlm add</code>
+              and SHA-256 lockfiles.
+            </p>
+            <p>
+              Library authors can even declare abstract <code>requires table</code> contracts that
+              consuming apps bind to their own table names in <code>sqlm.toml</code>.
+            </p>
+            <a href="/packages/using-packages/" class="band-link">Explore packages &rarr;</a>
+          </div>
+
+          <div class="band-visual band-stack">
+            <div class="cmd-strip" aria-label="Install sqlm-utils package command">
+              <span class="cmd-prompt" aria-hidden="true">$</span>
+              <code>sqlm add sqlm-utils</code>
+            </div>
+
+            <div class="code-frame">
+              <div class="code-frame-header">
+                <span class="code-filename">reports.sqlm</span>
+                <span class="code-tag">package import</span>
+              </div>
+              <div class="code-body">
+                <Code code={packageCode} lang={sqlmLang} themes={themes} />
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Band 2: Here to help -->
+      <section class="band">
+        <div class="container band-grid band-grid-reverse">
+          <div class="band-copy">
+            <span class="band-eyebrow">Here to help</span>
+            <h2>Type-checked against your real Postgres schema.</h2>
+            <p>
+              Snapshot your database with <code>sqlm schema pull</code>. Every query is checked
+              against your tables, domains, nullability rules, and bundled Postgres 14&ndash;19
+              function catalogs before it ever reaches production.
+            </p>
+            <p>
+              Typos, missing columns, ambiguous overloads, and unsafe side-effecting built-ins are
+              caught immediately in your terminal and editor.
+            </p>
+            <a href="/language/postgres-builtins/" class="band-link">See how type-checking works &rarr;</a>
+          </div>
+
+          <div class="band-visual">
+            <div class="diag-frame" role="region" aria-label="Example sqlm check error output">
+              <div class="diag-header">$ sqlm check</div>
+              <pre class="diag-pre"><span class="diag-err">error:</span> unknown column `emial` on `users`
+  <span class="diag-loc">--&gt; src/users.sqlm:6:14</span>
+   <span class="diag-dim">|</span>
+ <span class="diag-dim">6 |</span>   select id, emial
+   <span class="diag-dim">|</span>              <span class="diag-err">^^^^^</span>
+   <span class="diag-dim">|</span>
+   <span class="diag-hint">= help:</span> did you mean `email`?
+
+<span class="diag-err">error:</span> unknown function `coalesc`
+  <span class="diag-loc">--&gt; src/revenue.sqlm:4:15</span>
+   <span class="diag-hint">= help:</span> did you mean `coalesce`?</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Band 3: Plain SQL & typed code -->
+      <section class="band band-alt">
+        <div class="container band-grid">
+          <div class="band-copy">
+            <span class="band-eyebrow">Plain SQL &amp; typed code</span>
+            <h2>Compiles to plain SQL, Python, or TypeScript.</h2>
+            <p>
+              <code>sqlm build</code> inlines your modules into standard, parameterized Postgres
+              SQL &mdash; no database views or stored functions to migrate, and nothing hiding your
+              query from Postgres's optimizer.
+            </p>
+            <p>
+              When you want typed application code too, <code>sqlm gen</code> emits lightweight
+              Python (<code>asyncpg</code>) or TypeScript (<code>pg</code>) modules straight from
+              your inferred query types.
+            </p>
+            <a href="/tooling/codegen/" class="band-link">Read about code generation &rarr;</a>
+          </div>
+
+          <div class="band-visual">
+            <div class="code-frame" data-output-tabs>
+              <div class="code-frame-header">
+                <div class="code-tabs" role="tablist" aria-label="Compiled output format">
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-sql"
+                    class="code-tab"
+                    aria-selected="true"
+                    aria-controls="panel-sql"
+                    data-target="sql"
+                    data-file="get_user.sql"
+                  >
+                    Postgres SQL
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-ts"
+                    class="code-tab"
+                    aria-selected="false"
+                    aria-controls="panel-ts"
+                    tabindex="-1"
+                    data-target="ts"
+                    data-file="queries.ts"
+                  >
+                    TypeScript
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-py"
+                    class="code-tab"
+                    aria-selected="false"
+                    aria-controls="panel-py"
+                    tabindex="-1"
+                    data-target="py"
+                    data-file="queries.py"
+                  >
+                    Python
+                  </button>
+                </div>
+                <span class="code-tag" data-output-file>get_user.sql</span>
+              </div>
+
+              <div class="code-body code-panel" id="panel-sql" role="tabpanel" aria-labelledby="tab-sql" data-panel="sql">
+                <Code code={compiledSqlCode} lang="sql" themes={themes} />
+              </div>
+              <div class="code-body code-panel" id="panel-ts" role="tabpanel" aria-labelledby="tab-ts" data-panel="ts" hidden>
+                <Code code={generatedTsCode} lang="ts" themes={themes} />
+              </div>
+              <div class="code-body code-panel" id="panel-py" role="tabpanel" aria-labelledby="tab-py" data-panel="py" hidden>
+                <Code code={generatedPyCode} lang="python" themes={themes} />
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Band 4: Ready out of the box -->
+      <section class="band">
+        <div class="container">
+          <div class="toolchain-head">
+            <span class="band-eyebrow">Ready when you are</span>
+            <h2>One CLI, plus native editor tooling.</h2>
+            <p>
+              Install prebuilt binaries from PyPI with <code>uv tool install sqlm</code> or
+              <code>pip install sqlm</code>, and pair them with the VS Code / Open VSX extension.
+            </p>
+          </div>
+
+          <ul class="feature-grid">
+            <li class="feature-item">
+              <h3>Complete project workflow</h3>
+              <p>
+                One <code>sqlm.toml</code> configures everything &mdash; run
+                <code>sqlm schema pull</code>, <code>check</code>, <code>build</code>, and
+                <code>gen</code> with no flags to remember.
+              </p>
+            </li>
+            <li class="feature-item">
+              <h3>Built-in language server</h3>
+              <p>
+                Live diagnostics, inferred row types on hover, column and built-in completions,
+                auto-imports, go-to-definition, and side-by-side compiled SQL preview.
+              </p>
+            </li>
+            <li class="feature-item">
+              <h3>Postgres 14&ndash;19 catalogs</h3>
+              <p>
+                Built-in function signatures, overload resolution, and strict nullability are
+                bundled in the binary, with explicit <code>pg/unsafe</code> opt-in for side effects.
+              </p>
+            </li>
+            <li class="feature-item">
+              <h3>Reproducible git packages</h3>
+              <p>
+                Manage dependencies with <code>sqlm add</code>, <code>sync</code>,
+                <code>update</code>, <code>remove</code>, and <code>tree</code>, pinned to exact
+                commits and content hashes in <code>sqlm.lock</code>.
+              </p>
+            </li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <span>sqlm &mdash; Modular SQL for Postgres. MIT License.</span>
+        <ul class="footer-links">
+          <li><a href="/getting-started/installation/">Installation</a></li>
+          <li><a href="/getting-started/quickstart/">Quickstart</a></li>
+          <li><a href="/packages/using-packages/">Packages</a></li>
+          <li><a href="/reference/cli-and-config/">CLI Reference</a></li>
+          <li><a href="https://github.com/mostlind/sqlm">GitHub</a></li>
+        </ul>
+      </div>
+    </footer>
+
+    <script>
+      const root = document.querySelector('[data-output-tabs]');
+      if (root) {
+        const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+        const panels = Array.from(root.querySelectorAll<HTMLElement>('[role="tabpanel"]'));
+        const fileLabel = root.querySelector<HTMLElement>('[data-output-file]');
+
+        const activate = (tab: HTMLButtonElement, focus = false) => {
+          const target = tab.dataset.target;
+          for (const t of tabs) {
+            const active = t === tab;
+            t.setAttribute('aria-selected', String(active));
+            t.tabIndex = active ? 0 : -1;
+          }
+          for (const p of panels) {
+            p.hidden = p.dataset.panel !== target;
+          }
+          if (fileLabel && tab.dataset.file) {
+            fileLabel.textContent = tab.dataset.file;
+          }
+          if (focus) tab.focus();
+        };
+
+        tabs.forEach((tab, idx) => {
+          tab.addEventListener('click', () => activate(tab));
+          tab.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              activate(tabs[(idx + 1) % tabs.length], true);
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              activate(tabs[(idx - 1 + tabs.length) % tabs.length], true);
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              activate(tabs[0], true);
+            } else if (e.key === 'End') {
+              e.preventDefault();
+              activate(tabs[tabs.length - 1], true);
+            }
+          });
+        });
+      }
+    </script>
+  </body>
+</html>

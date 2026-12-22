@@ -6,6 +6,7 @@
     { "include": "#comments" },
     { "include": "#imports" },
     { "include": "#requires" },
+    { "include": "#externs" },
     { "include": "#definitions" },
     { "include": "#strings" },
     { "include": "#parameters" },
@@ -79,6 +80,35 @@
           "name": "punctuation.separator.comma.sqlm",
           "match": ","
         }
+      ]
+    },
+    "externs": {
+      "begin": "(?i)\\b(?:(export)\\s+)?(extern)\\b",
+      "beginCaptures": {
+        "1": { "name": "keyword.control.export.sqlm" },
+        "2": { "name": "storage.modifier.extern.sqlm" }
+      },
+      "end": "(;)",
+      "endCaptures": {
+        "1": { "name": "punctuation.terminator.statement.sqlm" }
+      },
+      "patterns": [
+        { "include": "#comments" },
+        {
+          "name": "storage.modifier.sqlm",
+          "match": "(?i)\\b(strict|immutable|stable|volatile|returns|setof|variadic)\\b"
+        },
+        {
+          "name": "storage.type.function.sqlm",
+          "match": "(?i)\\b(expr|agg|window|fn)\\b"
+        },
+        { "include": "#parameters" },
+        { "include": "#types" },
+        {
+          "name": "keyword.operator.nullable.sqlm",
+          "match": "[?!]|\\.\\.\\."
+        },
+        { "include": "#function-calls" }
       ]
     },
     "definitions": {
