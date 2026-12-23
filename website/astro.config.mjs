@@ -62,6 +62,7 @@ export default defineConfig({
           items: [
             { label: 'Using Packages', slug: 'packages/using-packages' },
             { label: 'Authoring Packages', slug: 'packages/authoring-packages' },
+            { label: 'Publishing to the Registry', slug: 'packages/publishing-to-the-registry' },
           ],
         },
         {

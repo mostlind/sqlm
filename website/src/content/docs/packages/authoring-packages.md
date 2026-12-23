@@ -105,4 +105,4 @@ If a consumer already has a table with the exact name `stripe.charges` in `.sqlm
 
 ## Versioning & publishing
 
-Tag releases in git (`git tag v0.1.0 && git push --tags`). Consumers pin tags with `sqlm add <url> --tag v0.1.0`, and `sqlm.lock` verifies both commit SHA and source content hash on every `sqlm sync`.
+Tag releases in git (`git tag v0.1.0 && git push --tags`). Consumers can install directly by git URL (`sqlm add <url> --tag v0.1.0`), or by short name (`sqlm add my-package`) once you submit your package to the registry — see [Publishing to the Registry](/packages/publishing-to-the-registry/).
