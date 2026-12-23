@@ -227,8 +227,12 @@ jobs:
   publish-openvsx:
     needs: package-vscode
     runs-on: ubuntu-latest
+    environment:
+      name: publish
+      url: https://open-vsx.org/extension/somethingsomething/sqlm
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/setup-node@v7
         with:
@@ -238,17 +242,11 @@ jobs:
           pattern: vsix-platform-*
           path: dist-vsix
           merge-multiple: true
-      - name: Publish platform VSIXs to Open VSX
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+      - name: Publish platform VSIXs to Open VSX via Trusted Publishing
         run: |
-          if [ -z "$OVSX_PAT" ]; then
-            echo "::notice::Skipping Open VSX publish because secrets.OVSX_PAT is not configured."
-            exit 0
-          fi
           for vsix in dist-vsix/*.vsix; do
             echo "Publishing $vsix to Open VSX..."
-            npx --yes ovsx publish "$vsix" -p "$OVSX_PAT"
+            npx --yes ovsx publish --trusted-publishing "$vsix"
           done
 
   github-release:
