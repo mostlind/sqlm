@@ -197,16 +197,86 @@ fn test_column_param_and_alias_hover() {
     assert!(u_hover.contents.starts_with("u → {"), "{}", u_hover.contents);
     assert!(u_hover.contents.contains("email text!"), "{}", u_hover.contents);
 
-    // 2. Unqualified column, SELECT alias, and $param hover on the journaling app example
-    let journal_report = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples/journaling-app-rolling-average/src/reports.sqlm")
-        .canonicalize()
-        .unwrap();
-    let jsrc = std::fs::read_to_string(&journal_report).unwrap();
+    // 2. Unqualified column, SELECT alias, and $param hover on a self-contained project
+    //    (does not depend on external git packages being pre-populated in the local cache).
+    let tmp = std::env::temp_dir().join(format!(
+        "sqlm_hover_self_contained_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::write(
+        tmp.join("schema.sql"),
+        r#"
+create table users (
+  id text primary key,
+  deleted_at timestamp
+);
+create table entries (
+  id text primary key,
+  created_at timestamp,
+  user_id text,
+  sentiment_score double precision,
+  deleted_at timestamp
+);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("src/filters.sqlm"),
+        r#"
+export fn exclude_soft_deleted($rows table { deleted_at timestamp?, .. }) as (
+  from $rows
+  where deleted_at is null
+);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("src/entries.sqlm"),
+        r#"
+from './filters.sqlm' import exclude_soft_deleted;
+
+export fn entries_by_user($id text) as (
+  from exclude_soft_deleted(users) u
+  join exclude_soft_deleted(entries) e on u.id = e.user_id
+  where u.id = $id
+  select e.*
+);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("src/analytics.sqlm"),
+        r#"
+export expr rolling_avg(
+  $val double precision?,
+  $order_by timestamp?,
+  $interval interval
+) as (
+  AVG($val) OVER (
+    ORDER BY $order_by
+    RANGE BETWEEN $interval PRECEDING AND CURRENT ROW
+  )
+);
+"#,
+    )
+    .unwrap();
+    let jsrc = r#"
+from './entries.sqlm' import entries_by_user;
+from './analytics.sqlm' import rolling_avg;
+
+query rolling_average_sentiment($user_id text) as (
+  from entries_by_user($user_id)
+  select
+    created_at,
+    rolling_avg(sentiment_score, created_at, '7 days') as rolling_7d_avg
+  order by created_at
+);
+"#;
+    let journal_report = tmp.join("src/reports.sqlm");
+    std::fs::write(&journal_report, jsrc).unwrap();
+    let journal_report = journal_report.canonicalize().unwrap();
     let janalysis = Analysis::for_file(&journal_report, None, &HashMap::new());
 
     let created_off = jsrc.find("created_at,").unwrap() as u32;
@@ -241,4 +311,6 @@ fn test_column_param_and_alias_hover() {
         .hover(&journal_report, TextSize::from(param_off))
         .unwrap();
     assert_eq!(param_hover.contents, "param $user_id text");
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
