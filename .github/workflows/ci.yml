@@ -53,3 +53,17 @@ jobs:
           npm ci
           npm run compile
           npx vsce package --out /tmp/sqlm-ci.vsix
+
+  website:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - working-directory: website
+        run: |
+          npm ci
+          npm run build
