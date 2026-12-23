@@ -2,7 +2,7 @@
   "name": "sqlm",
   "displayName": "sqlm (Modular SQL)",
   "description": "Syntax highlighting and language server for .sqlm modular SQL files",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "publisher": "somethingsomething",
   "icon": "icon.png",
   "license": "MIT",
