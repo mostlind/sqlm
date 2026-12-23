@@ -9,7 +9,8 @@ use sqlm::{
     add_path_dependency_with_cache, add_registry_dependency_with_cache, default_registry_url,
     detect_defaults, detect_unsafe_imports_in_package, find_config, generate,
     is_registry_package_name, load_config, load_schema, packages_cache_dir, pull_schema,
-    remove_dependency_with_cache, render_sqlm_toml, resolve_database_url,
+    remove_dependency_with_cache, render_example_sqlm, render_sqlm_toml,
+    render_starter_schema_sql, resolve_database_url,
     resolve_latest_semver_tag, resolve_latest_tag_for_dependency, resolve_project_with_options,
     sync_project, update_dependency_with_cache,
 };
@@ -92,7 +93,7 @@ fn format_cmd_help(cmd: &str, sub: Option<&str>, s: Style) -> Option<String> {
                 ("-s, --schema <path>", "Path to schema.sql (default: .sqlm/schema.sql)"),
                 ("--database-url-env <VAR>", "Env var holding Postgres URL (default: DATABASE_URL)"),
                 ("-u, --database-url <url>", "Explicit Postgres URL when used with --pull"),
-                ("--sources <dir>", "Directory containing .sqlm files (default: sql)"),
+                ("--sources <dir>", "Directory containing .sqlm files (default: .)"),
                 ("-l, --lang <lang>", "Codegen target: python, typescript, or none"),
                 ("-d, --driver <driver>", "Codegen driver: asyncpg or pg"),
                 ("-o, --out <file>", "Output path for generated bindings"),
@@ -333,16 +334,43 @@ fn load_optional_config(explicit: Option<&PathBuf>) -> Result<Option<ProjectConf
     }
 }
 
+fn is_ignored_source_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".sqlm"
+            | "target"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | ".uv-cache"
+            | "__pycache__"
+    )
+}
+
+fn collect_sqlm_files_in_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for p in children {
+            if p.is_dir() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if is_ignored_source_dir(name) {
+                    continue;
+                }
+                collect_sqlm_files_in_dir(&p, out);
+            } else if p.extension().is_some_and(|e| e == "sqlm") {
+                out.push(p);
+            }
+        }
+    }
+}
+
 fn collect_sqlm_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in inputs {
         if p.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(p) {
-                let mut children: Vec<PathBuf> =
-                    entries.flatten().map(|e| e.path()).collect();
-                children.sort();
-                out.extend(collect_sqlm_files(&children));
-            }
+            collect_sqlm_files_in_dir(p, &mut out);
         } else if p.extension().is_some_and(|e| e == "sqlm") {
             out.push(p.clone());
         }
@@ -1638,6 +1666,12 @@ fn run_init(args: &[String]) -> ExitCode {
         (defaults, false)
     };
 
+    let rel_display = |p: &Path| -> String {
+        let stripped = p.strip_prefix(&cwd).unwrap_or(p);
+        let raw = stripped.to_string_lossy().replace('\\', "/");
+        raw.strip_prefix("./").unwrap_or(&raw).to_string()
+    };
+
     let toml_content = render_sqlm_toml(&opts);
     if let Err(e) = std::fs::write(&config_path, &toml_content) {
         eprint_err(&format!("failed to write {}: {e}", config_path.display()));
@@ -1645,36 +1679,95 @@ fn run_init(args: &[String]) -> ExitCode {
     }
     let s = Style::stdout();
     println!(
-        "{} wrote {}",
+        "{} wrote {} {}",
         s.bold_green("✓"),
-        s.cyan(&config_path.display().to_string())
+        s.cyan(&rel_display(&config_path)),
+        s.dim("(project configuration)")
     );
 
+    let schema_out = if opts.schema.is_absolute() {
+        opts.schema.clone()
+    } else {
+        cwd.join(&opts.schema)
+    };
+
     let do_pull = should_pull_flag || prompt_pull;
-    if do_pull {
+    let pull_exit = if do_pull {
         let env_var = opts.database_url_env.as_deref().unwrap_or("DATABASE_URL");
         match resolve_database_url(explicit_url.as_deref(), env_var, &[cwd.as_path()]) {
             Ok((url, source_label)) => {
-                let out_path = if opts.schema.is_absolute() {
-                    opts.schema.clone()
-                } else {
-                    cwd.join(&opts.schema)
-                };
-                return execute_schema_pull(&url, &source_label, Vec::new(), &out_path);
+                Some(execute_schema_pull(&url, &source_label, Vec::new(), &schema_out))
             }
             Err(msg) => {
                 eprint_err(&msg);
                 return ExitCode::FAILURE;
             }
         }
-    } else if let Some(env_var) = &opts.database_url_env {
+    } else {
+        // Always scaffold `.sqlm/schema.sql` with starter DDL comments when it does not exist yet
+        // so users can define tables by hand even if they decline pulling from Postgres.
+        if !schema_out.exists() {
+            if let Err(msg) = write_file_creating_parents(&schema_out, render_starter_schema_sql()) {
+                eprint_err(&msg);
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "{} wrote {} {}",
+                s.bold_green("✓"),
+                s.cyan(&rel_display(&schema_out)),
+                s.dim("(Postgres schema for type-checking)")
+            );
+        }
+        None
+    };
+
+    // Ensure a starter example `.sqlm` file exists in the primary source directory
+    // when no `.sqlm` files are present yet.
+    if let Some(first_src) = opts.sources.first() {
+        let src_dir = if first_src == "." {
+            cwd.clone()
+        } else {
+            cwd.join(first_src)
+        };
+        let has_existing_sqlm =
+            src_dir.is_dir() && !collect_sqlm_files(&[src_dir.clone()]).is_empty();
+        if !has_existing_sqlm {
+            let example_path = src_dir.join("example.sqlm");
+            if !example_path.exists() {
+                if let Err(msg) = write_file_creating_parents(&example_path, render_example_sqlm()) {
+                    eprint_err(&msg);
+                    return ExitCode::FAILURE;
+                }
+                println!(
+                    "{} wrote {} {}",
+                    s.bold_green("✓"),
+                    s.cyan(&rel_display(&example_path)),
+                    s.dim("(example query to get started)")
+                );
+            }
+        }
+    }
+
+    if let Some(code) = pull_exit {
+        return code;
+    }
+
+    if let Some(env_var) = &opts.database_url_env {
         println!(
-            "\n{}\n  1. Set {}=postgres://... in your shell or .env {}\n  2. Run {} to generate {}",
+            "\n{}\n  1. Set {}=postgres://... in your shell or .env {}\n  2. Run {} to populate {} (or edit it by hand)\n  3. Run {} to type-check your queries",
             s.bold_yellow("Next steps:"),
             s.bold(env_var),
             s.dim("(add .env to .gitignore)"),
             s.bold_cyan("sqlm schema pull"),
-            s.cyan(&opts.schema.display().to_string())
+            s.cyan(&rel_display(&schema_out)),
+            s.bold_cyan("sqlm check")
+        );
+    } else {
+        println!(
+            "\n{}\n  1. Add your CREATE TABLE definitions to {}\n  2. Run {} to type-check your queries",
+            s.bold_yellow("Next steps:"),
+            s.cyan(&rel_display(&schema_out)),
+            s.bold_cyan("sqlm check")
         );
     }
 

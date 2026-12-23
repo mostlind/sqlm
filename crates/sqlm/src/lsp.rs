@@ -315,10 +315,13 @@ impl LanguageServer for Backend {
                             .collect(),
                     )
                 };
-                CompletionItem {
-                    label: e.label,
-                    detail: Some(e.detail),
-                    kind: Some(match e.kind {
+                let insert_text_format = e
+                    .is_snippet
+                    .then_some(InsertTextFormat::SNIPPET);
+                let item_kind = if e.is_snippet {
+                    CompletionItemKind::SNIPPET
+                } else {
+                    match e.kind {
                         CompletionKind::File => CompletionItemKind::FILE,
                         CompletionKind::Folder => CompletionItemKind::FOLDER,
                         CompletionKind::Module => CompletionItemKind::MODULE,
@@ -327,7 +330,14 @@ impl LanguageServer for Backend {
                         CompletionKind::Table => CompletionItemKind::STRUCT,
                         CompletionKind::Param => CompletionItemKind::VARIABLE,
                         CompletionKind::Keyword => CompletionItemKind::KEYWORD,
-                    }),
+                    }
+                };
+                CompletionItem {
+                    label: e.label,
+                    detail: Some(e.detail),
+                    kind: Some(item_kind),
+                    insert_text: e.insert_text,
+                    insert_text_format,
                     text_edit,
                     additional_text_edits,
                     ..CompletionItem::default()

@@ -97,8 +97,20 @@ fn test_completion_qualified_columns_params_and_tables() {
             "missing top-level keyword '{kw}' in {top_items:?}"
         );
     }
+    let query_item = top_items.iter().find(|i| i.label == "query").unwrap();
+    assert!(query_item.is_snippet);
+    assert_eq!(
+        query_item.insert_text.as_deref(),
+        Some("query $1($2) as (\n\t$0\n);")
+    );
+    let fn_item = top_items.iter().find(|i| i.label == "fn").unwrap();
+    assert!(fn_item.is_snippet);
+    assert_eq!(
+        fn_item.insert_text.as_deref(),
+        Some("fn $1($2) as (\n\t$0\n);")
+    );
 
-    // 6. After `export ` at top level -> suggests `fn` and `expr`
+    // 6. After `export ` at top level -> suggests `fn` and `expr` snippets
     let exp_sql = "export ".to_string();
     let mut exp_overrides = HashMap::new();
     exp_overrides.insert(report.clone(), exp_sql.clone());
@@ -106,7 +118,7 @@ fn test_completion_qualified_columns_params_and_tables() {
     let exp_items = exp_analysis.complete(&report, TextSize::from(exp_sql.len() as u32));
     let exp_labels: Vec<&str> = exp_items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(exp_labels, vec!["fn", "expr"]);
-    assert!(exp_items.iter().all(|i| i.kind == CompletionKind::Keyword));
+    assert!(exp_items.iter().all(|i| i.kind == CompletionKind::Keyword && i.is_snippet));
 
     // 7. After `from '../lib/orders.sqlm' ` -> suggests `import` and `export`
     let from_path_sql = "from '../lib/orders.sqlm' ".to_string();

@@ -37,7 +37,9 @@ pub use dialect::{
     ExternReturn, ExternTableCol, ExternTypeDecl, RecordedExternCall, ResolvedExternCall,
     ReturnNullability, TypeCategory, TypeExpr, TypeParam, TypeParamConstraint, Volatility,
 };
-pub use init::{InitOptions, detect_defaults, render_sqlm_toml};
+pub use init::{
+    InitOptions, detect_defaults, render_example_sqlm, render_sqlm_toml, render_starter_schema_sql,
+};
 pub use packages::{
     AddDepResult, DEFAULT_REGISTRY_URL, FetchPolicy, LOCKFILE_VERSION, LockPackage, Lockfile,
     REGISTRY_ENV_VAR, RegistryPackage, RemoveDepResult, SyncResult, UpdateDepResult,

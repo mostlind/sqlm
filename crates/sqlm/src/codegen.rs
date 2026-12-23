@@ -90,9 +90,11 @@ fn to_pascal_case(name: &str) -> String {
 }
 
 fn to_camel_case(name: &str) -> String {
-    let mut parts = name.split('_').filter(|s| !s.is_empty());
+    let mut parts = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty());
     let Some(first) = parts.next() else {
-        return String::new();
+        return "_col".to_string();
     };
     let mut out = first.to_ascii_lowercase();
     for part in parts {
@@ -101,6 +103,33 @@ fn to_camel_case(name: &str) -> String {
             out.push(c.to_ascii_uppercase());
             out.push_str(chars.as_str());
         }
+    }
+    if out.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn sanitize_python_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        out.insert(0, '_');
+    }
+    const PY_KEYWORDS: &[&str] = &[
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+        "try", "while", "with", "yield",
+    ];
+    if PY_KEYWORDS.contains(&out.as_str()) {
+        out.push('_');
     }
     out
 }
@@ -148,7 +177,8 @@ fn generate_python_asyncpg(
                     overrides,
                     &mut extra_imports,
                 );
-                body.push_str(&format!("    {}: {ty}\n", col.name));
+                let field = sanitize_python_ident(&col.name);
+                body.push_str(&format!("    {field}: {ty}\n"));
             }
             body.push_str("\n\n");
         }
@@ -193,7 +223,8 @@ fn generate_python_asyncpg(
             body.push_str("    return [\n");
             body.push_str(&format!("        {row_class}(\n"));
             for col in columns {
-                body.push_str(&format!("            {}=row[\"{}\"],\n", col.name, col.name));
+                let field = sanitize_python_ident(&col.name);
+                body.push_str(&format!("            {field}=row[\"{}\"],\n", col.name));
             }
             body.push_str("        )\n");
             body.push_str("        for row in rows\n");

@@ -1,0 +1,17 @@
+-- sqlm schema snapshot
+--
+-- sqlm reads Postgres table, column, and domain definitions from this file
+-- to type-check your .sqlm modules.
+--
+-- Populate or refresh this file from a running Postgres database with:
+--
+--   sqlm schema pull
+--
+-- Or define tables by hand using standard Postgres DDL, for example:
+--
+-- create table users (
+--   id text primary key,
+--   email text,
+--   created_at timestamptz not null,
+--   deleted_at timestamptz
+-- );

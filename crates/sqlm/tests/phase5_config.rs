@@ -215,12 +215,43 @@ fn test_init_cli_and_dotenv_database_url_resolution() {
     let cfg = sqlm::load_config(&cfg_path).unwrap();
     assert_eq!(cfg.schema, PathBuf::from(".sqlm/schema.sql"));
     assert_eq!(cfg.database_url_env.as_deref(), Some("DATABASE_URL"));
-    assert_eq!(cfg.sources, vec![PathBuf::from("sql")]);
+    assert_eq!(cfg.sources, vec![PathBuf::from(".")]);
     assert_eq!(cfg.gen_targets.len(), 1);
     assert_eq!(
         cfg.gen_targets[0].target_lang().unwrap(),
         TargetLang::PythonAsyncpg
     );
+
+    // Starter .sqlm/schema.sql and root example.sqlm are scaffolded automatically
+    let starter_schema = std::fs::read_to_string(dir.join(".sqlm/schema.sql")).unwrap();
+    assert!(starter_schema.contains("sqlm schema pull"), "{starter_schema}");
+    assert!(starter_schema.contains("create table"), "{starter_schema}");
+
+    let example_sqlm = std::fs::read_to_string(dir.join("example.sqlm")).unwrap();
+    assert!(example_sqlm.contains("Example sqlm file"), "{example_sqlm}");
+    assert!(example_sqlm.contains("query hello"), "{example_sqlm}");
+
+    // Ignored directories (like node_modules) are skipped when sources = ["."]
+    std::fs::create_dir_all(dir.join("node_modules/bad")).unwrap();
+    std::fs::write(
+        dir.join("node_modules/bad/broken.sqlm"),
+        "query broken() as ( select 1 );\n",
+    )
+    .unwrap();
+
+    // `sqlm check` and `sqlm build` work immediately out of the box after `sqlm init`
+    let check_init = Command::new(bin)
+        .arg("check")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        check_init.status.success(),
+        "sqlm check failed right after init: {}",
+        String::from_utf8_lossy(&check_init.stderr)
+    );
+    let check_out = String::from_utf8_lossy(&check_init.stdout);
+    assert!(check_out.contains("hello($name text) → {greeting text!}"), "{check_out}");
 
     // Re-running without --force fails safely
     let dup = Command::new(bin)

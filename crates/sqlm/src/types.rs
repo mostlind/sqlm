@@ -1070,9 +1070,19 @@ impl<'a> TypeChecker<'a> {
         module_path: &Path,
         parent: &Scope<'_>,
     ) -> Result<RowType, Vec<Diagnostic>> {
+        self.infer_set_op_inner(set_op, module_path, parent, true)
+    }
+
+    fn infer_set_op_inner(
+        &mut self,
+        set_op: &SetOpStmt,
+        module_path: &Path,
+        parent: &Scope<'_>,
+        require_named: bool,
+    ) -> Result<RowType, Vec<Diagnostic>> {
         let left_row = match set_op.left.as_ref() {
-            Stmt::Select(s) => self.infer_select(s, module_path, parent)?,
-            Stmt::SetOp(so) => self.infer_set_op(so, module_path, parent)?,
+            Stmt::Select(s) => self.infer_select_inner(s, module_path, parent, require_named)?,
+            Stmt::SetOp(so) => self.infer_set_op_inner(so, module_path, parent, require_named)?,
             _ => {
                 return Err(vec![Diagnostic::error(
                     "Set operation branch must be a SELECT query",
@@ -1080,9 +1090,10 @@ impl<'a> TypeChecker<'a> {
                 )]);
             }
         };
+        // Right branch of UNION/INTERSECT/EXCEPT inherits output column names from the left branch.
         let right_row = match set_op.right.as_ref() {
-            Stmt::Select(s) => self.infer_select(s, module_path, parent)?,
-            Stmt::SetOp(so) => self.infer_set_op(so, module_path, parent)?,
+            Stmt::Select(s) => self.infer_select_inner(s, module_path, parent, false)?,
+            Stmt::SetOp(so) => self.infer_set_op_inner(so, module_path, parent, false)?,
             _ => {
                 return Err(vec![Diagnostic::error(
                     "Set operation branch must be a SELECT query",
@@ -1122,6 +1133,16 @@ impl<'a> TypeChecker<'a> {
         sel: &SelectStmt,
         module_path: &Path,
         parent: &Scope<'_>,
+    ) -> Result<RowType, Vec<Diagnostic>> {
+        self.infer_select_inner(sel, module_path, parent, true)
+    }
+
+    fn infer_select_inner(
+        &mut self,
+        sel: &SelectStmt,
+        module_path: &Path,
+        parent: &Scope<'_>,
+        require_named: bool,
     ) -> Result<RowType, Vec<Diagnostic>> {
         let with_scope = self.process_with(sel.with.as_ref(), module_path, parent)?;
         let mut block_scope = with_scope.child();
@@ -1244,9 +1265,22 @@ impl<'a> TypeChecker<'a> {
                 SelectItem::Expr { expr, alias, range } => {
                     match self.infer_expr(expr, module_path, &block_scope, has_group_by) {
                         Ok(vt) => {
-                            let cname = alias
-                                .clone()
-                                .unwrap_or_else(|| default_output_name(expr));
+                            let inferred = alias.clone().or_else(|| default_output_name(expr));
+                            let Some(cname) = inferred else {
+                                if require_named {
+                                    errors.push(Diagnostic::error(
+                                        "Unnamed output column; add an explicit alias (e.g. `as <name>`)",
+                                        *range,
+                                    ));
+                                } else {
+                                    out_cols.push(ColumnType {
+                                        name: "?column?".to_string(),
+                                        pg_type: vt.pg_type,
+                                        nullable: vt.nullable,
+                                    });
+                                }
+                                continue;
+                            };
                             if !seen_names.insert(cname.clone()) {
                                 errors.push(Diagnostic::error(
                                     format!("Duplicate output column name '{cname}'"),
@@ -1405,7 +1439,7 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(ref q) = ins.query {
             if let Stmt::Select(sel) = q.as_ref() {
-                if let Err(mut diags) = self.infer_select(sel, module_path, &block_scope) {
+                if let Err(mut diags) = self.infer_select_inner(sel, module_path, &block_scope, false) {
                     errors.append(&mut diags);
                 }
             }
@@ -1468,9 +1502,13 @@ impl<'a> TypeChecker<'a> {
                 SelectItem::Expr { expr, alias, range } => {
                     match self.infer_expr(expr, module_path, scope, false) {
                         Ok(vt) => {
-                            let cname = alias
-                                .clone()
-                                .unwrap_or_else(|| default_output_name(expr));
+                            let Some(cname) = alias.clone().or_else(|| default_output_name(expr)) else {
+                                errors.push(Diagnostic::error(
+                                    "Unnamed output column in RETURNING; add an explicit alias (e.g. `as <name>`)",
+                                    *range,
+                                ));
+                                continue;
+                            };
                             if !seen.insert(cname.clone()) {
                                 errors.push(Diagnostic::error(
                                     format!("Duplicate output column name '{cname}'"),
@@ -1599,10 +1637,10 @@ impl<'a> TypeChecker<'a> {
             Expr::Exists { stmt, .. } => {
                 match stmt.as_ref() {
                     Stmt::Select(sel) => {
-                        self.infer_select(sel, module_path, scope)?;
+                        self.infer_select_inner(sel, module_path, scope, false)?;
                     }
                     Stmt::SetOp(so) => {
-                        self.infer_set_op(so, module_path, scope)?;
+                        self.infer_set_op_inner(so, module_path, scope, false)?;
                     }
                     _ => {}
                 }
@@ -1718,7 +1756,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::Subquery { stmt, range } => match stmt.as_ref() {
                 Stmt::Select(sel) => {
-                    let row = self.infer_select(sel, module_path, scope)?;
+                    let row = self.infer_select_inner(sel, module_path, scope, false)?;
                     if row.columns.len() != 1 {
                         return Err(vec![Diagnostic::error(
                             format!(
@@ -1922,14 +1960,14 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
-fn default_output_name(expr: &Expr) -> String {
+fn default_output_name(expr: &Expr) -> Option<String> {
     match expr {
-        Expr::Column { name, .. } => name.clone(),
-        Expr::Call(c) => c.name.to_ascii_lowercase(),
+        Expr::Column { name, .. } => Some(name.clone()),
+        Expr::Call(c) => Some(c.name.to_ascii_lowercase()),
         Expr::Over { expr, .. } => default_output_name(expr),
-        Expr::Extract { .. } => "extract".to_string(),
+        Expr::Extract { .. } => Some("extract".to_string()),
         Expr::Paren { inner, .. } => default_output_name(inner),
-        _ => "?column?".to_string(),
+        _ => None,
     }
 }
 

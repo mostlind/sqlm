@@ -48,6 +48,8 @@ pub struct CompletionEntry {
     pub label: String,
     pub detail: String,
     pub kind: CompletionKind,
+    pub insert_text: Option<String>,
+    pub is_snippet: bool,
     pub additional_edits: Vec<TextEditInfo>,
 }
 
@@ -57,8 +59,16 @@ impl CompletionEntry {
             label: label.into(),
             detail: detail.into(),
             kind,
+            insert_text: None,
+            is_snippet: false,
             additional_edits: Vec::new(),
         }
+    }
+
+    fn with_snippet(mut self, snippet: impl Into<String>) -> Self {
+        self.insert_text = Some(snippet.into());
+        self.is_snippet = true;
+        self
     }
 
     fn with_edit(mut self, edit: TextEditInfo) -> Self {
@@ -123,7 +133,14 @@ pub fn collect_workspace_sqlm_files(root: &Path) -> Vec<PathBuf> {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if matches!(
                     name,
-                    ".git" | "target" | "node_modules" | ".venv" | ".uv-cache" | "__pycache__"
+                    ".git"
+                        | ".sqlm"
+                        | "target"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | ".uv-cache"
+                        | "__pycache__"
                 ) {
                     continue;
                 }
@@ -2151,26 +2168,35 @@ fn top_level_keyword_completions(prefix: &str) -> Vec<CompletionEntry> {
 
     if prev_word == "export" {
         return vec![
-            CompletionEntry::new("fn", "exported reusable SQL table function", CompletionKind::Keyword),
-            CompletionEntry::new("expr", "exported reusable SQL scalar/window expression", CompletionKind::Keyword),
+            CompletionEntry::new("fn", "exported reusable SQL table function", CompletionKind::Keyword)
+                .with_snippet("fn $1($2) as (\n\t$0\n);"),
+            CompletionEntry::new("expr", "exported reusable SQL scalar/window expression", CompletionKind::Keyword)
+                .with_snippet("expr $1($2) as (\n\t$0\n);"),
         ];
     }
 
-    let keywords = [
-        ("from", "from '<path>' import ... — import functions/expressions from another .sqlm module"),
-        ("export", "export a reusable SQL fn or expr"),
-        ("export fn", "exported reusable SQL table function"),
-        ("export expr", "exported reusable SQL scalar/window expression"),
-        ("fn", "private reusable SQL table function"),
-        ("expr", "private reusable SQL scalar/window expression"),
-        ("query", "read-only entry point for build and codegen"),
-        ("mut", "data-modifying entry point for build and codegen"),
-        ("requires table", "declare a required table contract"),
-    ];
-    keywords
-        .into_iter()
-        .map(|(label, detail)| CompletionEntry::new(label, detail, CompletionKind::Keyword))
-        .collect()
+    vec![
+        CompletionEntry::new(
+            "from",
+            "from '<path>' import ... — import functions/expressions from another .sqlm module",
+            CompletionKind::Keyword,
+        ),
+        CompletionEntry::new("export", "export a reusable SQL fn or expr", CompletionKind::Keyword),
+        CompletionEntry::new("export fn", "exported reusable SQL table function", CompletionKind::Keyword)
+            .with_snippet("export fn $1($2) as (\n\t$0\n);"),
+        CompletionEntry::new("export expr", "exported reusable SQL scalar/window expression", CompletionKind::Keyword)
+            .with_snippet("export expr $1($2) as (\n\t$0\n);"),
+        CompletionEntry::new("fn", "private reusable SQL table function", CompletionKind::Keyword)
+            .with_snippet("fn $1($2) as (\n\t$0\n);"),
+        CompletionEntry::new("expr", "private reusable SQL scalar/window expression", CompletionKind::Keyword)
+            .with_snippet("expr $1($2) as (\n\t$0\n);"),
+        CompletionEntry::new("query", "read-only entry point for build and codegen", CompletionKind::Keyword)
+            .with_snippet("query $1($2) as (\n\t$0\n);"),
+        CompletionEntry::new("mut", "data-modifying entry point for build and codegen", CompletionKind::Keyword)
+            .with_snippet("mut $1($2) as (\n\t$0\n);"),
+        CompletionEntry::new("requires table", "declare a required table contract", CompletionKind::Keyword)
+            .with_snippet("requires table $1 {\n\t$0\n};"),
+    ]
 }
 
 fn sql_body_keyword_completions() -> Vec<CompletionEntry> {

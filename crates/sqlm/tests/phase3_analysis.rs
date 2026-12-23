@@ -314,3 +314,55 @@ query rolling_average_sentiment($user_id text) as (
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_unnamed_columns_rejected_in_compiler_and_lsp() {
+    let tmp = std::env::temp_dir().join(format!("sqlm_unnamed_col_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("schema.sql"),
+        "create table users (id text primary key, name text not null);\n",
+    )
+    .unwrap();
+
+    // Unnamed output column in query fails in LSP diagnostics and compiler
+    let bad = tmp.join("bad.sqlm");
+    std::fs::write(
+        &bad,
+        "query hello($name text) as (\n  select 'hello ' || $name\n);\n",
+    )
+    .unwrap();
+    let bad = bad.canonicalize().unwrap();
+    let bad_analysis = Analysis::for_file(&bad, None, &HashMap::new());
+    let diags = bad_analysis.diagnostics_for(&bad);
+    assert!(
+        diags.iter().any(|d| d.message.contains("Unnamed output column")),
+        "expected unnamed column diagnostic, got: {diags:?}"
+    );
+
+    // Explicit alias + EXISTS (SELECT 1 ...) + scalar subquery (SELECT 1 + 1) all pass cleanly
+    let good = tmp.join("good.sqlm");
+    std::fs::write(
+        &good,
+        r#"
+query hello($name text) as (
+  select
+    'hello ' || $name as greeting,
+    (select 1 + 1) as two
+  from users u
+  where exists (select 1 from users u2 where u2.id = u.id)
+);
+"#,
+    )
+    .unwrap();
+    let good = good.canonicalize().unwrap();
+    let good_analysis = Analysis::for_file(&good, None, &HashMap::new());
+    assert!(
+        good_analysis.diagnostics_for(&good).is_empty(),
+        "unexpected diagnostics: {:?}",
+        good_analysis.diagnostics_for(&good)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
