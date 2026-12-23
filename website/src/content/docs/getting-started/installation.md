@@ -40,6 +40,14 @@ code --install-extension sqlm-darwin-arm64.vsix
 
 If you want the editor to use a specific `sqlm` binary instead of the bundled one, set `sqlm.serverPath` in your editor settings. See [Editor & LSP](/tooling/editor-lsp/) for details.
 
+## AI Coding Agent Skill
+
+`sqlm` ships an agent skill in the repository ([`skills/sqlm/SKILL.md`](https://github.com/mostlind/sqlm/blob/main/skills/sqlm/SKILL.md)) and a compact reference at [`/llms.txt`](/llms.txt) so coding agents (Antigravity, Claude Code, Codex, Cursor) know `.sqlm` syntax, cardinality rules, and codegen conventions on turn one:
+
+```sh
+npx skills add mostlind/sqlm
+```
+
 ## Building from Source
 
 If you prefer building directly from the Rust workspace (requires Rust stable):

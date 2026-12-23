@@ -1,0 +1,79 @@
+# sqlm — Typed, Modular SQL for Postgres
+
+> Compiles modular `.sqlm` files into plain parameterized Postgres SQL (`$1::type`) and typed Python (`asyncpg`) or TypeScript (`pg`) bindings, type-checked offline against `.sqlm/schema.sql` and bundled Postgres 14–19 catalogs.
+
+Docs: https://sqlm.somethingsomething.io
+GitHub: https://github.com/mostlind/sqlm
+Agent Skill: https://github.com/mostlind/sqlm/blob/main/skills/sqlm/SKILL.md
+Install CLI: `uv tool install sqlm` (or `pip install sqlm`)
+
+## Workflow
+
+1. `sqlm init` — creates `sqlm.toml`, `.sqlm/schema.sql`, and starter `example.sqlm`
+2. `sqlm schema pull` — introspects `DATABASE_URL` into `.sqlm/schema.sql` (or edit by hand)
+3. `sqlm check` — offline parse, import, type, nullability, and cardinality check
+4. `sqlm build` — emits plain parameterized Postgres SQL (`--out-dir dist/`)
+5. `sqlm gen` — generates typed Python (`asyncpg`) and/or TypeScript (`pg`) modules
+
+## Syntax Essentials
+
+- Every import and definition MUST end with `;`.
+- All `from '...' import ...;` statements MUST appear before definitions.
+- Parameters are `$name type` (non-null) or `$name type?` (nullable).
+- Output columns in top-level `select` / `returning` MUST have a name (`count(*) as total`).
+- `from`-first queries support implicit `select *` and trailing `select` after `order by` / `limit` / `for update skip locked`.
+- Safe Postgres 14–19 built-ins are global; side-effecting built-ins require `from 'pg/unsafe' import pg_notify;`.
+
+## Definition Kinds
+
+- `export fn name($rows table { deleted_at timestamptz?, .. }, $p type) as (...);` — reusable read-only table function (row-polymorphic via `..`, inlined into callers)
+- `export expr name($x type?) as (...);` — reusable scalar, predicate, or window expression (inlined into callers)
+- `query name($p type) as (...);` — top-level read-only query (`list[Row]` / `Promise<Row[]>`)
+- `query one name($p type) as (...);` — compiler-verified <= 1 row (`Row` if provably 1 row, else `Row | None` / `Promise<Row | null>`)
+- `mut name($p type) as (...);` — top-level `insert` (with `values` / `on conflict`), `update`, `delete`, DML-CTE `select`, or `pg/unsafe` `select`
+- `mut one name($p type) as (...);` — compiler-verified <= 1 row mutation with `returning`
+
+## Codegen Conventions
+
+- **Python (`asyncpg`)**: `@dataclass(frozen=True)` row classes; keyword-only params after `conn` (`conn, *, id: int, search: str | None = None`) with `= None` defaults on all nullable params; `fetch` for many, `fetchrow` for `one`, `execute` for void.
+- **TypeScript (`pg`)**: `export interface` row types with camelCase fields; `(db, { camelCaseArg })` args object; `Promise<Row[]>`, `Promise<Row>`, `Promise<Row | null>`, or `Promise<void>`.
+
+## Complete Example
+
+```sql
+-- helpers.sqlm
+export fn active($rows table { deleted_at timestamptz?, .. }) as (
+  from $rows
+  where deleted_at is null
+);
+
+-- users.sqlm
+from './helpers.sqlm' import active;
+
+query one get_user($id bigint) as (
+  from active(users)
+  where id = $id
+  select id, email
+);
+
+mut one upsert_user($email text, $name text) as (
+  insert into users (email, name)
+  values ($email, $name)
+  on conflict (email) do update
+  set name = excluded.name
+  returning id, email, name
+);
+```
+
+## Documentation Pages
+
+- Installation: https://sqlm.somethingsomething.io/getting-started/installation/
+- Quickstart: https://sqlm.somethingsomething.io/getting-started/quickstart/
+- Modules & Definitions: https://sqlm.somethingsomething.io/language/modules-and-definitions/
+- Types & Tables: https://sqlm.somethingsomething.io/language/types-and-tables/
+- Postgres Built-ins & Externs: https://sqlm.somethingsomething.io/language/postgres-builtins/
+- Code Generation: https://sqlm.somethingsomething.io/tooling/codegen/
+- Editor & LSP: https://sqlm.somethingsomething.io/tooling/editor-lsp/
+- Using Packages: https://sqlm.somethingsomething.io/packages/using-packages/
+- Authoring Packages: https://sqlm.somethingsomething.io/packages/authoring-packages/
+- CLI & sqlm.toml Reference: https://sqlm.somethingsomething.io/reference/cli-and-config/

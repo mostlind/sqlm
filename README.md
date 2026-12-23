@@ -25,6 +25,12 @@ uv tool install sqlm
 
 Editor support (syntax highlighting, live diagnostics, hover types, completions, auto-imports, go-to-definition, and compiled SQL preview) is available for **VS Code**, **Cursor**, **Antigravity IDE**, and **Open VSX** — search for **`sqlm (Modular SQL)`** or install a `.vsix` from [GitHub Releases](https://github.com/mostlind/sqlm/releases).
 
+For AI coding agents (Antigravity, Claude Code, Codex, Cursor), install the bundled skill from [skills/sqlm/SKILL.md](skills/sqlm/SKILL.md) or point agents at [sqlm.somethingsomething.io/llms.txt](https://sqlm.somethingsomething.io/llms.txt):
+
+```sh
+npx skills add mostlind/sqlm
+```
+
 ## Quick example
 
 Define a reusable, row-polymorphic helper in `sql/filters.sqlm`:
