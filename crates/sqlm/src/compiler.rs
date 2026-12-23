@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use rowan::TextRange;
 
 use crate::ast::{
-    CallExpr, Cte, CteBody, DefKind, Definition, DeleteStmt, Expr, InsertStmt, JoinClause,
-    JoinKind, Literal, OrderItem, Param, SelectItem, SelectStmt, SetOpStmt, Stmt, TableAlias,
-    TableFactor, UpdateStmt, WithClause, sql_ident, sql_qualified_ident, table_default_alias,
+    CallExpr, ConflictAction, ConflictTarget, Cte, CteBody, DefKind, Definition, DeleteStmt, Expr,
+    InsertStmt, JoinClause, JoinKind, Literal, OnConflictClause, OrderItem, Param, SelectItem,
+    SelectStmt, SetOpStmt, Stmt, TableAlias, TableFactor, UpdateStmt, WithClause, sql_ident,
+    sql_qualified_ident, table_default_alias,
 };
 use crate::diagnostic::Diagnostic;
 use crate::dialect::{Dialect, Volatility};
@@ -679,6 +680,7 @@ fn substitute_stmt(
                 .collect(),
             limit: s.limit.as_ref().map(|e| substitute_expr(e, map)),
             offset: s.offset.as_ref().map(|e| substitute_expr(e, map)),
+            lock_clause: s.lock_clause.clone(),
             range: s.range,
         }),
         Stmt::SetOp(so) => Stmt::SetOp(SetOpStmt {
@@ -697,6 +699,7 @@ fn substitute_stmt(
                 .collect(),
             limit: so.limit.as_ref().map(|e| substitute_expr(e, map)),
             offset: so.offset.as_ref().map(|e| substitute_expr(e, map)),
+            lock_clause: so.lock_clause.clone(),
             range: so.range,
         }),
         Stmt::Update(u) => Stmt::Update(UpdateStmt {
@@ -759,6 +762,32 @@ fn substitute_stmt(
                 .query
                 .as_deref()
                 .map(|q| Box::new(substitute_stmt(q, map, table_map))),
+            on_conflict: i.on_conflict.as_ref().map(|oc| OnConflictClause {
+                target: oc.target.as_ref().map(|t| match t {
+                    ConflictTarget::Columns {
+                        columns,
+                        where_clause,
+                    } => ConflictTarget::Columns {
+                        columns: columns.clone(),
+                        where_clause: where_clause.as_ref().map(|e| substitute_expr(e, map)),
+                    },
+                    ConflictTarget::Constraint(c) => ConflictTarget::Constraint(c.clone()),
+                }),
+                action: match &oc.action {
+                    ConflictAction::DoNothing => ConflictAction::DoNothing,
+                    ConflictAction::DoUpdate {
+                        assignments,
+                        selection,
+                    } => ConflictAction::DoUpdate {
+                        assignments: assignments
+                            .iter()
+                            .map(|(col, e)| (col.clone(), substitute_expr(e, map)))
+                            .collect(),
+                        selection: selection.as_ref().map(|e| substitute_expr(e, map)),
+                    },
+                },
+                range: oc.range,
+            }),
             returning: i
                 .returning
                 .iter()
@@ -1021,6 +1050,7 @@ impl<'a> Compiler<'a> {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            lock_clause: None,
             range,
         };
         let subq_alias = alias.unwrap_or_else(|| TableAlias {
@@ -1396,6 +1426,42 @@ impl<'a> Compiler<'a> {
                 }
                 if let Some(q) = &mut i.query {
                     self.rewrite_required_tables_stmt(q, module_path, &next_shadowed);
+                }
+                if let Some(oc) = &mut i.on_conflict {
+                    if let Some(ConflictTarget::Columns {
+                        where_clause: Some(w),
+                        ..
+                    }) = &mut oc.target
+                    {
+                        self.rewrite_required_tables_expr(
+                            w,
+                            module_path,
+                            &next_shadowed,
+                            &qual_rewrites,
+                        );
+                    }
+                    if let ConflictAction::DoUpdate {
+                        assignments,
+                        selection,
+                    } = &mut oc.action
+                    {
+                        for (_, rhs) in assignments {
+                            self.rewrite_required_tables_expr(
+                                rhs,
+                                module_path,
+                                &next_shadowed,
+                                &qual_rewrites,
+                            );
+                        }
+                        if let Some(sel) = selection {
+                            self.rewrite_required_tables_expr(
+                                sel,
+                                module_path,
+                                &next_shadowed,
+                                &qual_rewrites,
+                            );
+                        }
+                    }
                 }
                 for item in &mut i.returning {
                     match item {
@@ -2099,6 +2165,27 @@ impl<'a> Compiler<'a> {
                 if let Some(q) = &mut i.query {
                     self.rewrite_stmt(q, module_path, lifted_map, &body_shadowed, false)?;
                 }
+                if let Some(oc) = &mut i.on_conflict {
+                    if let Some(ConflictTarget::Columns {
+                        where_clause: Some(wc),
+                        ..
+                    }) = &mut oc.target
+                    {
+                        self.expand_expr_in_place(wc, module_path)?;
+                    }
+                    if let ConflictAction::DoUpdate {
+                        assignments,
+                        selection,
+                    } = &mut oc.action
+                    {
+                        for (_, e) in assignments {
+                            self.expand_expr_in_place(e, module_path)?;
+                        }
+                        if let Some(sel) = selection {
+                            self.expand_expr_in_place(sel, module_path)?;
+                        }
+                    }
+                }
                 for item in &mut i.returning {
                     if let SelectItem::Expr { expr, .. } = item {
                         self.expand_expr_in_place(expr, module_path)?;
@@ -2537,6 +2624,9 @@ fn format_set_op(so: &SetOpStmt, indent: usize) -> String {
     if let Some(off) = &so.offset {
         out.push_str(&format!("\n{pad}OFFSET {}", format_expr(off)));
     }
+    if let Some(lock) = &so.lock_clause {
+        out.push_str(&format!("\n{pad}{lock}"));
+    }
     out
 }
 
@@ -2652,6 +2742,9 @@ fn format_select(s: &SelectStmt, indent: usize) -> String {
     if let Some(off) = &s.offset {
         out.push_str(&format!("\n{pad}OFFSET {}", format_expr(off)));
     }
+    if let Some(lock) = &s.lock_clause {
+        out.push_str(&format!("\n{pad}{lock}"));
+    }
     out
 }
 
@@ -2732,10 +2825,77 @@ fn format_insert(i: &InsertStmt, indent: usize) -> String {
         out.push_str(&format_with(w, indent));
     }
     let target = format_table_factor(&i.target, indent);
-    out.push_str(&format!("{pad}INSERT INTO {target}"));
+    if i.columns.is_empty() {
+        out.push_str(&format!("{pad}INSERT INTO {target}"));
+    } else {
+        let cols = i
+            .columns
+            .iter()
+            .map(|c| sql_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("{pad}INSERT INTO {target} ({cols})"));
+    }
+    if !i.values.is_empty() {
+        let rows = i
+            .values
+            .iter()
+            .map(|row| {
+                let vals = row
+                    .iter()
+                    .map(format_expr)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({vals})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("\n{pad}VALUES {rows}"));
+    }
     if let Some(q) = &i.query {
         out.push('\n');
         out.push_str(&format_stmt(q, indent));
+    }
+    if let Some(oc) = &i.on_conflict {
+        out.push_str(&format!("\n{pad}ON CONFLICT"));
+        if let Some(target) = &oc.target {
+            match target {
+                ConflictTarget::Columns {
+                    columns,
+                    where_clause,
+                } => {
+                    let cols = columns
+                        .iter()
+                        .map(|c| sql_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!(" ({cols})"));
+                    if let Some(wc) = where_clause {
+                        out.push_str(&format!(" WHERE {}", format_expr(wc)));
+                    }
+                }
+                ConflictTarget::Constraint(name) => {
+                    out.push_str(&format!(" ON CONSTRAINT {}", sql_ident(name)));
+                }
+            }
+        }
+        match &oc.action {
+            ConflictAction::DoNothing => out.push_str(" DO NOTHING"),
+            ConflictAction::DoUpdate {
+                assignments,
+                selection,
+            } => {
+                let sets = assignments
+                    .iter()
+                    .map(|(col, expr)| format!("{} = {}", sql_ident(col), format_expr(expr)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(" DO UPDATE SET {sets}"));
+                if let Some(sel) = selection {
+                    out.push_str(&format!(" WHERE {}", format_expr(sel)));
+                }
+            }
+        }
     }
     if !i.returning.is_empty() {
         let rets = i

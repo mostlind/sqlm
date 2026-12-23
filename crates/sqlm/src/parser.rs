@@ -96,6 +96,32 @@ impl<'a> Parser<'a> {
         self.current().is_none()
     }
 
+    fn at_word(&self, word: &str) -> bool {
+        self.peek_nth_non_trivia(0)
+            .is_some_and(|t| t.text.eq_ignore_ascii_case(word))
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        if self.at_word(word) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn at_lock_clause_start(&self) -> bool {
+        if !self.at_word("for") {
+            return false;
+        }
+        self.peek_nth_non_trivia(1).is_some_and(|t| {
+            t.text.eq_ignore_ascii_case("update")
+                || t.text.eq_ignore_ascii_case("share")
+                || t.text.eq_ignore_ascii_case("no")
+                || t.text.eq_ignore_ascii_case("key")
+        })
+    }
+
     fn current_range(&self) -> TextRange {
         if let Some(tok) = self.peek_nth_non_trivia(0) {
             let start = TextSize::from(tok.offset as u32);
@@ -732,7 +758,9 @@ impl<'a> Parser<'a> {
                 saw_having = true;
                 self.parse_having_clause();
             }
+            let mut saw_select = false;
             if self.at(SyntaxKind::SELECT_KW) {
+                saw_select = true;
                 self.parse_select_clause();
             }
             if !saw_where && self.at(SyntaxKind::WHERE_KW) {
@@ -753,9 +781,19 @@ impl<'a> Parser<'a> {
             if self.at(SyntaxKind::OFFSET_KW) {
                 self.parse_offset_clause();
             }
+            if !saw_select && self.at(SyntaxKind::SELECT_KW) {
+                saw_select = true;
+                self.parse_select_clause();
+            }
+            if self.at_lock_clause_start() {
+                self.parse_lock_clause();
+            }
+            if !saw_select && self.at(SyntaxKind::SELECT_KW) {
+                self.parse_select_clause();
+            }
         } else {
             // Standard SQL order:
-            // SELECT ... [FROM ... [JOINs]] [WHERE] [GROUP BY] [HAVING] [ORDER BY] [LIMIT] [OFFSET]
+            // SELECT ... [FROM ... [JOINs]] [WHERE] [GROUP BY] [HAVING] [ORDER BY] [LIMIT] [OFFSET] [FOR ...]
             self.parse_select_clause();
             if self.at(SyntaxKind::FROM_KW) {
                 self.parse_from_clause();
@@ -778,6 +816,9 @@ impl<'a> Parser<'a> {
             }
             if self.at(SyntaxKind::OFFSET_KW) {
                 self.parse_offset_clause();
+            }
+            if self.at_lock_clause_start() {
+                self.parse_lock_clause();
             }
         }
 
@@ -957,6 +998,9 @@ impl<'a> Parser<'a> {
     }
 
     fn at_alias_ident(&self) -> bool {
+        if self.at_lock_clause_start() {
+            return false;
+        }
         match self.current() {
             Some(SyntaxKind::IDENT | SyntaxKind::QUOTED_IDENT) => true,
             _ => false,
@@ -964,6 +1008,9 @@ impl<'a> Parser<'a> {
     }
 
     fn at_clause_boundary(&self) -> bool {
+        if self.at_lock_clause_start() {
+            return true;
+        }
         matches!(
             self.current(),
             Some(
@@ -1060,6 +1107,32 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
     }
 
+    fn parse_lock_clause(&mut self) {
+        self.skip_trivia();
+        self.builder.start_node(SyntaxKind::LOCK_CLAUSE.into());
+        self.bump(); // for
+        if self.eat_word("no") {
+            let _ = self.eat_word("key");
+            let _ = self.eat(SyntaxKind::UPDATE_KW);
+        } else if self.eat_word("key") {
+            let _ = self.eat_word("share");
+        } else if !self.eat(SyntaxKind::UPDATE_KW) {
+            let _ = self.eat_word("share");
+        }
+        if self.eat_word("of") {
+            let _ = self.eat_ident();
+            while self.eat(SyntaxKind::COMMA) {
+                let _ = self.eat_ident();
+            }
+        }
+        if self.eat_word("nowait") {
+            // FOR ... NOWAIT
+        } else if self.eat_word("skip") {
+            let _ = self.eat_word("locked");
+        }
+        self.builder.finish_node();
+    }
+
     // =========================================================================
     // DML statements (UPDATE / DELETE / INSERT)
     // =========================================================================
@@ -1123,16 +1196,32 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
     }
 
+    fn parse_insert_target_table(&mut self) {
+        self.skip_trivia();
+        self.builder.start_node(SyntaxKind::TABLE_REF.into());
+        self.expect_ident("table name");
+        if self.eat(SyntaxKind::DOT) {
+            self.expect_ident("table name");
+        }
+        if self.at(SyntaxKind::AS_KW) {
+            self.parse_optional_table_alias();
+        }
+        self.builder.finish_node();
+    }
+
     fn parse_insert_stmt_with_checkpoint(&mut self, checkpoint: Checkpoint) {
         self.skip_trivia();
         self.builder
             .start_node_at(checkpoint, SyntaxKind::INSERT_STMT.into());
         self.bump(); // insert
         self.expect(SyntaxKind::INTO_KW, "'into'");
-        self.parse_table_factor();
+        self.parse_insert_target_table();
 
         // Optional column list
-        if self.eat(SyntaxKind::L_PAREN) {
+        if self.at(SyntaxKind::L_PAREN) {
+            self.skip_trivia();
+            self.builder.start_node(SyntaxKind::INSERT_COLUMNS.into());
+            self.bump(); // (
             loop {
                 self.expect_ident("column name");
                 if !self.eat(SyntaxKind::COMMA) {
@@ -1140,12 +1229,16 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(SyntaxKind::R_PAREN, "')'");
+            self.builder.finish_node();
         }
 
         if self.at(SyntaxKind::VALUES_KW) {
             self.bump();
             loop {
-                if self.expect(SyntaxKind::L_PAREN, "'('") {
+                if self.at(SyntaxKind::L_PAREN) {
+                    self.skip_trivia();
+                    self.builder.start_node(SyntaxKind::VALUES_ROW.into());
+                    self.bump(); // (
                     loop {
                         self.parse_expr();
                         if !self.eat(SyntaxKind::COMMA) {
@@ -1153,6 +1246,10 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect(SyntaxKind::R_PAREN, "')'");
+                    self.builder.finish_node();
+                } else {
+                    self.error("Expected '(' for VALUES row");
+                    break;
                 }
                 if !self.eat(SyntaxKind::COMMA) {
                     break;
@@ -1167,8 +1264,84 @@ impl<'a> Parser<'a> {
             self.error("Expected VALUES or SELECT in INSERT statement");
         }
 
+        if self.at(SyntaxKind::ON_KW)
+            && self
+                .peek_nth_non_trivia(1)
+                .is_some_and(|t| t.text.eq_ignore_ascii_case("conflict"))
+        {
+            self.parse_on_conflict_clause();
+        }
+
         if self.at(SyntaxKind::RETURNING_KW) {
             self.parse_returning_clause();
+        }
+
+        self.builder.finish_node();
+    }
+
+    fn parse_on_conflict_clause(&mut self) {
+        self.skip_trivia();
+        self.builder
+            .start_node(SyntaxKind::ON_CONFLICT_CLAUSE.into());
+        self.bump(); // on
+        let _ = self.eat_word("conflict");
+
+        // Optional conflict target: `(col1, col2) [WHERE pred]` or `ON CONSTRAINT name`
+        if self.at(SyntaxKind::L_PAREN) {
+            self.skip_trivia();
+            self.builder.start_node(SyntaxKind::CONFLICT_TARGET.into());
+            self.bump(); // (
+            loop {
+                self.expect_ident("conflict column name");
+                if !self.eat(SyntaxKind::COMMA) {
+                    break;
+                }
+            }
+            self.expect(SyntaxKind::R_PAREN, "')'");
+            if self.at(SyntaxKind::WHERE_KW) {
+                self.parse_where_clause();
+            }
+            self.builder.finish_node();
+        } else if self.at(SyntaxKind::ON_KW) {
+            self.skip_trivia();
+            self.builder.start_node(SyntaxKind::CONFLICT_TARGET.into());
+            self.bump(); // on
+            self.expect(SyntaxKind::CONSTRAINT_KW, "'constraint'");
+            self.expect_ident("constraint name");
+            self.builder.finish_node();
+        }
+
+        if !self.eat_word("do") {
+            self.error("Expected 'do' in ON CONFLICT clause");
+            self.builder.finish_node();
+            return;
+        }
+
+        if self.eat_word("nothing") {
+            // DO NOTHING
+        } else if self.at(SyntaxKind::UPDATE_KW) {
+            self.skip_trivia();
+            self.builder.start_node(SyntaxKind::DO_UPDATE_CLAUSE.into());
+            self.bump(); // update
+            if self.expect(SyntaxKind::SET_KW, "'set'") {
+                loop {
+                    self.skip_trivia();
+                    self.builder.start_node(SyntaxKind::SET_ITEM.into());
+                    self.expect_ident("column name");
+                    self.expect(SyntaxKind::EQ, "'='");
+                    self.parse_expr();
+                    self.builder.finish_node();
+                    if !self.eat(SyntaxKind::COMMA) {
+                        break;
+                    }
+                }
+            }
+            if self.at(SyntaxKind::WHERE_KW) {
+                self.parse_where_clause();
+            }
+            self.builder.finish_node();
+        } else {
+            self.error("Expected 'nothing' or 'update' after 'do' in ON CONFLICT");
         }
 
         self.builder.finish_node();

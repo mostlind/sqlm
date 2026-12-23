@@ -1,0 +1,625 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>sqlm Job Queue</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --brand: #4f46e5;
+        --brand-hover: #4338ca;
+        --bg: #ffffff;
+        --surface: #f7f8fc;
+        --card: #ffffff;
+        --text: #12131a;
+        --muted: #52586c;
+        --border: #e2e5ef;
+        --ok: #059669;
+        --warn: #d97706;
+        --err: #dc2626;
+        --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif;
+        --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+        accent-color: var(--brand);
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --brand: #6366f1;
+          --brand-hover: #818cf8;
+          --bg: #12131a;
+          --surface: #181a24;
+          --card: #1a1d29;
+          --text: #f2f3f7;
+          --muted: #a2a8be;
+          --border: #2a2f42;
+          --ok: #34d399;
+          --warn: #fbbf24;
+          --err: #f87171;
+        }
+      }
+
+      @supports (color: light-dark(white, black)) {
+        :root {
+          --brand: light-dark(#4f46e5, #6366f1);
+          --brand-hover: light-dark(#4338ca, #818cf8);
+          --bg: light-dark(#ffffff, #12131a);
+          --surface: light-dark(#f7f8fc, #181a24);
+          --card: light-dark(#ffffff, #1a1d29);
+          --text: light-dark(#12131a, #f2f3f7);
+          --muted: light-dark(#52586c, #a2a8be);
+          --border: light-dark(#e2e5ef, #2a2f42);
+        }
+      }
+
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--font-sans);
+        line-height: 1.5;
+      }
+
+      .wrap {
+        max-inline-size: 68rem;
+        margin-inline: auto;
+        padding: 1.5rem 1.25rem 3rem;
+      }
+
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding-block-end: 1.25rem;
+        border-block-end: 1px solid var(--border);
+        margin-block-end: 1.5rem;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 1.45rem;
+        letter-spacing: -0.02em;
+      }
+
+      h1 .m {
+        color: var(--brand);
+      }
+
+      .subtitle {
+        color: var(--muted);
+        font-size: 0.9rem;
+        margin: 0.15rem 0 0;
+      }
+
+      .live-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.35rem 0.7rem;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        font-size: 0.8rem;
+        font-family: var(--font-mono);
+      }
+
+      .dot {
+        width: 0.55rem;
+        height: 0.55rem;
+        border-radius: 50%;
+        background: var(--muted);
+      }
+
+      .dot.ok {
+        background: var(--ok);
+      }
+
+      .controls-grid {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 1rem;
+        margin-block-end: 1.25rem;
+      }
+
+      @media (min-width: 50rem) {
+        .controls-grid {
+          grid-template-columns: 1.4fr 1fr;
+        }
+      }
+
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 0.6rem;
+        padding: 1.1rem 1.2rem;
+      }
+
+      .card h2 {
+        margin: 0 0 0.85rem;
+        font-size: 0.95rem;
+        font-weight: 650;
+      }
+
+      .form-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        align-items: end;
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 0.3rem;
+        min-inline-size: 0;
+      }
+
+      .field.grow {
+        flex: 1 1 9rem;
+      }
+
+      label {
+        font-size: 0.78rem;
+        color: var(--muted);
+        font-weight: 500;
+      }
+
+      input[type='text'],
+      input[type='number'],
+      select {
+        padding: 0.45rem 0.6rem;
+        border: 1px solid var(--border);
+        border-radius: 0.4rem;
+        background: var(--surface);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.88rem;
+        min-block-size: 2.15rem;
+        box-sizing: border-box;
+      }
+
+      .presets {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem;
+        margin-block-start: 0.65rem;
+      }
+
+      button {
+        font: inherit;
+        font-size: 0.85rem;
+        font-weight: 600;
+        padding: 0.45rem 0.85rem;
+        min-block-size: 2.15rem;
+        border-radius: 0.4rem;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        cursor: pointer;
+      }
+
+      button:hover {
+        border-color: var(--brand);
+      }
+
+      button.primary {
+        background: var(--brand);
+        border-color: var(--brand);
+        color: #ffffff;
+      }
+
+      button.primary:hover {
+        background: var(--brand-hover);
+      }
+
+      button.small {
+        padding: 0.2rem 0.55rem;
+        min-block-size: 1.75rem;
+        font-size: 0.78rem;
+      }
+
+      :where(button, input, select):focus-visible {
+        outline: 2px solid var(--brand);
+        outline-offset: 2px;
+      }
+
+      .pool-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        margin-block-end: 0.75rem;
+      }
+
+      .pool-stepper {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.5rem;
+      }
+
+      .pool-count {
+        font-family: var(--font-mono);
+        font-weight: 700;
+        font-size: 1.05rem;
+        min-inline-size: 2ch;
+        text-align: center;
+      }
+
+      .worker-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.4rem;
+        margin-block-start: 0.75rem;
+      }
+
+      .worker-chip {
+        font-family: var(--font-mono);
+        font-size: 0.76rem;
+        padding: 0.25rem 0.55rem;
+        border-radius: 0.35rem;
+        border: 1px solid var(--border);
+        background: var(--surface);
+      }
+
+      .worker-chip.running {
+        border-color: var(--brand);
+        color: var(--brand);
+        font-weight: 600;
+      }
+
+      .stats-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        margin-block-end: 1rem;
+      }
+
+      .stats-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+      }
+
+      .stat {
+        padding: 0.35rem 0.7rem;
+        border-radius: 0.4rem;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        font-size: 0.82rem;
+      }
+
+      .stat strong {
+        font-family: var(--font-mono);
+        margin-inline-start: 0.3rem;
+      }
+
+      .table-wrap {
+        overflow-x: auto;
+        border: 1px solid var(--border);
+        border-radius: 0.6rem;
+        background: var(--card);
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.86rem;
+      }
+
+      th,
+      td {
+        text-align: start;
+        padding: 0.6rem 0.8rem;
+        border-block-end: 1px solid var(--border);
+        white-space: nowrap;
+      }
+
+      tbody tr:last-child td {
+        border-block-end: 0;
+      }
+
+      th {
+        background: var(--surface);
+        color: var(--muted);
+        font-size: 0.76rem;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+
+      .mono {
+        font-family: var(--font-mono);
+      }
+
+      .badge {
+        display: inline-block;
+        padding: 0.15rem 0.5rem;
+        border-radius: 999px;
+        font-family: var(--font-mono);
+        font-size: 0.75rem;
+        font-weight: 600;
+      }
+
+      .badge.pending {
+        background: color-mix(in srgb, var(--warn) 16%, transparent);
+        color: var(--warn);
+      }
+
+      .badge.running {
+        background: color-mix(in srgb, var(--brand) 18%, transparent);
+        color: var(--brand);
+      }
+
+      .badge.completed {
+        background: color-mix(in srgb, var(--ok) 16%, transparent);
+        color: var(--ok);
+      }
+
+      .badge.dead {
+        background: color-mix(in srgb, var(--err) 16%, transparent);
+        color: var(--err);
+      }
+
+      .err-cell {
+        max-inline-size: 18rem;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        color: var(--err);
+      }
+
+      .empty {
+        text-align: center;
+        color: var(--muted);
+        padding: 2rem 1rem;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <div>
+          <h1>sql<span class="m">m</span> Job Queue</h1>
+          <p class="subtitle">
+            Postgres <code>FOR UPDATE SKIP LOCKED</code> + <code>pg_notify</code> / <code>LISTEN</code> + SSE
+          </p>
+        </div>
+        <div class="live-pill" aria-live="polite">
+          <span id="connDot" class="dot"></span>
+          <span id="connText">Connecting…</span>
+        </div>
+      </header>
+
+      <main>
+        <div class="controls-grid">
+          <section class="card" aria-labelledby="enqueue-heading">
+            <h2 id="enqueue-heading">Enqueue task</h2>
+            <form id="enqueueForm">
+              <div class="form-row">
+                <div class="field grow">
+                  <label for="labelInput">Label</label>
+                  <input id="labelInput" type="text" placeholder="e.g. send-digest" />
+                </div>
+                <div class="field">
+                  <label for="durationInput">Duration (s)</label>
+                  <input id="durationInput" type="number" min="0.5" max="120" step="0.5" value="3" style="inline-size: 5.5rem" />
+                </div>
+                <div class="field">
+                  <label for="countInput">Count</label>
+                  <input id="countInput" type="number" min="1" max="25" value="1" style="inline-size: 4.5rem" />
+                </div>
+                <div class="field">
+                  <label for="failSelect">Behavior</label>
+                  <select id="failSelect">
+                    <option value="0">Succeed</option>
+                    <option value="1">Fail once, then succeed</option>
+                    <option value="99">Always fail (→ dead)</option>
+                  </select>
+                </div>
+                <button type="submit" class="primary">Enqueue</button>
+              </div>
+              <div class="presets" aria-label="Quick enqueue presets">
+                <button type="button" class="small" data-preset="1,1,0">+ 1s task</button>
+                <button type="button" class="small" data-preset="3,1,0">+ 3s task</button>
+                <button type="button" class="small" data-preset="8,1,0">+ 8s task</button>
+                <button type="button" class="small" data-preset="2,5,0">+ 5 × 2s burst</button>
+                <button type="button" class="small" data-preset="1,1,1">+ Flaky (retry)</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="card" aria-labelledby="pool-heading">
+            <div class="pool-header">
+              <h2 id="pool-heading" style="margin: 0">Worker pool</h2>
+              <div class="pool-stepper">
+                <button type="button" id="poolMinus" class="small" aria-label="Decrease workers">−</button>
+                <span id="poolCount" class="pool-count">2</span>
+                <button type="button" id="poolPlus" class="small" aria-label="Increase workers">+</button>
+              </div>
+            </div>
+            <label for="poolRange" style="display: block; margin-block-end: 0.35rem">
+              Concurrent workers (0 pauses queue)
+            </label>
+            <input id="poolRange" type="range" min="0" max="10" value="2" style="inline-size: 100%" />
+            <div id="workerList" class="worker-list"></div>
+          </section>
+        </div>
+
+        <div class="stats-bar">
+          <div id="statsPills" class="stats-pills"></div>
+          <div style="display: flex; gap: 0.5rem">
+            <button type="button" id="rescueBtn" class="small">Rescue Stale</button>
+            <button type="button" id="purgeBtn" class="small">Purge Completed</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">ID</th>
+                <th scope="col">Task</th>
+                <th scope="col">Duration</th>
+                <th scope="col">Status</th>
+                <th scope="col">Worker</th>
+                <th scope="col">Attempts</th>
+                <th scope="col">Error / Note</th>
+                <th scope="col">Action</th>
+              </tr>
+            </thead>
+            <tbody id="jobsBody">
+              <tr><td colspan="8" class="empty">Loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </main>
+    </div>
+
+    <script>
+      let latestState = null;
+
+      function esc(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      async function postJson(url, body) {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body ?? {}),
+        });
+        if (!res.ok) console.error('Request failed:', url, await res.text());
+      }
+
+      function render(state) {
+        latestState = state;
+        const connDot = document.getElementById('connDot');
+        const connText = document.getElementById('connText');
+        connDot.className = state.listenConnected ? 'dot ok' : 'dot';
+        connText.textContent = state.listenConnected ? 'LISTEN / SSE live' : 'SSE connected';
+
+        document.getElementById('poolCount').textContent = state.poolSize;
+        document.getElementById('poolRange').value = state.poolSize;
+
+        const workerList = document.getElementById('workerList');
+        if (!state.workers.length) {
+          workerList.innerHTML = '<span class="worker-chip">Paused (0 workers)</span>';
+        } else {
+          workerList.innerHTML = state.workers
+            .map((w) => {
+              const suffix = w.jobId ? ` → #${w.jobId.slice(-5)}` : ` (${w.status})`;
+              return `<span class="worker-chip ${w.status === 'running' ? 'running' : ''}">${esc(w.id)}${esc(suffix)}</span>`;
+            })
+            .join('');
+        }
+
+        const s = state.stats[0] ?? {
+          pendingCount: '0',
+          runnableNow: '0',
+          runningCount: '0',
+          completedCount: '0',
+          deadCount: '0',
+        };
+        document.getElementById('statsPills').innerHTML = `
+          <span class="stat">Pending<strong>${esc(s.pendingCount)}</strong></span>
+          <span class="stat">Runnable<strong>${esc(s.runnableNow)}</strong></span>
+          <span class="stat">Running<strong>${esc(s.runningCount)}</strong></span>
+          <span class="stat">Completed<strong>${esc(s.completedCount)}</strong></span>
+          <span class="stat">Dead<strong>${esc(s.deadCount)}</strong></span>
+        `;
+
+        renderJobsTable();
+      }
+
+      function renderJobsTable() {
+        if (!latestState) return;
+        const tbody = document.getElementById('jobsBody');
+        if (!latestState.jobs.length) {
+          tbody.innerHTML = '<tr><td colspan="8" class="empty">No jobs yet — enqueue a task above.</td></tr>';
+          return;
+        }
+        const nowMs = Date.now();
+        tbody.innerHTML = latestState.jobs
+          .map((job) => {
+            const p = job.payload && typeof job.payload === 'object' ? job.payload : {};
+            const label = p.label || job.kind;
+            const dur = p.durationSeconds ?? '?';
+            let note = job.lastError || '';
+            if (job.status === 'running' && job.lockedAt) {
+              const elapsed = Math.max(0, (nowMs - Date.parse(job.lockedAt)) / 1000).toFixed(1);
+              note = `${elapsed}s / ${dur}s`;
+            } else if (job.status === 'pending' && job.runAt) {
+              const waitSec = (Date.parse(job.runAt) - nowMs) / 1000;
+              if (waitSec > 0.3) {
+                note = `retry in ${waitSec.toFixed(1)}s${job.lastError ? ` · ${job.lastError}` : ''}`;
+              }
+            }
+            const action =
+              job.status === 'dead'
+                ? `<button type="button" class="small" data-retry="${esc(job.id)}">Retry</button>`
+                : '';
+            return `
+              <tr>
+                <td class="mono">#${esc(String(job.id).slice(-6))}</td>
+                <td>${esc(label)}</td>
+                <td class="mono">${esc(dur)}s</td>
+                <td><span class="badge ${esc(job.status)}">${esc(job.status)}</span></td>
+                <td class="mono">${esc(job.lockedBy || '—')}</td>
+                <td class="mono">${esc(job.attempts)}/${esc(job.maxAttempts)}</td>
+                <td class="${job.lastError && job.status !== 'running' ? 'err-cell' : 'mono'}">${esc(note)}</td>
+                <td>${action}</td>
+              </tr>
+            `;
+          })
+          .join('');
+      }
+
+      document.getElementById('enqueueForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const label = document.getElementById('labelInput').value;
+        const durationSeconds = Number(document.getElementById('durationInput').value || 3);
+        const count = Number(document.getElementById('countInput').value || 1);
+        const failAttempts = Number(document.getElementById('failSelect').value || 0);
+        await postJson('/api/jobs', { label, durationSeconds, count, failAttempts });
+        document.getElementById('labelInput').value = '';
+      });
+
+      document.querySelectorAll('[data-preset]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const [durationSeconds, count, failAttempts] = btn.dataset.preset.split(',').map(Number);
+          await postJson('/api/jobs', { durationSeconds, count, failAttempts });
+        });
+      });
+
+      const setPool = (size) => postJson('/api/pool', { size: Math.max(0, Math.min(10, size)) });
+      document.getElementById('poolRange').addEventListener('change', (e) => setPool(Number(e.target.value)));
+      document.getElementById('poolMinus').addEventListener('click', () => setPool((latestState?.poolSize ?? 2) - 1));
+      document.getElementById('poolPlus').addEventListener('click', () => setPool((latestState?.poolSize ?? 2) + 1));
+      document.getElementById('purgeBtn').addEventListener('click', () => postJson('/api/purge'));
+      document.getElementById('rescueBtn').addEventListener('click', () => postJson('/api/rescue'));
+
+      document.getElementById('jobsBody').addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-retry]');
+        if (btn) postJson(`/api/jobs/${encodeURIComponent(btn.dataset.retry)}/retry`);
+      });
+
+      // Live SSE stream pushed by Postgres LISTEN/NOTIFY
+      const es = new EventSource('/api/events');
+      es.onmessage = (ev) => render(JSON.parse(ev.data));
+      es.onerror = () => {
+        document.getElementById('connDot').className = 'dot';
+        document.getElementById('connText').textContent = 'Reconnecting…';
+      };
+
+      // Smooth 250ms UI tick for running job elapsed timers and backoff countdowns (no network)
+      setInterval(renderJobsTable, 250);
+    </script>
+  </body>
+</html>

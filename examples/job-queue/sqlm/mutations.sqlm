@@ -1,0 +1,140 @@
+from 'pg/unsafe' import pg_notify;
+from './helpers.sqlm' import retry_at, runnable_jobs, stale_running_jobs;
+
+-- Enqueue a new job (runs immediately when `$run_at` is null).
+mut enqueue_job(
+  $id bigint,
+  $queue text,
+  $kind text,
+  $payload jsonb,
+  $priority integer,
+  $max_attempts integer,
+  $run_at timestamptz?
+) as (
+  insert into jobs (
+    id,
+    queue,
+    kind,
+    payload,
+    status,
+    priority,
+    attempts,
+    max_attempts,
+    run_at,
+    created_at
+  )
+  values (
+    $id,
+    $queue,
+    $kind,
+    $payload,
+    'pending',
+    $priority,
+    0,
+    $max_attempts,
+    coalesce($run_at, now()),
+    now()
+  )
+  returning id, queue, kind, status, priority, run_at
+);
+
+-- Atomically claim up to `$batch_size` ready jobs using FOR UPDATE SKIP LOCKED.
+mut claim_jobs($queue text, $worker_id text, $batch_size integer) as (
+  with next_jobs as materialized (
+    from runnable_jobs($queue)
+    order by priority desc, run_at asc, id asc
+    limit $batch_size
+    for update skip locked
+  )
+  update jobs j
+  set
+    status = 'running',
+    locked_by = $worker_id,
+    locked_at = now(),
+    attempts = j.attempts + 1
+  from next_jobs n
+  where j.id = n.id
+  returning j.id, j.queue, j.kind, j.payload, j.attempts, j.max_attempts
+);
+
+-- Refresh a running job's lock timestamp so long jobs aren't rescued as stale.
+mut heartbeat_job($id bigint, $worker_id text) as (
+  update jobs
+  set locked_at = now()
+  where id = $id
+    and status = 'running'
+    and locked_by = $worker_id
+  returning id, locked_at
+);
+
+-- Mark a claimed job completed.
+mut complete_job($id bigint, $worker_id text) as (
+  update jobs
+  set
+    status = 'completed',
+    locked_by = null,
+    locked_at = null,
+    completed_at = now()
+  where id = $id
+    and status = 'running'
+    and locked_by = $worker_id
+  returning id, status, completed_at
+);
+
+-- Record a job failure: reschedule with exponential backoff or move to 'dead'.
+mut fail_job($id bigint, $worker_id text, $error text, $base_delay interval) as (
+  update jobs
+  set
+    status = case when attempts < max_attempts then 'pending' else 'dead' end,
+    run_at = case when attempts < max_attempts then retry_at(attempts, $base_delay) else run_at end,
+    locked_by = null,
+    locked_at = null,
+    last_error = $error
+  where id = $id
+    and status = 'running'
+    and locked_by = $worker_id
+  returning id, status, attempts, max_attempts, run_at, last_error
+);
+
+-- Release jobs whose workers stopped heartbeating past `$lock_timeout`.
+mut rescue_stale_jobs($lock_timeout interval) as (
+  with stale as materialized (
+    from stale_running_jobs($lock_timeout)
+    for update skip locked
+  )
+  update jobs j
+  set
+    status = case when j.attempts < j.max_attempts then 'pending' else 'dead' end,
+    locked_by = null,
+    locked_at = null,
+    last_error = 'worker lock expired'
+  from stale s
+  where j.id = s.id
+  returning j.id, j.queue, j.status, j.attempts
+);
+
+-- Requeue a dead-letter job for fresh processing.
+mut retry_dead_job($id bigint) as (
+  update jobs
+  set
+    status = 'pending',
+    attempts = 0,
+    run_at = now(),
+    last_error = null
+  where id = $id
+    and status = 'dead'
+  returning id, queue, status, run_at
+);
+
+-- Delete completed jobs older than `$older_than`.
+mut purge_completed_jobs($older_than interval) as (
+  delete from jobs
+  where status = 'completed'
+    and completed_at < now() - $older_than
+  returning id
+);
+
+-- Publish a Postgres NOTIFY event (wakes LISTENing workers and SSE clients).
+mut notify_queue($channel text, $payload text) as (
+  select pg_notify($channel, $payload) as notified
+);

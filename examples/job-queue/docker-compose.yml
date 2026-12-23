@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: job_queue
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d job_queue"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  app:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "3000"
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/job_queue
+    ports:
+      - "${PORT:-3030}:3000"

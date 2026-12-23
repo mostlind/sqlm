@@ -838,3 +838,192 @@ fn test_case_folding() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_mut_unsafe_select_dml_cte_trailing_select_and_on_conflict() {
+    let dir = std::env::temp_dir().join(format!(
+        "sqlm_job_queue_ergonomics_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let schema_file = dir.join("schema.sql");
+    std::fs::write(
+        &schema_file,
+        r#"
+        CREATE TABLE items (
+            id text NOT NULL,
+            name text NOT NULL,
+            views integer NOT NULL
+        );
+        "#,
+    )
+    .unwrap();
+    let schema = load_schema(&schema_file).unwrap();
+
+    let ok_file = dir.join("ok.sqlm");
+    std::fs::write(
+        &ok_file,
+        r#"
+        from 'pg/unsafe' import pg_notify;
+
+        -- #1a: mut wrapping a pg/unsafe SELECT
+        mut notify_item($ch text, $msg text) as (
+            select pg_notify($ch, $msg) as sent
+        );
+
+        -- #1b: mut wrapping a data-modifying CTE + SELECT
+        mut purge_low_views($min integer) as (
+            with removed as (
+                delete from items where views < $min returning id
+            )
+            from removed
+            select count(*) as removed_count
+        );
+
+        -- #3: from-first query with trailing select after order by / limit / for update skip locked
+        query top_items($lim integer) as (
+            from items
+            where views > 0
+            order by views desc
+            limit $lim
+            for update skip locked
+            select id, name, views
+        );
+
+        -- #4a: INSERT ... ON CONFLICT (...) DO UPDATE SET ... WHERE ... RETURNING ...
+        mut upsert_item($id text, $name text, $views integer) as (
+            insert into items (id, name, views)
+            values ($id, $name, $views)
+            on conflict (id) do update
+            set name = excluded.name,
+                views = items.views + excluded.views
+            where excluded.views > 0
+            returning id, name, views
+        );
+
+        -- #4b: INSERT ... ON CONFLICT DO NOTHING RETURNING ...
+        mut insert_item_once($id text, $name text, $views integer) as (
+            insert into items (id, name, views)
+            values ($id, $name, $views)
+            on conflict do nothing
+            returning id
+        );
+        "#,
+    )
+    .unwrap();
+
+    let bad_pure_mut = dir.join("bad_pure_mut.sqlm");
+    std::fs::write(
+        &bad_pure_mut,
+        r#"
+        mut read_only_in_mut() as (
+            from items select id
+        );
+        "#,
+    )
+    .unwrap();
+
+    let bad_excluded = dir.join("bad_excluded.sqlm");
+    std::fs::write(
+        &bad_excluded,
+        r#"
+        mut bad_upsert($id text, $name text, $views integer) as (
+            insert into items (id, name, views)
+            values ($id, $name, $views)
+            on conflict (id) do update
+            set name = excluded.nmae
+            returning id
+        );
+        "#,
+    )
+    .unwrap();
+
+    let proj = resolve_project(&[ok_file.clone()], schema.clone()).unwrap();
+    let mut tc = TypeChecker::new(&proj);
+    let compiler = Compiler::new(&proj);
+
+    // #1a
+    let notify_sig = tc.infer_definition(&ok_file, "notify_item").unwrap();
+    assert_eq!(notify_sig.returns.unwrap().columns.len(), 1);
+    let notify_sql = compiler.compile_definition(&ok_file, "notify_item").unwrap();
+    assert!(
+        notify_sql.sql.contains("pg_notify($1::text, $2::text)"),
+        "{}",
+        notify_sql.sql
+    );
+
+    // #1b
+    let purge_sig = tc.infer_definition(&ok_file, "purge_low_views").unwrap();
+    assert_eq!(purge_sig.returns.unwrap().columns[0].name, "removed_count");
+    let purge_sql = compiler
+        .compile_definition(&ok_file, "purge_low_views")
+        .unwrap();
+    assert!(
+        purge_sql.sql.contains("DELETE FROM items"),
+        "{}",
+        purge_sql.sql
+    );
+
+    // #3 + FOR UPDATE SKIP LOCKED
+    let top_sig = tc.infer_definition(&ok_file, "top_items").unwrap();
+    assert_eq!(top_sig.returns.unwrap().columns.len(), 3);
+    let top_sql = compiler.compile_definition(&ok_file, "top_items").unwrap();
+    assert!(
+        top_sql.sql.contains("SELECT id, name, views\nFROM items")
+            && top_sql.sql.contains("ORDER BY views DESC")
+            && top_sql.sql.contains("LIMIT $1::integer")
+            && top_sql.sql.contains("FOR UPDATE SKIP LOCKED"),
+        "{}",
+        top_sql.sql
+    );
+
+    // #4a
+    let upsert_sig = tc.infer_definition(&ok_file, "upsert_item").unwrap();
+    assert_eq!(upsert_sig.returns.unwrap().columns.len(), 3);
+    let upsert_sql = compiler.compile_definition(&ok_file, "upsert_item").unwrap();
+    assert!(
+        upsert_sql.sql.contains("ON CONFLICT (id) DO UPDATE SET")
+            && upsert_sql.sql.contains("excluded.name")
+            && upsert_sql.sql.contains("WHERE excluded.views > 0")
+            && upsert_sql.sql.contains("RETURNING id, name, views"),
+        "{}",
+        upsert_sql.sql
+    );
+
+    // #4b
+    let once_sig = tc.infer_definition(&ok_file, "insert_item_once").unwrap();
+    assert_eq!(once_sig.returns.unwrap().columns.len(), 1);
+    let once_sql = compiler
+        .compile_definition(&ok_file, "insert_item_once")
+        .unwrap();
+    assert!(
+        once_sql.sql.contains("ON CONFLICT DO NOTHING")
+            && once_sql.sql.contains("RETURNING id"),
+        "{}",
+        once_sql.sql
+    );
+
+    // Pure read-only SELECT inside mut must still be rejected.
+    let bad_mut_proj = resolve_project(&[bad_pure_mut.clone()], schema.clone()).unwrap();
+    let err = TypeChecker::new(&bad_mut_proj)
+        .infer_definition(&bad_pure_mut, "read_only_in_mut")
+        .unwrap_err();
+    assert!(
+        err.iter().any(|d| d.message.contains("pg/unsafe")),
+        "expected mut read-only error, got: {err:?}"
+    );
+
+    // Unknown column on `excluded` in ON CONFLICT DO UPDATE must be rejected.
+    let bad_excl_proj = resolve_project(&[bad_excluded.clone()], schema).unwrap();
+    let err = TypeChecker::new(&bad_excl_proj)
+        .infer_definition(&bad_excluded, "bad_upsert")
+        .unwrap_err();
+    assert!(
+        err.iter().any(|d| d.message.contains("nmae")),
+        "expected error mentioning nmae, got: {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -180,10 +180,16 @@ pub enum SyntaxKind {
     ORDER_ITEM,
     LIMIT_CLAUSE,
     OFFSET_CLAUSE,
+    LOCK_CLAUSE,
     UPDATE_STMT,
     SET_ITEM,
     DELETE_STMT,
     INSERT_STMT,
+    INSERT_COLUMNS,
+    VALUES_ROW,
+    ON_CONFLICT_CLAUSE,
+    CONFLICT_TARGET,
+    DO_UPDATE_CLAUSE,
     RETURNING_CLAUSE,
 
     // Table / source nodes

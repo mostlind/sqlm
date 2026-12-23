@@ -1,0 +1,76 @@
+from './helpers.sqlm' import is_runnable, stale_running_jobs;
+
+-- Fetch a single job by ID.
+query get_job($id bigint) as (
+  from jobs
+  where id = $id
+  select
+    id,
+    queue,
+    kind,
+    payload,
+    status,
+    priority,
+    attempts,
+    max_attempts,
+    run_at,
+    locked_by,
+    locked_at,
+    completed_at,
+    last_error,
+    created_at
+);
+
+-- Queue depth and status breakdown per queue.
+query queue_stats() as (
+  from jobs
+  group by queue
+  select
+    queue,
+    count(*) filter (where status = 'pending') as pending_count,
+    count(*) filter (where is_runnable(status, run_at, attempts, max_attempts)) as runnable_now,
+    count(*) filter (where status = 'running') as running_count,
+    count(*) filter (where status = 'completed') as completed_count,
+    count(*) filter (where status = 'dead') as dead_count,
+    min(run_at) filter (where is_runnable(status, run_at, attempts, max_attempts)) as oldest_runnable_at
+  order by queue
+);
+
+-- Inspect dead-letter jobs (optionally filtered to one queue).
+query list_dead_jobs($queue text?, $limit integer) as (
+  from jobs
+  where status = 'dead'
+    and ($queue is null or queue = $queue)
+  select id, queue, kind, payload, attempts, max_attempts, last_error, created_at
+  order by created_at desc
+  limit $limit
+);
+
+-- Inspect running jobs whose worker lock is older than `$lock_timeout`.
+query list_stale_jobs($lock_timeout interval) as (
+  from stale_running_jobs($lock_timeout)
+  select id, queue, kind, locked_by, locked_at, attempts, max_attempts
+  order by locked_at asc
+);
+
+-- List recent jobs across all statuses for the live dashboard.
+query list_jobs($limit integer) as (
+  from jobs
+  select
+    id,
+    queue,
+    kind,
+    payload,
+    status,
+    priority,
+    attempts,
+    max_attempts,
+    run_at,
+    locked_by,
+    locked_at,
+    completed_at,
+    last_error,
+    created_at
+  order by created_at desc, id desc
+  limit $limit
+);

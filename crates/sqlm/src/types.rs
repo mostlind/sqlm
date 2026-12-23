@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use rowan::TextRange;
 
 use crate::ast::{
-    CallExpr, CteBody, DefKind, Definition, DeleteStmt, Expr, InsertStmt, JoinKind, Literal, Param,
-    SelectItem, SelectStmt, SetOpStmt, Stmt, TableFactor, UpdateStmt, WithClause,
-    table_default_alias,
+    CallExpr, ConflictAction, ConflictTarget, CteBody, DefKind, Definition, DeleteStmt, Expr,
+    InsertStmt, JoinKind, Literal, Param, SelectItem, SelectStmt, SetOpStmt, Stmt, TableFactor,
+    UpdateStmt, WithClause, table_default_alias,
 };
 use crate::diagnostic::Diagnostic;
 use crate::dialect::{
@@ -661,6 +661,31 @@ impl<'a> TypeChecker<'a> {
                 def.range,
             )]
         })?;
+
+        if def.kind == DefKind::Mut && matches!(stmt, Stmt::Select(_) | Stmt::SetOp(_)) {
+            let unsafe_names: HashSet<String> = self
+                .project
+                .modules
+                .get(module_path)
+                .map(|m| {
+                    m.imports
+                        .iter()
+                        .filter(|imp| imp.source == "pg/unsafe")
+                        .flat_map(|imp| imp.items.iter())
+                        .map(|it| it.alias.as_deref().unwrap_or(&it.name).to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !stmt_has_dml_cte(stmt) && !stmt_calls_any_fn(stmt, &unsafe_names) {
+                return Err(vec![Diagnostic::error(
+                    format!(
+                        "mut '{}' must be an INSERT, UPDATE, DELETE, or a SELECT calling a 'pg/unsafe' function or data-modifying CTE",
+                        def.name
+                    ),
+                    def.range,
+                )]);
+            }
+        }
 
         let returns = match stmt {
             Stmt::Select(sel) => Some(self.infer_select(sel, module_path, &scope)?),
@@ -1430,17 +1455,103 @@ impl<'a> TypeChecker<'a> {
         let mut block_scope = with_scope.child();
         let mut errors = Vec::new();
 
+        let mut target_info: Option<(String, RowType)> = None;
         match self.infer_source(&ins.target, module_path, &block_scope) {
             Ok((alias, row)) => {
+                for col in &ins.columns {
+                    if !row.columns.iter().any(|c| c.name == *col) {
+                        errors.push(Diagnostic::error(
+                            format!("Unknown column '{col}' on table '{alias}'"),
+                            ins.range,
+                        ));
+                    }
+                }
                 block_scope.record_alias(&ins.target, &alias);
+                target_info = Some((alias.clone(), row.clone()));
                 block_scope.relations.push((alias, row));
             }
             Err(mut diags) => errors.append(&mut diags),
+        }
+        for row in &ins.values {
+            if !ins.columns.is_empty() && row.len() != ins.columns.len() {
+                errors.push(Diagnostic::error(
+                    format!(
+                        "INSERT has {} target column(s) but VALUES row has {} expression(s)",
+                        ins.columns.len(),
+                        row.len()
+                    ),
+                    ins.range,
+                ));
+            }
+            for expr in row {
+                if let Err(mut diags) = self.infer_expr(expr, module_path, &with_scope, false) {
+                    errors.append(&mut diags);
+                }
+            }
         }
         if let Some(ref q) = ins.query {
             if let Stmt::Select(sel) = q.as_ref() {
                 if let Err(mut diags) = self.infer_select_inner(sel, module_path, &block_scope, false) {
                     errors.append(&mut diags);
+                }
+            }
+        }
+        if let Some(ref oc) = ins.on_conflict {
+            if let Some(ConflictTarget::Columns {
+                columns,
+                where_clause,
+            }) = &oc.target
+            {
+                if let Some((ref alias, ref row)) = target_info {
+                    for col in columns {
+                        if !row.columns.iter().any(|c| c.name == *col) {
+                            errors.push(Diagnostic::error(
+                                format!("Unknown ON CONFLICT column '{col}' on table '{alias}'"),
+                                oc.range,
+                            ));
+                        }
+                    }
+                }
+                if let Some(wc) = where_clause {
+                    if let Err(mut diags) = self.infer_expr(wc, module_path, &block_scope, false) {
+                        errors.append(&mut diags);
+                    }
+                }
+            }
+            if let ConflictAction::DoUpdate {
+                assignments,
+                selection,
+            } = &oc.action
+            {
+                let mut conflict_scope = block_scope.child();
+                if let Some((_, ref row)) = target_info {
+                    conflict_scope
+                        .relations
+                        .push(("excluded".to_string(), row.clone()));
+                }
+                for (col, expr) in assignments {
+                    if let Some((ref alias, ref row)) = target_info {
+                        if !row.columns.iter().any(|c| c.name == *col) {
+                            errors.push(Diagnostic::error(
+                                format!(
+                                    "Unknown column '{col}' in ON CONFLICT DO UPDATE on table '{alias}'"
+                                ),
+                                oc.range,
+                            ));
+                        }
+                    }
+                    if let Err(mut diags) =
+                        self.infer_expr(expr, module_path, &conflict_scope, false)
+                    {
+                        errors.append(&mut diags);
+                    }
+                }
+                if let Some(sel) = selection {
+                    if let Err(mut diags) =
+                        self.infer_expr(sel, module_path, &conflict_scope, false)
+                    {
+                        errors.append(&mut diags);
+                    }
                 }
             }
         }
@@ -1957,6 +2068,110 @@ impl<'a> TypeChecker<'a> {
             &call.name,
             call.range,
         )])
+    }
+}
+
+fn stmt_has_dml_cte(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Select(s) => s.with.as_ref().is_some_and(|w| {
+            w.ctes.iter().any(|c| {
+                matches!(
+                    c.body,
+                    CteBody::Stmt(ref inner)
+                        if matches!(**inner, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
+                )
+            })
+        }),
+        Stmt::SetOp(so) => stmt_has_dml_cte(&so.left) || stmt_has_dml_cte(&so.right),
+        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => true,
+    }
+}
+
+fn expr_calls_any_fn(expr: &Expr, names: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Call(c) => {
+            names.contains(&c.name.to_ascii_lowercase())
+                || c.args.iter().any(|a| expr_calls_any_fn(a, names))
+        }
+        Expr::Paren { inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. } => expr_calls_any_fn(inner, names),
+        Expr::Binary { left, right, .. } => {
+            expr_calls_any_fn(left, names) || expr_calls_any_fn(right, names)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_calls_any_fn(expr, names)
+                || expr_calls_any_fn(low, names)
+                || expr_calls_any_fn(high, names)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_calls_any_fn(expr, names) || list.iter().any(|e| expr_calls_any_fn(e, names))
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_some_and(|e| expr_calls_any_fn(e, names))
+                || whens
+                    .iter()
+                    .any(|(w, t)| expr_calls_any_fn(w, names) || expr_calls_any_fn(t, names))
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_calls_any_fn(e, names))
+        }
+        Expr::Filter {
+            agg, where_expr, ..
+        } => expr_calls_any_fn(agg, names) || expr_calls_any_fn(where_expr, names),
+        Expr::Over {
+            expr,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            expr_calls_any_fn(expr, names)
+                || partition_by.iter().any(|e| expr_calls_any_fn(e, names))
+                || order_by.iter().any(|o| expr_calls_any_fn(&o.expr, names))
+        }
+        Expr::Exists { stmt, .. } | Expr::Subquery { stmt, .. } => stmt_calls_any_fn(stmt, names),
+        _ => false,
+    }
+}
+
+fn stmt_calls_any_fn(stmt: &Stmt, names: &HashSet<String>) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    match stmt {
+        Stmt::Select(s) => {
+            s.with.as_ref().is_some_and(|w| {
+                w.ctes.iter().any(|c| match &c.body {
+                    CteBody::Stmt(inner) => stmt_calls_any_fn(inner, names),
+                    CteBody::Call(call) => {
+                        names.contains(&call.name.to_ascii_lowercase())
+                            || call.args.iter().any(|a| expr_calls_any_fn(a, names))
+                    }
+                })
+            }) || s.projection.iter().any(|item| match item {
+                SelectItem::Expr { expr, .. } => expr_calls_any_fn(expr, names),
+                _ => false,
+            }) || s.from.iter().any(|tf| match tf {
+                TableFactor::FnCall { call, .. } => {
+                    names.contains(&call.name.to_ascii_lowercase())
+                        || call.args.iter().any(|a| expr_calls_any_fn(a, names))
+                }
+                TableFactor::Subquery { stmt, .. } => stmt_calls_any_fn(stmt, names),
+                _ => false,
+            }) || s.selection.as_ref().is_some_and(|e| expr_calls_any_fn(e, names))
+                || s.having.as_ref().is_some_and(|e| expr_calls_any_fn(e, names))
+        }
+        Stmt::SetOp(so) => stmt_calls_any_fn(&so.left, names) || stmt_calls_any_fn(&so.right, names),
+        _ => false,
     }
 }
 

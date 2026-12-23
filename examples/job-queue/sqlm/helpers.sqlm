@@ -1,0 +1,34 @@
+-- Shared job queue rules and reusable selectors.
+-- Keeping these in one module ensures claiming, monitoring, and rescue
+-- always agree on what makes a job runnable or stale.
+
+-- True when a job is ready to be claimed by a worker right now.
+export expr is_runnable(
+  $status text,
+  $run_at timestamptz,
+  $attempts integer,
+  $max_attempts integer
+) as (
+  $status = 'pending'
+  and $run_at <= now()
+  and $attempts < $max_attempts
+);
+
+-- Exponential retry delay capped at 2^10 * $base_delay.
+export expr retry_at($attempts integer, $base_delay interval) as (
+  now() + ($base_delay * power(2, least($attempts, 10)))
+);
+
+-- All jobs in `$queue` eligible to run right now.
+export fn runnable_jobs($queue text) as (
+  from jobs
+  where queue = $queue
+    and is_runnable(status, run_at, attempts, max_attempts)
+);
+
+-- Running jobs whose worker heartbeat has exceeded `$lock_timeout`.
+export fn stale_running_jobs($lock_timeout interval) as (
+  from jobs
+  where status = 'running'
+    and locked_at < now() - $lock_timeout
+);

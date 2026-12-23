@@ -142,6 +142,7 @@ pub struct SetOpStmt {
     pub order_by: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    pub lock_clause: Option<String>,
     pub range: TextRange,
 }
 
@@ -189,6 +190,7 @@ pub struct SelectStmt {
     pub order_by: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    pub lock_clause: Option<String>,
     pub range: TextRange,
 }
 
@@ -285,12 +287,38 @@ pub struct DeleteStmt {
 }
 
 #[derive(Debug, Clone)]
+pub enum ConflictTarget {
+    Columns {
+        columns: Vec<String>,
+        where_clause: Option<Expr>,
+    },
+    Constraint(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum ConflictAction {
+    DoNothing,
+    DoUpdate {
+        assignments: Vec<(String, Expr)>,
+        selection: Option<Expr>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct OnConflictClause {
+    pub target: Option<ConflictTarget>,
+    pub action: ConflictAction,
+    pub range: TextRange,
+}
+
+#[derive(Debug, Clone)]
 pub struct InsertStmt {
     pub with: Option<WithClause>,
     pub target: TableFactor,
     pub columns: Vec<String>,
     pub values: Vec<Vec<Expr>>,
     pub query: Option<Box<Stmt>>,
+    pub on_conflict: Option<OnConflictClause>,
     pub returning: Vec<SelectItem>,
     pub range: TextRange,
 }
@@ -965,12 +993,6 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
                     node.text_range(),
                 ));
             }
-            (DefKind::Mut, Stmt::Select(_) | Stmt::SetOp(_)) => {
-                errors.push(Diagnostic::error(
-                    format!("mut '{}' must be an INSERT, UPDATE, or DELETE statement", name),
-                    node.text_range(),
-                ));
-            }
             (DefKind::Fn, Stmt::Select(sel)) => {
                 if let Some(ref with_c) = sel.with {
                     for cte in &with_c.ctes {
@@ -1176,6 +1198,7 @@ fn lower_set_op(node: &SyntaxNode) -> Option<SetOpStmt> {
     let mut order_by = Vec::new();
     let mut limit = None;
     let mut offset = None;
+    let mut lock_clause = None;
 
     for child in node.children() {
         match child.kind() {
@@ -1199,6 +1222,28 @@ fn lower_set_op(node: &SyntaxNode) -> Option<SetOpStmt> {
             SyntaxKind::OFFSET_CLAUSE => {
                 offset = child.children().find_map(|c| lower_expr(&c));
             }
+            SyntaxKind::LOCK_CLAUSE => {
+                let mut words = Vec::new();
+                let mut after_of = false;
+                for raw in child.text().to_string().split_whitespace() {
+                    let lower = raw.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "for" | "update" | "no" | "key" | "share" | "of" | "nowait" | "skip" | "locked"
+                    ) {
+                        after_of = lower == "of";
+                        words.push(raw.to_ascii_uppercase());
+                    } else if after_of {
+                        words.push(raw.to_string());
+                    } else {
+                        words.push(raw.to_string());
+                    }
+                }
+                let text = words.join(" ");
+                if !text.is_empty() {
+                    lock_clause = Some(text);
+                }
+            }
             _ => {}
         }
     }
@@ -1216,6 +1261,7 @@ fn lower_set_op(node: &SyntaxNode) -> Option<SetOpStmt> {
         order_by,
         limit,
         offset,
+        lock_clause,
         range: node.text_range(),
     })
 }
@@ -1275,6 +1321,7 @@ fn lower_select(node: &SyntaxNode) -> SelectStmt {
     let mut order_by = Vec::new();
     let mut limit = None;
     let mut offset = None;
+    let mut lock_clause = None;
 
     for child in node.children() {
         match child.kind() {
@@ -1335,6 +1382,28 @@ fn lower_select(node: &SyntaxNode) -> SelectStmt {
             SyntaxKind::OFFSET_CLAUSE => {
                 offset = child.children().find_map(|c| lower_expr(&c));
             }
+            SyntaxKind::LOCK_CLAUSE => {
+                let mut words = Vec::new();
+                let mut after_of = false;
+                for raw in child.text().to_string().split_whitespace() {
+                    let lower = raw.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "for" | "update" | "no" | "key" | "share" | "of" | "nowait" | "skip" | "locked"
+                    ) {
+                        after_of = lower == "of";
+                        words.push(raw.to_ascii_uppercase());
+                    } else if after_of {
+                        words.push(raw.to_string());
+                    } else {
+                        words.push(raw.to_string());
+                    }
+                }
+                let text = words.join(" ");
+                if !text.is_empty() {
+                    lock_clause = Some(text);
+                }
+            }
             _ => {}
         }
     }
@@ -1359,6 +1428,7 @@ fn lower_select(node: &SyntaxNode) -> SelectStmt {
         order_by,
         limit,
         offset,
+        lock_clause,
         range: node.text_range(),
     }
 }
@@ -1634,10 +1704,77 @@ fn lower_delete(node: &SyntaxNode) -> Option<DeleteStmt> {
     })
 }
 
+fn lower_on_conflict(node: &SyntaxNode) -> OnConflictClause {
+    let mut target = None;
+    let mut action = ConflictAction::DoNothing;
+
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::CONFLICT_TARGET => {
+                let toks = non_trivia_tokens(&child);
+                if toks.first().is_some_and(|t| t.kind() == SyntaxKind::ON_KW) {
+                    if let Some(name_tok) = toks.iter().skip(2).find(|t| t.kind().is_soft_ident()) {
+                        target = Some(ConflictTarget::Constraint(ident_text(name_tok)));
+                    }
+                } else {
+                    let cols: Vec<String> = toks
+                        .iter()
+                        .filter(|t| t.kind().is_soft_ident())
+                        .map(ident_text)
+                        .collect();
+                    let where_clause = child
+                        .children()
+                        .find(|c| c.kind() == SyntaxKind::WHERE_CLAUSE)
+                        .and_then(|wc| wc.children().find_map(|c| lower_expr(&c)));
+                    target = Some(ConflictTarget::Columns {
+                        columns: cols,
+                        where_clause,
+                    });
+                }
+            }
+            SyntaxKind::DO_UPDATE_CLAUSE => {
+                let mut assignments = Vec::new();
+                let mut selection = None;
+                for sub in child.children() {
+                    match sub.kind() {
+                        SyntaxKind::SET_ITEM => {
+                            let toks = non_trivia_tokens(&sub);
+                            if let Some(col_tok) = toks.first() {
+                                let col = ident_text(col_tok);
+                                if let Some(expr) = sub.children().find_map(|c| lower_expr(&c)) {
+                                    assignments.push((col, expr));
+                                }
+                            }
+                        }
+                        SyntaxKind::WHERE_CLAUSE => {
+                            selection = sub.children().find_map(|c| lower_expr(&c));
+                        }
+                        _ => {}
+                    }
+                }
+                action = ConflictAction::DoUpdate {
+                    assignments,
+                    selection,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    OnConflictClause {
+        target,
+        action,
+        range: node.text_range(),
+    }
+}
+
 fn lower_insert(node: &SyntaxNode) -> Option<InsertStmt> {
     let mut with = None;
     let mut target = None;
+    let mut columns = Vec::new();
+    let mut values = Vec::new();
     let mut query = None;
+    let mut on_conflict = None;
     let mut returning = Vec::new();
 
     for child in node.children() {
@@ -1648,8 +1785,22 @@ fn lower_insert(node: &SyntaxNode) -> Option<InsertStmt> {
                     target = lower_table_factor(&child);
                 }
             }
+            SyntaxKind::INSERT_COLUMNS => {
+                for tok in non_trivia_tokens(&child) {
+                    if tok.kind().is_soft_ident() {
+                        columns.push(ident_text(&tok));
+                    }
+                }
+            }
+            SyntaxKind::VALUES_ROW => {
+                let row: Vec<Expr> = child.children().filter_map(|c| lower_expr(&c)).collect();
+                values.push(row);
+            }
             SyntaxKind::SELECT_STMT | SyntaxKind::SET_OP_STMT => {
                 query = lower_stmt(&child).map(Box::new);
+            }
+            SyntaxKind::ON_CONFLICT_CLAUSE => {
+                on_conflict = Some(lower_on_conflict(&child));
             }
             SyntaxKind::RETURNING_CLAUSE => {
                 for item in child.children() {
@@ -1667,9 +1818,10 @@ fn lower_insert(node: &SyntaxNode) -> Option<InsertStmt> {
     Some(InsertStmt {
         with,
         target: target?,
-        columns: Vec::new(),
-        values: Vec::new(),
+        columns,
+        values,
         query,
+        on_conflict,
         returning,
         range: node.text_range(),
     })
