@@ -17,6 +17,7 @@ export interface ClaimJobsRow {
   maxAttempts: number;
 }
 
+/** Atomically claim up to `$batch_size` ready jobs using FOR UPDATE SKIP LOCKED. */
 export async function claimJobs(db: Queryable, args: { queue: string; workerId: string; batchSize: number }): Promise<ClaimJobsRow[]> {
   const sql = `WITH next_jobs AS MATERIALIZED (
   SELECT *
@@ -51,6 +52,7 @@ export interface CompleteJobRow {
   completedAt: Date | null;
 }
 
+/** Mark a claimed job completed. */
 export async function completeJob(db: Queryable, args: { id: string; workerId: string }): Promise<CompleteJobRow[]> {
   const sql = `UPDATE jobs
 SET status = 'completed', locked_by = NULL, locked_at = NULL, completed_at = now()
@@ -73,6 +75,7 @@ export interface EnqueueJobRow {
   runAt: Date;
 }
 
+/** Enqueue a new job (runs immediately when `$run_at` is null). */
 export async function enqueueJob(db: Queryable, args: { id: string; queue: string; kind: string; payload: unknown; priority: number; maxAttempts: number; runAt: Date | null }): Promise<EnqueueJobRow[]> {
   const sql = `INSERT INTO jobs (id, queue, kind, payload, status, priority, attempts, max_attempts, run_at, created_at)
 VALUES ($1::bigint, $2::text, $3::text, $4::jsonb, 'pending', $5::integer, 0, $6::integer, coalesce($7::timestamptz, now()), now())
@@ -97,6 +100,7 @@ export interface FailJobRow {
   lastError: string | null;
 }
 
+/** Record a job failure: reschedule with exponential backoff or move to 'dead'. */
 export async function failJob(db: Queryable, args: { id: string; workerId: string; error: string; baseDelay: string }): Promise<FailJobRow[]> {
   const sql = `UPDATE jobs
 SET status = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'dead' END, run_at = CASE WHEN attempts < max_attempts THEN (now() + ($4::interval * power(2, least(attempts, 10)))) ELSE run_at END, locked_by = NULL, locked_at = NULL, last_error = $3::text
@@ -130,6 +134,7 @@ export interface GetJobRow {
   createdAt: Date;
 }
 
+/** Fetch a single job by ID. */
 export async function getJob(db: Queryable, args: { id: string }): Promise<GetJobRow[]> {
   const sql = `SELECT id, queue, kind, payload, status, priority, attempts, max_attempts, run_at, locked_by, locked_at, completed_at, last_error, created_at
 FROM jobs
@@ -158,6 +163,7 @@ export interface HeartbeatJobRow {
   lockedAt: Date | null;
 }
 
+/** Refresh a running job's lock timestamp so long jobs aren't rescued as stale. */
 export async function heartbeatJob(db: Queryable, args: { id: string; workerId: string }): Promise<HeartbeatJobRow[]> {
   const sql = `UPDATE jobs
 SET locked_at = now()
@@ -181,6 +187,7 @@ export interface ListDeadJobsRow {
   createdAt: Date;
 }
 
+/** Inspect dead-letter jobs (optionally filtered to one queue). */
 export async function listDeadJobs(db: Queryable, args: { queue: string | null; limit: number }): Promise<ListDeadJobsRow[]> {
   const sql = `SELECT id, queue, kind, payload, attempts, max_attempts, last_error, created_at
 FROM jobs
@@ -217,6 +224,7 @@ export interface ListJobsRow {
   createdAt: Date;
 }
 
+/** List recent jobs across all statuses for the live dashboard. */
 export async function listJobs(db: Queryable, args: { limit: number }): Promise<ListJobsRow[]> {
   const sql = `SELECT id, queue, kind, payload, status, priority, attempts, max_attempts, run_at, locked_by, locked_at, completed_at, last_error, created_at
 FROM jobs
@@ -251,6 +259,7 @@ export interface ListStaleJobsRow {
   maxAttempts: number;
 }
 
+/** Inspect running jobs whose worker lock is older than `$lock_timeout`. */
 export async function listStaleJobs(db: Queryable, args: { lockTimeout: string }): Promise<ListStaleJobsRow[]> {
   const sql = `SELECT id, queue, kind, locked_by, locked_at, attempts, max_attempts
 FROM (
@@ -275,6 +284,7 @@ export interface NotifyQueueRow {
   notified: unknown | null;
 }
 
+/** Publish a Postgres NOTIFY event (wakes LISTENing workers and SSE clients). */
 export async function notifyQueue(db: Queryable, args: { channel: string; payload: string }): Promise<NotifyQueueRow[]> {
   const sql = `SELECT pg_notify($1::text, $2::text) AS notified`;
   const res = await db.query<Record<string, unknown>>(sql, [args.channel, args.payload]);
@@ -287,6 +297,7 @@ export interface PurgeCompletedJobsRow {
   id: string;
 }
 
+/** Delete completed jobs older than `$older_than`. */
 export async function purgeCompletedJobs(db: Queryable, args: { olderThan: string }): Promise<PurgeCompletedJobsRow[]> {
   const sql = `DELETE FROM jobs
 WHERE status = 'completed' AND completed_at < now() - $1::interval
@@ -307,6 +318,7 @@ export interface QueueStatsRow {
   oldestRunnableAt: Date | null;
 }
 
+/** Queue depth and status breakdown per queue. */
 export async function queueStats(db: Queryable): Promise<QueueStatsRow[]> {
   const sql = `SELECT queue, count(*) FILTER (WHERE status = 'pending') AS pending_count, count(*) FILTER (WHERE (status = 'pending' AND run_at <= now() AND attempts < max_attempts)) AS runnable_now, count(*) FILTER (WHERE status = 'running') AS running_count, count(*) FILTER (WHERE status = 'completed') AS completed_count, count(*) FILTER (WHERE status = 'dead') AS dead_count, min(run_at) FILTER (WHERE (status = 'pending' AND run_at <= now() AND attempts < max_attempts)) AS oldest_runnable_at
 FROM jobs
@@ -331,6 +343,7 @@ export interface RescueStaleJobsRow {
   attempts: number;
 }
 
+/** Release jobs whose workers stopped heartbeating past `$lock_timeout`. */
 export async function rescueStaleJobs(db: Queryable, args: { lockTimeout: string }): Promise<RescueStaleJobsRow[]> {
   const sql = `WITH stale AS MATERIALIZED (
   SELECT *
@@ -362,6 +375,7 @@ export interface RetryDeadJobRow {
   runAt: Date;
 }
 
+/** Requeue a dead-letter job for fresh processing. */
 export async function retryDeadJob(db: Queryable, args: { id: string }): Promise<RetryDeadJobRow[]> {
   const sql = `UPDATE jobs
 SET status = 'pending', attempts = 0, run_at = now(), last_error = NULL

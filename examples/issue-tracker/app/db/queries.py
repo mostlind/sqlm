@@ -22,6 +22,7 @@ class AddCommentRow:
 
 
 async def add_comment(conn: AsyncConnection, *, issue_id: int, author: str, body: str) -> AddCommentRow:
+    """Add a comment to an issue."""
     sql = """INSERT INTO comments (issue_id, author, body)
 VALUES ($1::bigint, $2::text, $3::text)
 RETURNING id, issue_id, author, body, created_at"""
@@ -43,6 +44,7 @@ class AddLabelToIssueRow:
 
 
 async def add_label_to_issue(conn: AsyncConnection, *, issue_id: int, label_id: int) -> AddLabelToIssueRow | None:
+    """Attach a label to an issue (idempotent)."""
     sql = """INSERT INTO issue_labels (issue_id, label_id)
 VALUES ($1::bigint, $2::bigint)
 ON CONFLICT DO NOTHING
@@ -72,6 +74,7 @@ class CreateIssueRow:
 
 
 async def create_issue(conn: AsyncConnection, *, project_id: int, title: str, body: str, status: str, priority: str, assignee: str | None = None, due_at: datetime | None = None) -> CreateIssueRow:
+    """Create a new issue with the next sequential per-project issue number."""
     sql = """WITH next_num AS NOT MATERIALIZED (
   SELECT coalesce(max(number), 0) + 1 AS num
   FROM issues
@@ -116,6 +119,7 @@ class GetIssueRow:
 
 
 async def get_issue(conn: AsyncConnection, *, issue_id: int) -> GetIssueRow | None:
+    """Fetch one active issue by ID with its comment count and overdue flag."""
     sql = """SELECT i.id, i.project_id, i.number, i.title, i.body, i.status, i.priority, i.assignee, i.due_at, coalesce(i.status <> 'done' AND i.due_at < now(), FALSE) AS overdue, coalesce(cc.comment_count, 0) AS comment_count, i.created_at, i.updated_at
 FROM (
   SELECT *
@@ -162,6 +166,7 @@ class GetProjectBySlugRow:
 
 
 async def get_project_by_slug(conn: AsyncConnection, *, slug: str) -> GetProjectBySlugRow | None:
+    """Look up a single project by slug."""
     sql = """SELECT id, slug, name, description, created_at
 FROM projects
 WHERE slug = $1::text"""
@@ -183,6 +188,7 @@ class HardDeleteIssueRow:
 
 
 async def hard_delete_issue(conn: AsyncConnection, *, issue_id: int) -> HardDeleteIssueRow | None:
+    """Permanently remove a soft-deleted issue."""
     sql = """DELETE FROM issues
 WHERE id = $1::bigint AND deleted_at IS NOT NULL
 RETURNING id"""
@@ -204,6 +210,7 @@ class ListCommentsRow:
 
 
 async def list_comments(conn: AsyncConnection, *, issue_id: int) -> list[ListCommentsRow]:
+    """List active comments on an issue in chronological order."""
     sql = """SELECT id, issue_id, author, body, created_at
 FROM (
   SELECT *
@@ -238,6 +245,7 @@ class ListDeletedIssuesRow:
 
 
 async def list_deleted_issues(conn: AsyncConnection, *, project_id: int) -> list[ListDeletedIssuesRow]:
+    """List soft-deleted issues in the project's trash (can be restored or permanently deleted)."""
     sql = """SELECT id, project_id, number, title, status, priority, assignee, deleted_at
 FROM issues
 WHERE project_id = $1::bigint AND deleted_at IS NOT NULL
@@ -276,6 +284,7 @@ class ListIssuesRow:
 
 
 async def list_issues(conn: AsyncConnection, *, project_id: int, status: str | None = None, priority: str | None = None, assignee: str | None = None, label: str | None = None, search: str | None = None) -> list[ListIssuesRow]:
+    """List active issues for a project with optional filters, comment counts, and overdue flag."""
     sql = """SELECT i.id, i.project_id, i.number, i.title, i.body, i.status, i.priority, i.assignee, i.due_at, coalesce(i.status <> 'done' AND i.due_at < now(), FALSE) AS overdue, coalesce(cc.comment_count, 0) AS comment_count, i.created_at, i.updated_at
 FROM (
   SELECT *
@@ -328,6 +337,7 @@ class ListLabelsForIssueRow:
 
 
 async def list_labels_for_issue(conn: AsyncConnection, *, issue_id: int) -> list[ListLabelsForIssueRow]:
+    """List labels attached to a single issue."""
     sql = """SELECT l.id, l.name, l.color
 FROM issue_labels AS il
 JOIN labels AS l ON l.id = il.label_id
@@ -353,6 +363,7 @@ class ListProjectIssueLabelsRow:
 
 
 async def list_project_issue_labels(conn: AsyncConnection, *, project_id: int) -> list[ListProjectIssueLabelsRow]:
+    """List labels attached to all active issues in a project (for batch hydration in list views)."""
     sql = """SELECT il.issue_id, l.id AS label_id, l.name, l.color
 FROM (
   SELECT *
@@ -384,6 +395,7 @@ class ListProjectLabelsRow:
 
 
 async def list_project_labels(conn: AsyncConnection, *, project_id: int) -> list[ListProjectLabelsRow]:
+    """List labels for a project along with how many active issues carry each label."""
     sql = """SELECT l.id, l.project_id, l.name, l.color, count(i.id) AS issue_count
 FROM labels AS l
 LEFT JOIN issue_labels AS il ON il.label_id = l.id
@@ -422,6 +434,7 @@ class ListProjectsRow:
 
 
 async def list_projects(conn: AsyncConnection) -> list[ListProjectsRow]:
+    """List all projects with live issue status counts."""
     sql = """SELECT p.id, p.slug, p.name, p.description, p.created_at, count(i.id) FILTER (WHERE i.status = 'open') AS open_count, count(i.id) FILTER (WHERE i.status = 'in_progress') AS in_progress_count, count(i.id) FILTER (WHERE i.status = 'done') AS done_count, count(i.id) FILTER (WHERE coalesce(i.status <> 'done' AND i.due_at < now(), FALSE)) AS overdue_count
 FROM projects AS p
 LEFT JOIN (
@@ -459,6 +472,7 @@ class ProjectSummaryRow:
 
 
 async def project_summary(conn: AsyncConnection, *, project_id: int) -> ProjectSummaryRow:
+    """Aggregate dashboard stats for a project, reusing `project_issues` and `is_overdue`."""
     sql = """SELECT count(*) AS total_count, count(*) FILTER (WHERE i.status = 'open') AS open_count, count(*) FILTER (WHERE i.status = 'in_progress') AS in_progress_count, count(*) FILTER (WHERE i.status = 'done') AS done_count, count(*) FILTER (WHERE coalesce(i.status <> 'done' AND i.due_at < now(), FALSE)) AS overdue_count, count(*) FILTER (WHERE i.assignee IS NULL AND i.status <> 'done') AS unassigned_count
 FROM (
   SELECT *
@@ -484,6 +498,7 @@ class RemoveLabelFromIssueRow:
 
 
 async def remove_label_from_issue(conn: AsyncConnection, *, issue_id: int, label_id: int) -> RemoveLabelFromIssueRow | None:
+    """Remove a label from an issue."""
     sql = """DELETE FROM issue_labels
 WHERE issue_id = $1::bigint AND label_id = $2::bigint
 RETURNING issue_id, label_id"""
@@ -504,6 +519,7 @@ class RestoreIssueRow:
 
 
 async def restore_issue(conn: AsyncConnection, *, issue_id: int) -> RestoreIssueRow | None:
+    """Restore a soft-deleted issue from Trash."""
     sql = """UPDATE issues
 SET deleted_at = NULL, updated_at = now()
 WHERE id = $1::bigint AND deleted_at IS NOT NULL
@@ -524,6 +540,7 @@ class SoftDeleteCommentRow:
 
 
 async def soft_delete_comment(conn: AsyncConnection, *, comment_id: int) -> SoftDeleteCommentRow | None:
+    """Soft-delete a comment."""
     sql = """UPDATE comments
 SET deleted_at = now()
 WHERE id = $1::bigint AND deleted_at IS NULL
@@ -543,6 +560,7 @@ class SoftDeleteIssueRow:
 
 
 async def soft_delete_issue(conn: AsyncConnection, *, issue_id: int) -> SoftDeleteIssueRow | None:
+    """Soft-delete an issue (moves it to Trash)."""
     sql = """UPDATE issues
 SET deleted_at = now(), updated_at = now()
 WHERE id = $1::bigint AND deleted_at IS NULL
@@ -572,6 +590,7 @@ class UpdateIssueRow:
 
 
 async def update_issue(conn: AsyncConnection, *, issue_id: int, title: str, body: str, status: str, priority: str, assignee: str | None = None, due_at: datetime | None = None) -> UpdateIssueRow | None:
+    """Update fields of an active issue."""
     sql = """UPDATE issues
 SET title = $2::text, body = $3::text, status = $4::text, priority = $5::text, assignee = $6::text, due_at = $7::timestamptz, updated_at = now()
 WHERE id = $1::bigint AND deleted_at IS NULL
@@ -603,6 +622,7 @@ class UpsertLabelRow:
 
 
 async def upsert_label(conn: AsyncConnection, *, project_id: int, name: str, color: str) -> UpsertLabelRow:
+    """Create a label or update its color if it already exists in the project."""
     sql = """INSERT INTO labels (project_id, name, color)
 VALUES ($1::bigint, $2::text, $3::text)
 ON CONFLICT (project_id, name) DO UPDATE SET color = excluded.color
@@ -627,6 +647,7 @@ class UpsertProjectRow:
 
 
 async def upsert_project(conn: AsyncConnection, *, slug: str, name: str, description: str) -> UpsertProjectRow:
+    """Create or update a project by slug."""
     sql = """INSERT INTO projects (slug, name, description)
 VALUES ($1::text, $2::text, $3::text)
 ON CONFLICT (slug) DO UPDATE SET name = excluded.name, description = excluded.description

@@ -313,7 +313,7 @@ impl Analysis {
                 let sig = checker.infer_definition(&canonical, &def.name).ok()?;
                 return Some(HoverInfo {
                     range: token.text_range(),
-                    contents: format_def_hover(&sig.format(), def),
+                    contents: format_def_hover(&sig.format_multiline(), def),
                     doc: def.doc.clone(),
                 });
             }
@@ -329,7 +329,7 @@ impl Analysis {
                     .ok()?;
                 return Some(HoverInfo {
                     range: token.text_range(),
-                    contents: format_def_hover(&sig.format(), target_def),
+                    contents: format_def_hover(&sig.format_multiline(), target_def),
                     doc: target_def.doc.clone(),
                 });
             }
@@ -352,7 +352,7 @@ impl Analysis {
                     .ok()?;
                 return Some(HoverInfo {
                     range: token.text_range(),
-                    contents: format_def_hover(&sig.format(), target_def),
+                    contents: format_def_hover(&sig.format_multiline(), target_def),
                     doc: target_def.doc.clone(),
                 });
             }
@@ -405,7 +405,7 @@ impl Analysis {
                 );
                 return Some(HoverInfo {
                     range: tbl_range,
-                    contents: format!("{header} → {}", row.format()),
+                    contents: format!("{header} → {}", row.format_multiline()),
                     doc: None,
                 });
             }
@@ -413,7 +413,7 @@ impl Analysis {
             if let Some((_, row)) = relations.iter().find(|(a, _)| a == &tbl_name || a == name) {
                 return Some(HoverInfo {
                     range: tbl_range,
-                    contents: format!("cte {tbl_name} → {}", row.format()),
+                    contents: format!("cte {tbl_name} → {}", row.format_multiline()),
                     doc: None,
                 });
             }
@@ -445,7 +445,7 @@ impl Analysis {
                 );
                 return Some(HoverInfo {
                     range: req.name_range,
-                    contents: format!("{header} → {}", row.format()),
+                    contents: format!("{header} → {}", row.format_multiline()),
                     doc: req.doc.clone(),
                 });
             }
@@ -457,7 +457,7 @@ impl Analysis {
             if let Some((_, row)) = relations.iter().find(|(a, _)| a == name) {
                 return Some(HoverInfo {
                     range: token.text_range(),
-                    contents: format!("alias {name} → {}", row.format()),
+                    contents: format!("alias {name} → {}", row.format_multiline()),
                     doc: None,
                 });
             }
@@ -476,7 +476,7 @@ impl Analysis {
                     if let Some((_, row)) = relations.iter().find(|(a, _)| a == qual) {
                         return Some(HoverInfo {
                             range: token.text_range(),
-                            contents: format!("{qual} → {}", row.format()),
+                            contents: format!("{qual} → {}", row.format_multiline()),
                             doc: None,
                         });
                     }

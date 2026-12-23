@@ -47,6 +47,7 @@ Only top-level `query` / `query one` and `mut` / `mut one` definitions produce f
 For each entry point, `sqlm gen` emits:
 - A typed row model (`@dataclass(frozen=True)` in Python, `export interface` in TypeScript) with exact column nullability (`str | None`, `string | null`).
 - An async function accepting your database connection/pool plus each `$param` with its inferred type.
+- Doc comments from your `.sqlm` definitions carried through as Python docstrings or TypeScript JSDoc.
 - The compiled, parameterized Postgres SQL constant (`$1::text`, `$2::interval`, ...).
 
 ### Return types & single-row cardinality

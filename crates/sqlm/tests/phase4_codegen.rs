@@ -314,6 +314,10 @@ fn test_single_row_cardinality_aggregate_order_by_and_flattening() {
     // Python codegen checks
     let py = generate(&compiled, &CodegenOptions::new(TargetLang::PythonAsyncpg)).unwrap();
     assert!(
+        py.contains("    \"\"\"Guaranteed One (ungrouped aggregate)\"\"\""),
+        "{py}"
+    );
+    assert!(
         py.contains("async def count_tasks(conn: AsyncConnection, *, project_id: int) -> CountTasksRow:"),
         "{py}"
     );
@@ -340,6 +344,10 @@ fn test_single_row_cardinality_aggregate_order_by_and_flattening() {
 
     // TypeScript codegen checks
     let ts = generate(&compiled, &CodegenOptions::new(TargetLang::TypeScriptPg)).unwrap();
+    assert!(
+        ts.contains("/** Guaranteed One (ungrouped aggregate) */\nexport async function countTasks"),
+        "{ts}"
+    );
     assert!(ts.contains("Promise<CountTasksRow>"), "{ts}");
     assert!(ts.contains("Promise<GetProjectRow | null>"), "{ts}");
     assert!(ts.contains("Promise<UpsertProjectRow>"), "{ts}");

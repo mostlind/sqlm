@@ -152,6 +152,54 @@ fn escape_py_triple_quoted(sql: &str) -> String {
     sql.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")
 }
 
+fn format_py_docstring(doc: &str) -> String {
+    let trimmed = doc.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let escaped = escape_py_triple_quoted(trimmed);
+    if !escaped.contains('\n') {
+        format!("    \"\"\"{escaped}\"\"\"\n")
+    } else {
+        let mut out = String::new();
+        let mut lines = escaped.lines();
+        if let Some(first) = lines.next() {
+            out.push_str(&format!("    \"\"\"{first}\n"));
+        }
+        for line in lines {
+            if line.is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str(&format!("    {line}\n"));
+            }
+        }
+        out.push_str("    \"\"\"\n");
+        out
+    }
+}
+
+fn format_ts_jsdoc(doc: &str) -> String {
+    let trimmed = doc.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let escaped = trimmed.replace("*/", "*\\/");
+    if !escaped.contains('\n') {
+        format!("/** {escaped} */\n")
+    } else {
+        let mut out = String::from("/**\n");
+        for line in escaped.lines() {
+            if line.is_empty() {
+                out.push_str(" *\n");
+            } else {
+                out.push_str(&format!(" * {line}\n"));
+            }
+        }
+        out.push_str(" */\n");
+        out
+    }
+}
+
 fn generate_python_asyncpg(
     entries: &[&CompiledEntryPoint],
     overrides: &HashMap<String, String>,
@@ -213,6 +261,9 @@ fn generate_python_asyncpg(
             entry.name,
             param_sigs.join(", ")
         ));
+        if let Some(doc) = &entry.doc {
+            body.push_str(&format_py_docstring(doc));
+        }
         body.push_str(&format!(
             "    sql = \"\"\"{}\"\"\"\n",
             escape_py_triple_quoted(&entry.sql)
@@ -356,6 +407,9 @@ fn generate_typescript_pg(
             (None, _) => "Promise<void>".to_string(),
         };
 
+        if let Some(doc) = &entry.doc {
+            out.push_str(&format_ts_jsdoc(doc));
+        }
         out.push_str(&format!(
             "export async function {fn_name}({params_sig}): {ret_ty} {{\n"
         ));

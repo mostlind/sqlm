@@ -104,6 +104,22 @@ impl RowType {
         }
         format!("{{{}}}", parts.join(", "))
     }
+
+    pub fn format_multiline(&self) -> String {
+        let mut parts: Vec<String> = self.columns.iter().map(ColumnType::format).collect();
+        for param in &self.rest_from {
+            parts.push(format!("..${param}"));
+        }
+        if parts.is_empty() {
+            return "{}".to_string();
+        }
+        let body = parts
+            .iter()
+            .map(|p| format!("  {p}"))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        format!("{{\n{body}\n}}")
+    }
 }
 
 pub fn format_param_type(p: &Param) -> String {
@@ -170,6 +186,31 @@ impl Signature {
             (None, None) => "void".to_string(),
         };
         format!("{}({}) → {}", self.name, params, ret)
+    }
+
+    pub fn format_multiline(&self) -> String {
+        let param_items: Vec<String> = self.params.iter().map(format_param).collect();
+        let inline_params = param_items.join(", ");
+        let params_block = if param_items.len() > 3 || inline_params.len() > 60 {
+            let body = param_items
+                .iter()
+                .map(|p| format!("  {p}"))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            format!("(\n{body}\n)")
+        } else {
+            format!("({inline_params})")
+        };
+        let ret = match (&self.returns, &self.returns_value) {
+            (Some(row), _) => match self.cardinality {
+                RowCardinality::One => format!("{}!", row.format_multiline()),
+                RowCardinality::Optional => format!("{}?", row.format_multiline()),
+                RowCardinality::Many | RowCardinality::Void => row.format_multiline(),
+            },
+            (None, Some(vt)) => vt.format(),
+            (None, None) => "void".to_string(),
+        };
+        format!("{}{} → {}", self.name, params_block, ret)
     }
 }
 

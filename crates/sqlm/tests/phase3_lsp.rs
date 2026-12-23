@@ -129,7 +129,21 @@ fn test_lsp_stdio_end_to_end() {
         }),
     );
     let hover_resp = wait_for_response(&mut stdout, 2);
-    let hover_text = hover_resp["result"]["contents"]["value"].as_str().unwrap();
+    let hover_text = if let Some(s) = hover_resp["result"]["contents"]["value"].as_str() {
+        s.to_string()
+    } else {
+        hover_resp["result"]["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .or_else(|| item["value"].as_str())
+                    .unwrap_or("")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     assert!(hover_text.contains("spend_share($start date, $stop date)"), "{hover_text}");
     assert!(hover_text.contains("materializes: s"), "{hover_text}");
     assert!(hover_text.contains("Each user's share of total paid spend"), "{hover_text}");

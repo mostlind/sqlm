@@ -27,7 +27,7 @@ fn test_hover_on_call_and_materialized_fn() {
     assert!(
         hover
             .contents
-            .contains("spend_share($start date, $stop date) → {user_id bigint!, share numeric?}"),
+            .contains("spend_share($start date, $stop date) → {\n  user_id bigint!,\n  share numeric?\n}"),
         "{}",
         hover.contents
     );
@@ -41,7 +41,9 @@ fn test_hover_on_call_and_materialized_fn() {
     let tbl_offset = src.find("from users").unwrap() as u32 + 5;
     let tbl_hover = analysis.hover(&report, TextSize::from(tbl_offset)).unwrap();
     assert!(
-        tbl_hover.contents.contains("table users → {id bigint!, email text!"),
+        tbl_hover
+            .contents
+            .contains("table users → {\n  id bigint!,\n  email text!"),
         "{}",
         tbl_hover.contents
     );
