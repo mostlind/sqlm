@@ -6,10 +6,12 @@ use sqlm::term::Style;
 use sqlm::{
     CodegenOptions, Compiler, Diagnostic, FetchPolicy, ProjectConfig, PullOptions, ResolvedProject,
     Severity, TargetLang, TypeChecker, add_git_dependency_with_cache,
-    add_path_dependency_with_cache, detect_defaults, detect_unsafe_imports_in_package, find_config,
-    generate, load_config, load_schema, packages_cache_dir, pull_schema,
+    add_path_dependency_with_cache, add_registry_dependency_with_cache, default_registry_url,
+    detect_defaults, detect_unsafe_imports_in_package, find_config, generate,
+    is_registry_package_name, load_config, load_schema, packages_cache_dir, pull_schema,
     remove_dependency_with_cache, render_sqlm_toml, resolve_database_url,
-    resolve_project_with_options, sync_project, update_dependency_with_cache,
+    resolve_latest_semver_tag, resolve_latest_tag_for_dependency, resolve_project_with_options,
+    sync_project, update_dependency_with_cache,
 };
 
 fn has_help_flag(args: &[String]) -> bool {
@@ -192,16 +194,19 @@ fn format_cmd_help(cmd: &str, sub: Option<&str>, s: Style) -> Option<String> {
         ),
         ("add", _) => (
             "sqlm add",
-            "Add a git or local path dependency to sqlm.toml, fetch it, and update sqlm.lock.",
-            "sqlm add <git-url> --tag <tag> | sqlm add --path <dir>",
+            "Add a registry, git, or local path dependency to sqlm.toml and lock it.",
+            "sqlm add <name|git-url> [--tag <tag>] | sqlm add --path <dir>",
             &[
-                ("--tag <tag>", "Git tag to pin for <git-url>"),
+                ("--tag <tag>", "Git tag to pin (defaults to latest semver v* tag)"),
                 ("--path <dir>", "Add a local path dependency instead of a git repository"),
+                ("--registry <url>", "Registry repository URL or directory (default: SQLM_REGISTRY_URL or mostlind/sqlm-packages)"),
                 ("-c, --config <sqlm.toml>", "Path to sqlm.toml (auto-discovered by default)"),
                 ("-h, --help", "Print help"),
             ],
             &[
-                "sqlm add https://github.com/mostlind/sqlm-utils --tag v0.1.0",
+                "sqlm add sqlm-test-lib",
+                "sqlm add sqlm-test-lib --tag v0.1.0",
+                "sqlm add https://github.com/mostlind/sqlm-test-lib --tag v0.1.0",
                 "sqlm add --path ../sqlm-stripe",
             ],
         ),
@@ -217,14 +222,14 @@ fn format_cmd_help(cmd: &str, sub: Option<&str>, s: Style) -> Option<String> {
         ),
         ("update", _) => (
             "sqlm update",
-            "Change one git dependency's tag in sqlm.toml and relock sqlm.lock.",
-            "sqlm update <name> --tag <tag> [options]",
+            "Update a git dependency to a newer (or specific) tag and relock sqlm.lock.",
+            "sqlm update <name> [--tag <tag>] [options]",
             &[
-                ("--tag <tag>", "New git tag to pin"),
+                ("--tag <tag>", "Specific git tag to pin (defaults to latest semver v* tag)"),
                 ("-c, --config <sqlm.toml>", "Path to sqlm.toml (auto-discovered by default)"),
                 ("-h, --help", "Print help"),
             ],
-            &["sqlm update sqlm-utils --tag v0.2.0"],
+            &["sqlm update sqlm-test-lib", "sqlm update sqlm-test-lib --tag v0.2.0"],
         ),
         ("tree", _) => (
             "sqlm tree",
@@ -488,6 +493,7 @@ fn run_add(args: &[String]) -> ExitCode {
     let mut git_url: Option<String> = None;
     let mut tag: Option<String> = None;
     let mut path_dep: Option<String> = None;
+    let mut registry_flag: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -515,6 +521,14 @@ fn run_add(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 path_dep = Some(val.clone());
+            }
+            "--registry" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprint_err("Missing value for --registry");
+                    return ExitCode::FAILURE;
+                };
+                registry_flag = Some(val.clone());
             }
             other if other.starts_with('-') => {
                 eprint_err(&format!("Unknown flag '{other}'"));
@@ -545,17 +559,27 @@ fn run_add(args: &[String]) -> ExitCode {
     let result = if let Some(p) = path_dep {
         add_path_dependency_with_cache(&manifest, &p, &cache)
     } else {
-        let Some(url) = git_url else {
-            eprint_err("Missing <git-url> (or pass --path <dir>)");
+        let Some(spec) = git_url else {
+            eprint_err("Missing <name|git-url> (or pass --path <dir>)");
             eprintln!("Run `sqlm add --help` for usage.");
             return ExitCode::FAILURE;
         };
-        let Some(t) = tag else {
-            eprint_err("Missing required --tag <tag>");
-            eprintln!("Run `sqlm add --help` for usage.");
-            return ExitCode::FAILURE;
-        };
-        add_git_dependency_with_cache(&manifest, &url, &t, &cache)
+        if is_registry_package_name(&spec) {
+            let registry = registry_flag.unwrap_or_else(default_registry_url);
+            add_registry_dependency_with_cache(&manifest, &spec, tag.as_deref(), &registry, &cache)
+        } else {
+            let resolved_tag = match tag {
+                Some(t) => t,
+                None => match resolve_latest_semver_tag(&spec) {
+                    Ok(t) => t,
+                    Err(msg) => {
+                        eprint_err(&msg);
+                        return ExitCode::FAILURE;
+                    }
+                },
+            };
+            add_git_dependency_with_cache(&manifest, &spec, &resolved_tag, &cache)
+        }
     };
 
     match result {
@@ -703,17 +727,22 @@ fn run_update(args: &[String]) -> ExitCode {
         eprintln!("Run `sqlm update --help` for usage.");
         return ExitCode::FAILURE;
     };
-    let Some(tag) = new_tag else {
-        eprint_err("Missing required --tag <tag>");
-        eprintln!("Run `sqlm update --help` for usage.");
-        return ExitCode::FAILURE;
-    };
     let manifest = match find_manifest_path(config_flag.as_ref()) {
         Ok(p) => p,
         Err(msg) => {
             eprint_err(&msg);
             return ExitCode::FAILURE;
         }
+    };
+    let tag = match new_tag {
+        Some(t) => t,
+        None => match resolve_latest_tag_for_dependency(&manifest, &name) {
+            Ok(t) => t,
+            Err(diags) => {
+                print_diagnostics(&diags);
+                return ExitCode::FAILURE;
+            }
+        },
     };
 
     match update_dependency_with_cache(&manifest, &name, &tag, &packages_cache_dir()) {

@@ -120,10 +120,11 @@ sqlm schema pull                       # Introspect Postgres into .sqlm/schema.s
 sqlm check                             # Type-check all .sqlm files and print signatures
 sqlm build [--out-dir dist/]           # Compile queries & mutations to plain Postgres SQL
 sqlm gen                               # Generate typed Python (asyncpg) / TypeScript (pg)
-sqlm add <git-url> --tag <tag>         # Add a git package and lock it in sqlm.lock
+sqlm add <name> [--tag <tag>]          # Add a package from sqlm-packages (latest v* tag by default)
+sqlm add <git-url> [--tag <tag>]       # Add a git package directly by URL and lock it
 sqlm add --path <dir>                  # Add a local path dependency
 sqlm sync                              # Fetch missing git packages & verify hashes
-sqlm update <name> --tag <tag>         # Bump a git dependency tag and relock
+sqlm update <name> [--tag <tag>]       # Update a git dependency to latest (or specific) tag
 sqlm remove <name>                     # Remove a dependency and prune sqlm.lock
 sqlm tree                              # Inspect dependencies, dialects, and required tables
 sqlm lsp                               # Start the Language Server Protocol server over stdio

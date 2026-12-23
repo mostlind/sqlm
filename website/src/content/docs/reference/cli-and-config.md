@@ -14,10 +14,11 @@ When run inside a directory containing `sqlm.toml` (or any subdirectory), `sqlm`
 | `sqlm check [<file>...]` | Parse, resolve imports, and type/nullability-check `.sqlm` files; prints inferred signatures |
 | `sqlm build [<file>...]` | Compile `query` and `mut` entry points into plain Postgres SQL (`--out-dir <dir>` writes one `.sql` per entry point) |
 | `sqlm gen [<file>...]` | Generate typed Python (`asyncpg`) or TypeScript (`pg`) modules |
-| `sqlm add <url> --tag <tag>` | Add a git dependency to `sqlm.toml`, fetch it, and update `sqlm.lock` |
+| `sqlm add <name> [--tag <tag>]` | Resolve `<name>` from [sqlm-packages](https://github.com/mostlind/sqlm-packages) (override with `--registry` / `SQLM_REGISTRY_URL`), pick the requested or latest `v*` tag, and lock it |
+| `sqlm add <url> [--tag <tag>]` | Add a git dependency directly by URL, fetch it, and update `sqlm.lock` |
 | `sqlm add --path <dir>` | Add a local path dependency to `sqlm.toml` |
 | `sqlm remove <name>` | Remove a dependency from `sqlm.toml` and prune unused entries from `sqlm.lock` |
-| `sqlm update <name> --tag <tag>` | Update a git dependency's pinned tag and relock `sqlm.lock` |
+| `sqlm update <name> [--tag <tag>]` | Update a git dependency to the latest (or specified) `v*` tag and relock `sqlm.lock` |
 | `sqlm sync` | Fetch missing git dependencies into the local cache and verify SHA-256 hashes against `sqlm.lock` |
 | `sqlm tree` | Display the dependency graph, versions, dialects, and required tables |
 | `sqlm lsp` | Start the Language Server Protocol server over stdio |

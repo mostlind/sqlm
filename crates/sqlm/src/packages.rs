@@ -10,8 +10,45 @@ use crate::config::{DependencySpec, ProjectConfig, load_config};
 use crate::diagnostic::{Diagnostic, Severity};
 
 pub const LOCKFILE_VERSION: u32 = 1;
+pub const DEFAULT_REGISTRY_URL: &str = "https://github.com/mostlind/sqlm-packages";
+pub const REGISTRY_ENV_VAR: &str = "SQLM_REGISTRY_URL";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RegistryPackage {
+    pub name: String,
+    pub git: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub dialects: Vec<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Return the configured package registry URL (`SQLM_REGISTRY_URL` or the default GitHub repo).
+pub fn default_registry_url() -> String {
+    std::env::var(REGISTRY_ENV_VAR)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_string())
+}
+
+/// Returns true when `spec` is a bare registry package name (e.g. `sqlm-test-lib`)
+/// rather than a git URL or filesystem path.
+pub fn is_registry_package_name(spec: &str) -> bool {
+    !spec.is_empty()
+        && spec.as_bytes()[0].is_ascii_lowercase()
+        && spec
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchPolicy {
@@ -1385,6 +1422,311 @@ pub fn update_dependency_with_cache(
 }
 
 // =============================================================================
+// Package registry lookup & latest semver tag resolution
+// =============================================================================
+
+fn parse_semver_tag(tag: &str) -> Option<(u64, u64, u64, bool, String)> {
+    let rest = tag.strip_prefix('v')?;
+    let (core, pre) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((
+        major,
+        minor,
+        patch,
+        pre.is_none(),
+        pre.unwrap_or("").to_string(),
+    ))
+}
+
+fn select_latest_semver_tag<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut parsed: Vec<((u64, u64, u64, bool, String), &str)> = tags
+        .into_iter()
+        .filter_map(|t| parse_semver_tag(t).map(|k| (k, t)))
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    // Prefer stable releases over prereleases when any stable tag exists.
+    let has_stable = parsed.iter().any(|(k, _)| k.3);
+    if has_stable {
+        parsed.retain(|(k, _)| k.3);
+    }
+    parsed.sort_by(|a, b| a.0.cmp(&b.0));
+    parsed.last().map(|(_, tag)| (*tag).to_string())
+}
+
+/// Query a git remote for its tags and return the highest semver `v*` tag.
+pub fn resolve_latest_semver_tag(url: &str) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(["ls-remote", "--tags", "--refs", "--", url])
+        .output()
+        .map_err(|e| format!("Failed to run 'git ls-remote' for '{url}': {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("Failed to query tags from '{url}': {stderr}"));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let tags: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let _sha = parts.next()?;
+            let r = parts.next()?;
+            r.strip_prefix("refs/tags/")
+        })
+        .collect();
+
+    select_latest_semver_tag(tags).ok_or_else(|| {
+        format!(
+            "No semver release tags (vX.Y.Z) found in '{url}'; pass --tag <tag> explicitly"
+        )
+    })
+}
+
+/// Resolve the latest semver `v*` tag for an existing git dependency in `sqlm.toml`.
+pub fn resolve_latest_tag_for_dependency(
+    manifest_path: &Path,
+    dep_name: &str,
+) -> Result<String, Vec<Diagnostic>> {
+    let manifest_canon = manifest_path
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_path.to_path_buf());
+    let cfg = load_config(&manifest_canon).map_err(|msg| {
+        vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+    })?;
+    match cfg.dependencies.get(dep_name) {
+        Some(DependencySpec::Git { git, .. }) => resolve_latest_semver_tag(git).map_err(|msg| {
+            vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon)]
+        }),
+        Some(DependencySpec::Path { .. }) => Err(vec![
+            Diagnostic::error(
+                format!("Dependency '{dep_name}' is a local path dependency, not a git dependency"),
+                TextRange::default(),
+            )
+            .with_path(manifest_canon),
+        ]),
+        None => Err(vec![
+            Diagnostic::error(
+                format!("Dependency '{dep_name}' is not listed in [dependencies]"),
+                TextRange::default(),
+            )
+            .with_path(manifest_canon),
+        ]),
+    }
+}
+
+fn try_github_raw_registry(name: &str, registry_url: &str) -> Result<Option<String>, String> {
+    let Some((owner, repo)) = github_owner_repo(registry_url) else {
+        return Ok(None);
+    };
+    let raw_url = format!(
+        "https://raw.githubusercontent.com/{owner}/{repo}/HEAD/packages/{name}/package.toml"
+    );
+    let token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+
+    let mut curl = Command::new("curl");
+    curl.args(["-sSL", "-w", "\n%{http_code}"]);
+    if let Some(tok) = token {
+        curl.args(["-H", &format!("Authorization: Bearer {tok}")]);
+    }
+    curl.arg(&raw_url);
+
+    let Ok(out) = curl.output() else {
+        return Ok(None);
+    };
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some((body, code_str)) = text.rsplit_once('\n') else {
+        return Ok(None);
+    };
+    match code_str.trim() {
+        "200" => Ok(Some(body.to_string())),
+        // On 404 or any other status (e.g. private repo, CDN lag, or missing entry),
+        // fall back to the authoritative git checkout so credentials work and errors are accurate.
+        _ => Ok(None),
+    }
+}
+
+fn fetch_registry_git_checkout(registry_url: &str, cache_root: &Path) -> Result<PathBuf, String> {
+    let mut hasher = Sha256::new();
+    hasher.update(registry_url.as_bytes());
+    let slug = hasher.finalize_hex();
+    let reg_dir = cache_root.join("_registry").join(&slug[..16]);
+
+    if reg_dir.join(".git").exists() {
+        let fetch = Command::new("git")
+            .arg("-C")
+            .arg(&reg_dir)
+            .args(["fetch", "-q", "--depth", "1", "origin"])
+            .output()
+            .map_err(|e| format!("Failed to run git fetch for registry '{registry_url}': {e}"))?;
+        if fetch.status.success() {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&reg_dir)
+                .args(["reset", "-q", "--hard", "FETCH_HEAD"])
+                .output();
+            return Ok(reg_dir);
+        }
+        // If cached repo became broken, remove and re-clone below.
+        let _ = std::fs::remove_dir_all(&reg_dir);
+    }
+
+    if let Some(parent) = reg_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create '{}': {e}", parent.display()))?;
+    }
+
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = reg_dir.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let clone = Command::new("git")
+        .args(["clone", "-q", "--depth", "1", "--", registry_url])
+        .arg(&tmp_dir)
+        .output()
+        .map_err(|e| format!("Failed to clone registry '{registry_url}': {e}"))?;
+    if !clone.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&clone.stderr).trim().to_string();
+        return Err(format!(
+            "Failed to clone registry '{registry_url}': {stderr}"
+        ));
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_dir, &reg_dir) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if !reg_dir.join(".git").exists() {
+            return Err(format!(
+                "Failed to cache registry checkout '{}': {err}",
+                reg_dir.display()
+            ));
+        }
+    }
+    Ok(reg_dir)
+}
+
+/// Look up `packages/<name>/package.toml` in a `sqlm-packages` registry.
+///
+/// `registry_url` may be a GitHub HTTPS URL (fetched via raw GitHub with git fallback),
+/// any git repository URL (`https://`, `git@`, `file://`), or a local directory path.
+pub fn lookup_registry_package(
+    name: &str,
+    registry_url: &str,
+    cache_root: &Path,
+) -> Result<RegistryPackage, String> {
+    if !is_registry_package_name(name) {
+        return Err(format!(
+            "Invalid package name '{name}' (expected lowercase letters, digits, and hyphens)"
+        ));
+    }
+
+    let raw_toml = if Path::new(registry_url).join("packages").is_dir() {
+        let path = Path::new(registry_url)
+            .join("packages")
+            .join(name)
+            .join("package.toml");
+        if !path.is_file() {
+            return Err(format!(
+                "Package '{name}' not found in registry '{registry_url}'"
+            ));
+        }
+        std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?
+    } else if let Some(body) = try_github_raw_registry(name, registry_url)? {
+        body
+    } else {
+        let reg_dir = fetch_registry_git_checkout(registry_url, cache_root)?;
+        let path = reg_dir.join("packages").join(name).join("package.toml");
+        if !path.is_file() {
+            return Err(format!(
+                "Package '{name}' not found in registry '{registry_url}'"
+            ));
+        }
+        std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?
+    };
+
+    let pkg: RegistryPackage = toml::from_str(&raw_toml).map_err(|e| {
+        format!("Invalid package.toml for '{name}' in registry '{registry_url}': {e}")
+    })?;
+    if pkg.name != name {
+        return Err(format!(
+            "Registry entry mismatch: expected package '{name}', found '{}'",
+            pkg.name
+        ));
+    }
+    if pkg.git.trim().is_empty() {
+        return Err(format!(
+            "Registry entry for '{name}' is missing a 'git' URL"
+        ));
+    }
+    Ok(pkg)
+}
+
+/// Resolve `<name>` from a `sqlm-packages` registry, pick the requested (or latest semver)
+/// tag, add the resolved git dependency to `sqlm.toml`, and update `sqlm.lock`.
+pub fn add_registry_dependency_with_cache(
+    manifest_path: &Path,
+    name: &str,
+    tag: Option<&str>,
+    registry_url: &str,
+    cache_root: &Path,
+) -> Result<(AddDepResult, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let manifest_canon = manifest_path
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_path.to_path_buf());
+    let original_toml = std::fs::read_to_string(&manifest_canon).map_err(|e| {
+        vec![Diagnostic::error(
+            format!("Failed to read '{}': {e}", manifest_canon.display()),
+            TextRange::default(),
+        )]
+    })?;
+    let pkg = lookup_registry_package(name, registry_url, cache_root).map_err(|msg| {
+        vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+    })?;
+
+    let resolved_tag = match tag {
+        Some(t) => t.to_string(),
+        None => resolve_latest_semver_tag(&pkg.git).map_err(|msg| {
+            vec![Diagnostic::error(msg, TextRange::default()).with_path(manifest_canon.clone())]
+        })?,
+    };
+
+    let (res, diags) =
+        add_git_dependency_with_cache(&manifest_canon, &pkg.git, &resolved_tag, cache_root)?;
+    if res.name != name {
+        let _ = std::fs::write(&manifest_canon, &original_toml);
+        return Err(vec![
+            Diagnostic::error(
+                format!(
+                    "Registry entry '{name}' points to '{}', whose sqlm.toml declares name '{}'",
+                    pkg.git, res.name
+                ),
+                TextRange::default(),
+            )
+            .with_path(manifest_canon),
+        ]);
+    }
+    Ok((res, diags))
+}
+
+// =============================================================================
 // Minimal zero-dependency FIPS 180-4 SHA-256
 // =============================================================================
 
@@ -1600,5 +1942,160 @@ mod tests {
         );
         assert_eq!(github_owner_repo("git@github.com:mostlind/sqlm_utils.git"), None);
         assert_eq!(github_owner_repo("https://gitlab.com/a/b"), None);
+    }
+
+    #[test]
+    fn registry_package_name_validation() {
+        assert!(is_registry_package_name("sqlm-test-lib"));
+        assert!(is_registry_package_name("sqlm-utils"));
+        assert!(is_registry_package_name("a1"));
+        assert!(!is_registry_package_name(""));
+        assert!(!is_registry_package_name("1abc"));
+        assert!(!is_registry_package_name("SQLM"));
+        assert!(!is_registry_package_name("../escape"));
+        assert!(!is_registry_package_name("https://github.com/mostlind/sqlm-test-lib"));
+        assert!(!is_registry_package_name("git@github.com:mostlind/sqlm-test-lib.git"));
+        assert!(!is_registry_package_name("./local-pkg"));
+    }
+
+    #[test]
+    fn semver_tag_selection() {
+        assert_eq!(
+            select_latest_semver_tag(["v0.1.0", "v0.2.0", "v0.10.0", "v0.9.9", "latest"]),
+            Some("v0.10.0".to_string())
+        );
+        assert_eq!(
+            select_latest_semver_tag(["v0.1.0", "v0.2.0-rc.1", "v0.2.0"]),
+            Some("v0.2.0".to_string())
+        );
+        // Prefers stable over a higher prerelease
+        assert_eq!(
+            select_latest_semver_tag(["v0.1.0", "v0.2.0-rc.1"]),
+            Some("v0.1.0".to_string())
+        );
+        // Falls back to prerelease when no stable tags exist
+        assert_eq!(
+            select_latest_semver_tag(["v0.1.0-alpha.1", "v0.1.0-beta.1"]),
+            Some("v0.1.0-beta.1".to_string())
+        );
+        assert_eq!(select_latest_semver_tag(["latest", "main"]), None);
+    }
+
+    #[test]
+    fn registry_lookup_and_add_auto_latest_tag() {
+        let base = std::env::temp_dir().join(format!(
+            "sqlm_reg_test_{}_{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let pkg_repo = base.join("demo-pkg");
+        let reg_repo = base.join("sqlm-packages");
+        let app_dir = base.join("app");
+        let cache_dir = base.join("cache");
+        std::fs::create_dir_all(pkg_repo.join("src")).unwrap();
+        std::fs::create_dir_all(reg_repo.join("packages/demo-pkg")).unwrap();
+        std::fs::create_dir_all(app_dir.join("src")).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Build demo-pkg git repo with tags v0.1.0 and v0.2.0
+        std::fs::write(
+            pkg_repo.join("sqlm.toml"),
+            "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ndialects = [\"postgres\"]\n\n[package.exports]\n\".\" = \"src/lib.sqlm\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_repo.join("src/lib.sqlm"),
+            "export fn one() as (select 1 as n);\n",
+        )
+        .unwrap();
+        git(&pkg_repo, &["init", "-q", "-b", "main"]);
+        git(&pkg_repo, &["add", "."]);
+        git(&pkg_repo, &["commit", "-q", "-m", "v0.1.0"]);
+        git(&pkg_repo, &["tag", "v0.1.0"]);
+
+        std::fs::write(
+            pkg_repo.join("sqlm.toml"),
+            "[package]\nname = \"demo-pkg\"\nversion = \"0.2.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ndialects = [\"postgres\"]\n\n[package.exports]\n\".\" = \"src/lib.sqlm\"\n",
+        )
+        .unwrap();
+        git(&pkg_repo, &["add", "."]);
+        git(&pkg_repo, &["commit", "-q", "-m", "v0.2.0"]);
+        git(&pkg_repo, &["tag", "v0.2.0"]);
+
+        let pkg_url = format!("file://{}", pkg_repo.display());
+
+        // Build sqlm-packages registry git repo
+        std::fs::write(
+            reg_repo.join("packages/demo-pkg/package.toml"),
+            format!(
+                "name = \"demo-pkg\"\ngit = \"{pkg_url}\"\ndescription = \"Demo\"\nlicense = \"MIT\"\ndialects = [\"postgres\"]\n"
+            ),
+        )
+        .unwrap();
+        git(&reg_repo, &["init", "-q", "-b", "main"]);
+        git(&reg_repo, &["add", "."]);
+        git(&reg_repo, &["commit", "-q", "-m", "add demo-pkg"]);
+
+        let reg_url = format!("file://{}", reg_repo.display());
+
+        // 1. Lookup via file:// git clone
+        let found = lookup_registry_package("demo-pkg", &reg_url, &cache_dir).unwrap();
+        assert_eq!(found.name, "demo-pkg");
+        assert_eq!(found.git, pkg_url);
+
+        // 2. Lookup missing package produces clear error
+        let missing_err = lookup_registry_package("no-such-pkg", &reg_url, &cache_dir).unwrap_err();
+        assert!(missing_err.contains("not found in registry"), "{missing_err}");
+
+        // 3. Add with explicit --tag v0.1.0 via registry, then resolve latest tag -> v0.2.0
+        let manifest = app_dir.join("sqlm.toml");
+        std::fs::write(
+            &manifest,
+            "schema = \".sqlm/schema.sql\"\ndialect = \"postgres\"\nsources = [\"src\"]\n",
+        )
+        .unwrap();
+        let (added_old, diags) = add_registry_dependency_with_cache(
+            &manifest,
+            "demo-pkg",
+            Some("v0.1.0"),
+            &reg_url,
+            &cache_dir,
+        )
+        .unwrap();
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(added_old.version, "0.1.0");
+        assert_eq!(
+            resolve_latest_tag_for_dependency(&manifest, "demo-pkg").unwrap(),
+            "v0.2.0"
+        );
+
+        // 4. Add without --tag auto-selects v0.2.0
+        let (added_latest, diags2) =
+            add_registry_dependency_with_cache(&manifest, "demo-pkg", None, &reg_url, &cache_dir)
+                .unwrap();
+        assert!(diags2.is_empty(), "{diags2:?}");
+        assert_eq!(added_latest.version, "0.2.0");
+        let manifest_text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(manifest_text.contains("tag = \"v0.2.0\""), "{manifest_text}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

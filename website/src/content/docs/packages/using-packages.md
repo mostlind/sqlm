@@ -7,17 +7,21 @@ description: Add git and local path packages, lock dependencies with sqlm.lock, 
 
 ## Adding a dependency
 
-Add a tagged git package:
+Add a package by name from the [sqlm-packages](https://github.com/mostlind/sqlm-packages) registry (automatically picks the latest semver `v*` tag, or pass `--tag` to pin a specific release):
+
+```sh
+sqlm add sqlm-test-lib
+sqlm add sqlm-test-lib --tag v0.1.0
+```
+
+You can also add any git repository directly by URL, or use a local path dependency (useful for monorepos or developing a package locally):
 
 ```sh
 sqlm add https://github.com/mostlind/sqlm-utils --tag v0.1.0
-```
-
-Or add a local path dependency (useful for monorepos or developing a package locally):
-
-```sh
 sqlm add --path ../sqlm-stripe
 ```
+
+To point `sqlm add <name>` at a private or custom registry repository, pass `--registry <url>` or set `SQLM_REGISTRY_URL`.
 
 `sqlm add` updates `[dependencies]` in `sqlm.toml`, fetches git sources into the local cache, and records the exact commit SHA and SHA-256 content hash in `sqlm.lock`:
 
@@ -60,8 +64,9 @@ Packages are resolved strictly from `[dependencies]` in your `sqlm.toml`. Transi
 # Fetch missing git packages and verify content hashes against sqlm.lock
 sqlm sync
 
-# Bump a git dependency to a new tag and relock
-sqlm update sqlm-utils --tag v0.2.0
+# Update a git dependency to the latest (or specific) semver tag and relock
+sqlm update sqlm-test-lib
+sqlm update sqlm-test-lib --tag v0.2.0
 
 # Remove a dependency and prune unused lockfile entries
 sqlm remove sqlm-utils

@@ -39,12 +39,15 @@ pub use dialect::{
 };
 pub use init::{InitOptions, detect_defaults, render_sqlm_toml};
 pub use packages::{
-    AddDepResult, FetchPolicy, LOCKFILE_VERSION, LockPackage, Lockfile, RemoveDepResult,
-    SyncResult, UpdateDepResult, add_git_dependency_with_cache, add_path_dependency_with_cache,
-    compute_content_hash, detect_unsafe_imports_in_package, load_lockfile, packages_cache_dir,
-    parse_lockfile, remove_dependency_with_cache, remove_manifest_dependency, render_lockfile,
-    sync_project, sync_project_with_cache, update_dependency_with_cache,
-    upsert_manifest_dependency, write_lockfile,
+    AddDepResult, DEFAULT_REGISTRY_URL, FetchPolicy, LOCKFILE_VERSION, LockPackage, Lockfile,
+    REGISTRY_ENV_VAR, RegistryPackage, RemoveDepResult, SyncResult, UpdateDepResult,
+    add_git_dependency_with_cache, add_path_dependency_with_cache,
+    add_registry_dependency_with_cache, compute_content_hash, default_registry_url,
+    detect_unsafe_imports_in_package, is_registry_package_name, load_lockfile,
+    lookup_registry_package, packages_cache_dir, parse_lockfile, remove_dependency_with_cache,
+    remove_manifest_dependency, render_lockfile, resolve_latest_semver_tag,
+    resolve_latest_tag_for_dependency, sync_project, sync_project_with_cache,
+    update_dependency_with_cache, upsert_manifest_dependency, write_lockfile,
 };
 pub use parser::{ParseResult, parse_schema_sql, parse_sqlm};
 pub use pg_snapshots::{
