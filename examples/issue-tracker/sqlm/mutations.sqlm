@@ -1,0 +1,118 @@
+-- Write operations for the issue tracker.
+
+-- Create or update a project by slug.
+mut one upsert_project($slug text, $name text, $description text) as (
+  insert into projects (slug, name, description)
+  values ($slug, $name, $description)
+  on conflict (slug) do update
+  set name = excluded.name,
+      description = excluded.description
+  returning id, slug, name, description, created_at
+);
+
+-- Create a new issue with the next sequential per-project issue number.
+mut one create_issue(
+  $project_id bigint,
+  $title text,
+  $body text,
+  $status text,
+  $priority text,
+  $assignee text?,
+  $due_at timestamptz?
+) as (
+  with next_num as (
+    from issues
+    where project_id = $project_id
+    select coalesce(max(number), 0) + 1 as num
+  )
+  insert into issues (project_id, number, title, body, status, priority, assignee, due_at)
+  from next_num
+  select $project_id, num, $title, $body, $status, $priority, $assignee, $due_at
+  returning id, project_id, number, title, body, status, priority, assignee, due_at, created_at, updated_at
+);
+
+-- Update fields of an active issue.
+mut one update_issue(
+  $issue_id bigint,
+  $title text,
+  $body text,
+  $status text,
+  $priority text,
+  $assignee text?,
+  $due_at timestamptz?
+) as (
+  update issues
+  set title = $title,
+      body = $body,
+      status = $status,
+      priority = $priority,
+      assignee = $assignee,
+      due_at = $due_at,
+      updated_at = now()
+  where id = $issue_id and deleted_at is null
+  returning id, project_id, number, title, body, status, priority, assignee, due_at, created_at, updated_at
+);
+
+-- Soft-delete an issue (moves it to Trash).
+mut one soft_delete_issue($issue_id bigint) as (
+  update issues
+  set deleted_at = now(),
+      updated_at = now()
+  where id = $issue_id and deleted_at is null
+  returning id, deleted_at
+);
+
+-- Restore a soft-deleted issue from Trash.
+mut one restore_issue($issue_id bigint) as (
+  update issues
+  set deleted_at = null,
+      updated_at = now()
+  where id = $issue_id and deleted_at is not null
+  returning id, title, status
+);
+
+-- Permanently remove a soft-deleted issue.
+mut one hard_delete_issue($issue_id bigint) as (
+  delete from issues
+  where id = $issue_id and deleted_at is not null
+  returning id
+);
+
+-- Create a label or update its color if it already exists in the project.
+mut one upsert_label($project_id bigint, $name text, $color text) as (
+  insert into labels (project_id, name, color)
+  values ($project_id, $name, $color)
+  on conflict (project_id, name) do update
+  set color = excluded.color
+  returning id, project_id, name, color
+);
+
+-- Attach a label to an issue (idempotent).
+mut one add_label_to_issue($issue_id bigint, $label_id bigint) as (
+  insert into issue_labels (issue_id, label_id)
+  values ($issue_id, $label_id)
+  on conflict do nothing
+  returning issue_id, label_id
+);
+
+-- Remove a label from an issue.
+mut one remove_label_from_issue($issue_id bigint, $label_id bigint) as (
+  delete from issue_labels
+  where issue_id = $issue_id and label_id = $label_id
+  returning issue_id, label_id
+);
+
+-- Add a comment to an issue.
+mut one add_comment($issue_id bigint, $author text, $body text) as (
+  insert into comments (issue_id, author, body)
+  values ($issue_id, $author, $body)
+  returning id, issue_id, author, body, created_at
+);
+
+-- Soft-delete a comment.
+mut one soft_delete_comment($comment_id bigint) as (
+  update comments
+  set deleted_at = now()
+  where id = $comment_id and deleted_at is null
+  returning id
+);

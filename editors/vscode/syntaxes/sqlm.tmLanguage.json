@@ -112,12 +112,13 @@
       ]
     },
     "definitions": {
-      "begin": "(?i)\\b(?:(export)\\s+)?(fn|expr|query|mut)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+      "begin": "(?i)\\b(?:(export)\\s+)?(fn|expr|query|mut)\\s+(?:(one)\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
       "beginCaptures": {
         "1": { "name": "keyword.control.export.sqlm" },
         "2": { "name": "storage.type.function.sqlm" },
-        "3": { "name": "entity.name.function.sqlm" },
-        "4": { "name": "punctuation.section.parameters.begin.sqlm" }
+        "3": { "name": "storage.modifier.cardinality.sqlm" },
+        "4": { "name": "entity.name.function.sqlm" },
+        "5": { "name": "punctuation.section.parameters.begin.sqlm" }
       },
       "end": "(\\))\\s*(?i)(as)\\b",
       "endCaptures": {

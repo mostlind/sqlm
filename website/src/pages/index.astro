@@ -26,7 +26,7 @@ export fn active(
 const usersCode = `-- ...and use it in another.
 from './filters.sqlm' import active;
 
-query get_user($id text) as (
+query one get_user($id text) as (
   from active(users)
   where id = $id
   select id, email
@@ -43,7 +43,7 @@ query daily_signups($start date, $end date) as (
   order by d.day
 );`;
 
-const compiledSqlCode = `-- get_user($id text) -> {id text, email text?}
+const compiledSqlCode = `-- get_user($id text) -> {id text!, email text?}?
 SELECT id, email
 FROM (
   SELECT *
@@ -60,10 +60,12 @@ const generatedTsCode = `export interface GetUserRow {
 export async function getUser(
   db: Queryable,
   args: { id: string },
-): Promise<GetUserRow[]> {
+): Promise<GetUserRow | null> {
   const sql = \`SELECT id, email FROM ... WHERE id = $1::text\`;
-  const result = await db.query<GetUserRow>(sql, [args.id]);
-  return result.rows;
+  const res = await db.query<Record<string, unknown>>(sql, [args.id]);
+  const row = res.rows[0];
+  if (!row) return null;
+  return { id: row["id"] as string, email: row["email"] as string | null };
 }`;
 
 const generatedPyCode = `@dataclass(frozen=True)
@@ -71,10 +73,12 @@ class GetUserRow:
     id: str
     email: str | None
 
-async def get_user(conn: AsyncConnection, id: str) -> list[GetUserRow]:
+async def get_user(conn: AsyncConnection, *, id: str) -> GetUserRow | None:
     sql = """SELECT id, email FROM ... WHERE id = $1::text"""
-    rows = await conn.fetch(sql, id)
-    return [GetUserRow(id=row["id"], email=row["email"]) for row in rows]`;
+    row = await conn.fetchrow(sql, id)
+    if row is None:
+        return None
+    return GetUserRow(id=row["id"], email=row["email"])`;
 ---
 
 <!doctype html>

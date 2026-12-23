@@ -5,7 +5,7 @@ use rowan::TextRange;
 use crate::compiler::CompiledEntryPoint;
 use crate::diagnostic::Diagnostic;
 use crate::dialect::Dialect;
-use crate::types::RowType;
+use crate::types::{RowCardinality, RowType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetLang {
@@ -185,6 +185,9 @@ fn generate_python_asyncpg(
 
         let mut param_sigs = vec!["conn: AsyncConnection".to_string()];
         let mut param_names = Vec::new();
+        if !sig.params.is_empty() {
+            param_sigs.push("*".to_string());
+        }
         for p in &sig.params {
             let ty = python_type(
                 &p.type_sql,
@@ -193,13 +196,16 @@ fn generate_python_asyncpg(
                 overrides,
                 &mut extra_imports,
             );
-            param_sigs.push(format!("{}: {ty}", p.name));
+            let default = if p.nullable { " = None" } else { "" };
+            param_sigs.push(format!("{}: {ty}{default}", p.name));
             param_names.push(p.name.clone());
         }
 
-        let ret_ty = match &sig.returns {
-            Some(_) => format!("list[{row_class}]"),
-            None => "None".to_string(),
+        let ret_ty = match (&sig.returns, sig.cardinality) {
+            (Some(_), RowCardinality::One) => row_class.clone(),
+            (Some(_), RowCardinality::Optional) => format!("{row_class} | None"),
+            (Some(_), _) => format!("list[{row_class}]"),
+            (None, _) => "None".to_string(),
         };
 
         body.push_str(&format!(
@@ -219,16 +225,41 @@ fn generate_python_asyncpg(
         };
 
         if let Some(RowType { columns, .. }) = &sig.returns {
-            body.push_str(&format!("    rows = await conn.fetch({call_args})\n"));
-            body.push_str("    return [\n");
-            body.push_str(&format!("        {row_class}(\n"));
-            for col in columns {
-                let field = sanitize_python_ident(&col.name);
-                body.push_str(&format!("            {field}=row[\"{}\"],\n", col.name));
+            match sig.cardinality {
+                RowCardinality::One => {
+                    body.push_str(&format!("    row = await conn.fetchrow({call_args})\n"));
+                    body.push_str("    assert row is not None\n");
+                    body.push_str(&format!("    return {row_class}(\n"));
+                    for col in columns {
+                        let field = sanitize_python_ident(&col.name);
+                        body.push_str(&format!("        {field}=row[\"{}\"],\n", col.name));
+                    }
+                    body.push_str("    )\n\n\n");
+                }
+                RowCardinality::Optional => {
+                    body.push_str(&format!("    row = await conn.fetchrow({call_args})\n"));
+                    body.push_str("    if row is None:\n");
+                    body.push_str("        return None\n");
+                    body.push_str(&format!("    return {row_class}(\n"));
+                    for col in columns {
+                        let field = sanitize_python_ident(&col.name);
+                        body.push_str(&format!("        {field}=row[\"{}\"],\n", col.name));
+                    }
+                    body.push_str("    )\n\n\n");
+                }
+                RowCardinality::Many | RowCardinality::Void => {
+                    body.push_str(&format!("    rows = await conn.fetch({call_args})\n"));
+                    body.push_str("    return [\n");
+                    body.push_str(&format!("        {row_class}(\n"));
+                    for col in columns {
+                        let field = sanitize_python_ident(&col.name);
+                        body.push_str(&format!("            {field}=row[\"{}\"],\n", col.name));
+                    }
+                    body.push_str("        )\n");
+                    body.push_str("        for row in rows\n");
+                    body.push_str("    ]\n\n\n");
+                }
             }
-            body.push_str("        )\n");
-            body.push_str("        for row in rows\n");
-            body.push_str("    ]\n\n\n");
         } else {
             body.push_str(&format!("    await conn.execute({call_args})\n\n\n"));
         }
@@ -247,6 +278,7 @@ fn generate_python_asyncpg(
     out.push_str("from typing import Any, Protocol, Sequence\n\n\n");
     out.push_str("class AsyncConnection(Protocol):\n");
     out.push_str("    async def fetch(self, query: str, *args: Any) -> Sequence[Any]: ...\n");
+    out.push_str("    async def fetchrow(self, query: str, *args: Any) -> Any: ...\n");
     out.push_str("    async def execute(self, query: str, *args: Any) -> str: ...\n\n\n");
     out.push_str(body.trim_end());
     out.push('\n');
@@ -317,9 +349,11 @@ fn generate_typescript_pg(
             format!("db: Queryable, args: {{ {fields} }}")
         };
 
-        let ret_ty = match &sig.returns {
-            Some(_) => format!("Promise<{row_iface}[]>"),
-            None => "Promise<void>".to_string(),
+        let ret_ty = match (&sig.returns, sig.cardinality) {
+            (Some(_), RowCardinality::One) => format!("Promise<{row_iface}>"),
+            (Some(_), RowCardinality::Optional) => format!("Promise<{row_iface} | null>"),
+            (Some(_), _) => format!("Promise<{row_iface}[]>"),
+            (None, _) => "Promise<void>".to_string(),
         };
 
         out.push_str(&format!(
@@ -346,13 +380,41 @@ fn generate_typescript_pg(
             out.push_str(&format!(
                 "  const res = await db.query<Record<string, unknown>>(sql{values_arg});\n"
             ));
-            out.push_str("  return res.rows.map((row) => ({\n");
-            for col in columns {
-                let field = to_camel_case(&col.name);
-                let ty = ts_type(&col.pg_type, col.nullable, extern_types, overrides);
-                out.push_str(&format!("    {field}: row[\"{}\"] as {ty},\n", col.name));
+            match sig.cardinality {
+                RowCardinality::One => {
+                    out.push_str("  const row = res.rows[0];\n");
+                    out.push_str(&format!(
+                        "  if (!row) {{\n    throw new Error(\"Expected 1 row from {fn_name}, got 0\");\n  }}\n"
+                    ));
+                    out.push_str("  return {\n");
+                    for col in columns {
+                        let field = to_camel_case(&col.name);
+                        let ty = ts_type(&col.pg_type, col.nullable, extern_types, overrides);
+                        out.push_str(&format!("    {field}: row[\"{}\"] as {ty},\n", col.name));
+                    }
+                    out.push_str("  };\n");
+                }
+                RowCardinality::Optional => {
+                    out.push_str("  const row = res.rows[0];\n");
+                    out.push_str("  if (!row) {\n    return null;\n  }\n");
+                    out.push_str("  return {\n");
+                    for col in columns {
+                        let field = to_camel_case(&col.name);
+                        let ty = ts_type(&col.pg_type, col.nullable, extern_types, overrides);
+                        out.push_str(&format!("    {field}: row[\"{}\"] as {ty},\n", col.name));
+                    }
+                    out.push_str("  };\n");
+                }
+                RowCardinality::Many | RowCardinality::Void => {
+                    out.push_str("  return res.rows.map((row) => ({\n");
+                    for col in columns {
+                        let field = to_camel_case(&col.name);
+                        let ty = ts_type(&col.pg_type, col.nullable, extern_types, overrides);
+                        out.push_str(&format!("    {field}: row[\"{}\"] as {ty},\n", col.name));
+                    }
+                    out.push_str("  }));\n");
+                }
             }
-            out.push_str("  }));\n");
         } else {
             out.push_str(&format!("  await db.query(sql{values_arg});\n"));
         }

@@ -1,0 +1,146 @@
+from './helpers.sqlm' import
+  active,
+  filtered_issues,
+  is_overdue,
+  issue_comment_counts,
+  priority_rank,
+  project_issues;
+
+-- List all projects with live issue status counts.
+query list_projects() as (
+  from projects p
+  left join active(issues) i on i.project_id = p.id
+  group by p.id, p.slug, p.name, p.description, p.created_at
+  order by p.created_at asc, p.id asc
+  select
+    p.id,
+    p.slug,
+    p.name,
+    p.description,
+    p.created_at,
+    count(i.id) filter (where i.status = 'open') as open_count,
+    count(i.id) filter (where i.status = 'in_progress') as in_progress_count,
+    count(i.id) filter (where i.status = 'done') as done_count,
+    count(i.id) filter (where is_overdue(i.status, i.due_at)) as overdue_count
+);
+
+-- Look up a single project by slug.
+query one get_project_by_slug($slug text) as (
+  from projects
+  where slug = $slug
+  select id, slug, name, description, created_at
+);
+
+-- List active issues for a project with optional filters, comment counts, and overdue flag.
+query list_issues(
+  $project_id bigint,
+  $status text?,
+  $priority text?,
+  $assignee text?,
+  $label text?,
+  $search text?
+) as (
+  from filtered_issues($project_id, $status, $priority, $assignee, $label, $search) i
+  left join issue_comment_counts() cc on cc.issue_id = i.id
+  order by
+    case when i.status = 'done' then 1 else 0 end asc,
+    priority_rank(i.priority) asc,
+    i.created_at desc
+  select
+    i.id,
+    i.project_id,
+    i.number,
+    i.title,
+    i.body,
+    i.status,
+    i.priority,
+    i.assignee,
+    i.due_at,
+    is_overdue(i.status, i.due_at) as overdue,
+    coalesce(cc.comment_count, 0) as comment_count,
+    i.created_at,
+    i.updated_at
+);
+
+-- List soft-deleted issues in the project's trash (can be restored or permanently deleted).
+query list_deleted_issues($project_id bigint) as (
+  from issues
+  where project_id = $project_id and deleted_at is not null
+  order by deleted_at desc
+  select id, project_id, number, title, status, priority, assignee, deleted_at
+);
+
+-- Fetch one active issue by ID with its comment count and overdue flag.
+query one get_issue($issue_id bigint) as (
+  from active(issues) i
+  left join issue_comment_counts() cc on cc.issue_id = i.id
+  where i.id = $issue_id
+  select
+    i.id,
+    i.project_id,
+    i.number,
+    i.title,
+    i.body,
+    i.status,
+    i.priority,
+    i.assignee,
+    i.due_at,
+    is_overdue(i.status, i.due_at) as overdue,
+    coalesce(cc.comment_count, 0) as comment_count,
+    i.created_at,
+    i.updated_at
+);
+
+-- List labels for a project along with how many active issues carry each label.
+query list_project_labels($project_id bigint) as (
+  from labels l
+  left join issue_labels il on il.label_id = l.id
+  left join project_issues($project_id) i on i.id = il.issue_id
+  where l.project_id = $project_id
+  group by l.id, l.project_id, l.name, l.color
+  order by l.name asc
+  select
+    l.id,
+    l.project_id,
+    l.name,
+    l.color,
+    count(i.id) as issue_count
+);
+
+-- List labels attached to all active issues in a project (for batch hydration in list views).
+query list_project_issue_labels($project_id bigint) as (
+  from project_issues($project_id) i
+  join issue_labels il on il.issue_id = i.id
+  join labels l on l.id = il.label_id
+  order by l.name asc
+  select il.issue_id, l.id as label_id, l.name, l.color
+);
+
+-- List labels attached to a single issue.
+query list_labels_for_issue($issue_id bigint) as (
+  from issue_labels il
+  join labels l on l.id = il.label_id
+  where il.issue_id = $issue_id
+  order by l.name asc
+  select l.id, l.name, l.color
+);
+
+-- List active comments on an issue in chronological order.
+query list_comments($issue_id bigint) as (
+  from active(comments)
+  where issue_id = $issue_id
+  order by created_at asc
+  select id, issue_id, author, body, created_at
+);
+
+-- Aggregate dashboard stats for a project, reusing `project_issues` and `is_overdue`.
+query one project_summary($project_id bigint) as (
+  from project_issues($project_id) i
+  select
+    count(*) as total_count,
+    count(*) filter (where i.status = 'open') as open_count,
+    count(*) filter (where i.status = 'in_progress') as in_progress_count,
+    count(*) filter (where i.status = 'done') as done_count,
+    count(*) filter (where is_overdue(i.status, i.due_at)) as overdue_count,
+    count(*) filter (where i.assignee is null and i.status <> 'done') as unassigned_count
+);

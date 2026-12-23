@@ -475,6 +475,14 @@ impl<'a> Parser<'a> {
                     self.error("'export' is only valid on 'fn' or 'expr'");
                 }
                 self.bump();
+                // Optional contextual `one` modifier (`query one foo(...)` / `mut one foo(...)`)
+                if self
+                    .current_text()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("one"))
+                    && self.peek().is_some_and(SyntaxKind::is_soft_ident)
+                {
+                    self.bump();
+                }
                 false
             }
             _ => {
@@ -1767,6 +1775,9 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
+                if self.at(SyntaxKind::ORDER_KW) {
+                    self.parse_order_by_clause();
+                }
             }
             self.expect(SyntaxKind::R_PAREN, "')'");
         }
@@ -1804,8 +1815,30 @@ impl<'a> Parser<'a> {
         self.builder.start_node(SyntaxKind::SCHEMA_FILE.into());
         while !self.at_eof() {
             if self.at(SyntaxKind::CREATE_KW) {
+                self.skip_trivia();
+                let next_text = {
+                    let mut j = self.pos + 1;
+                    while j < self.tokens.len() && self.tokens[j].kind.is_trivia() {
+                        j += 1;
+                    }
+                    self.tokens.get(j).map(|t| t.text)
+                };
                 if self.peek() == Some(SyntaxKind::DOMAIN_KW) {
                     self.parse_create_domain_stmt();
+                } else if self.peek() == Some(SyntaxKind::TABLE_KW) {
+                    self.parse_create_table_stmt();
+                } else if self.peek() == Some(SyntaxKind::UNIQUE_KW)
+                    || next_text.is_some_and(|t| {
+                        t.eq_ignore_ascii_case("index")
+                            || t.eq_ignore_ascii_case("extension")
+                            || t.eq_ignore_ascii_case("schema")
+                    })
+                {
+                    // Ignore auxiliary DDL statements like CREATE [UNIQUE] INDEX, CREATE EXTENSION, CREATE SCHEMA.
+                    while !self.at(SyntaxKind::SEMI) && !self.at_eof() {
+                        self.bump();
+                    }
+                    self.eat(SyntaxKind::SEMI);
                 } else {
                     self.parse_create_table_stmt();
                 }
@@ -1845,6 +1878,19 @@ impl<'a> Parser<'a> {
             .start_node(SyntaxKind::CREATE_TABLE_STMT.into());
         self.bump(); // create
         self.expect(SyntaxKind::TABLE_KW, "'table'");
+        // Optional `IF NOT EXISTS`
+        if self
+            .current_text()
+            .is_some_and(|t| t.eq_ignore_ascii_case("if"))
+        {
+            self.bump(); // if
+            if self.at(SyntaxKind::NOT_KW) {
+                self.bump(); // not
+            }
+            if self.at(SyntaxKind::EXISTS_KW) {
+                self.bump(); // exists
+            }
+        }
         self.expect_ident("table name");
         if self.eat(SyntaxKind::DOT) {
             self.expect_ident("table name after '.'");

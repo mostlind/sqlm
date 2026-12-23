@@ -20,6 +20,8 @@ pub struct ColumnSchema {
 pub struct TableSchema {
     pub name: String,
     pub columns: Vec<ColumnSchema>,
+    /// Primary key and UNIQUE constraint column sets (each non-empty).
+    pub unique_keys: Vec<Vec<String>>,
     pub range: TextRange,
     pub name_range: TextRange,
 }
@@ -132,8 +134,31 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
             continue;
         }
         let toks = non_trivia_tokens(&child);
-        // CREATE TABLE [<schema>.]<name> ...
-        let (table_name, name_range) = match (toks.get(2), toks.get(3), toks.get(4)) {
+        // CREATE TABLE [IF NOT EXISTS] [<schema>.]<name> ...
+        let mut name_idx = 2usize;
+        if toks
+            .get(name_idx)
+            .is_some_and(|t| t.text().eq_ignore_ascii_case("if"))
+        {
+            name_idx += 1;
+            if toks
+                .get(name_idx)
+                .is_some_and(|t| t.kind() == SyntaxKind::NOT_KW)
+            {
+                name_idx += 1;
+            }
+            if toks
+                .get(name_idx)
+                .is_some_and(|t| t.kind() == SyntaxKind::EXISTS_KW)
+            {
+                name_idx += 1;
+            }
+        }
+        let (table_name, name_range) = match (
+            toks.get(name_idx),
+            toks.get(name_idx + 1),
+            toks.get(name_idx + 2),
+        ) {
             (Some(s), Some(dot), Some(t)) if dot.kind() == SyntaxKind::DOT => (
                 format!("{}.{}", ident_text(s), ident_text(t)),
                 TextRange::new(s.text_range().start(), t.text_range().end()),
@@ -142,22 +167,32 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
             _ => continue,
         };
 
-        // Check table-level PRIMARY KEY (col1, col2)
+        // Check table-level PRIMARY KEY (col1, col2) and UNIQUE (col1, col2)
         let mut table_pk_cols: Vec<String> = Vec::new();
+        let mut unique_keys: Vec<Vec<String>> = Vec::new();
         for c in child.children() {
             if c.kind() == SyntaxKind::TABLE_CONSTRAINT {
                 let ctoks = non_trivia_tokens(&c);
-                if ctoks.iter().any(|t| t.kind() == SyntaxKind::PRIMARY_KW) {
+                let is_pk_constraint = ctoks.iter().any(|t| t.kind() == SyntaxKind::PRIMARY_KW);
+                let is_unique_constraint = ctoks.iter().any(|t| t.kind() == SyntaxKind::UNIQUE_KW);
+                if is_pk_constraint || is_unique_constraint {
                     let mut in_parens = false;
+                    let mut key_cols = Vec::new();
                     for t in ctoks {
                         match t.kind() {
                             SyntaxKind::L_PAREN => in_parens = true,
                             SyntaxKind::R_PAREN => in_parens = false,
                             _ if in_parens && t.kind().is_soft_ident() => {
-                                table_pk_cols.push(ident_text(&t));
+                                key_cols.push(ident_text(&t));
                             }
                             _ => {}
                         }
+                    }
+                    if is_pk_constraint {
+                        table_pk_cols.extend(key_cols.iter().cloned());
+                    }
+                    if !key_cols.is_empty() && !unique_keys.contains(&key_cols) {
+                        unique_keys.push(key_cols);
                     }
                 }
             }
@@ -179,8 +214,15 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
                 .map(|n| n.text().to_string().trim().to_string())
                 .unwrap_or_else(|| "unknown".to_string());
 
-            let is_pk = table_pk_cols.contains(&col_name)
-                || ctoks.iter().any(|t| t.kind() == SyntaxKind::PRIMARY_KW);
+            let col_is_pk = ctoks.iter().any(|t| t.kind() == SyntaxKind::PRIMARY_KW);
+            let col_is_unique = ctoks.iter().any(|t| t.kind() == SyntaxKind::UNIQUE_KW);
+            let is_pk = table_pk_cols.contains(&col_name) || col_is_pk;
+            if col_is_pk || col_is_unique {
+                let single = vec![col_name.clone()];
+                if !unique_keys.contains(&single) {
+                    unique_keys.push(single);
+                }
+            }
             let has_not_null = ctoks
                 .windows(2)
                 .any(|w| w[0].kind() == SyntaxKind::NOT_KW && w[1].kind() == SyntaxKind::NULL_KW);
@@ -205,6 +247,7 @@ pub fn parse_schema(ddl: &str) -> Result<Schema, Vec<Diagnostic>> {
                 TableSchema {
                     name: table_name,
                     columns,
+                    unique_keys,
                     range: child.text_range(),
                     name_range,
                 },

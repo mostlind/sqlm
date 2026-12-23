@@ -42,37 +42,56 @@ sqlm gen --lang typescript --driver pg --type-override numeric=number --out src/
 
 ## What gets generated
 
-Only top-level `query` and `mut` definitions produce functions in the generated file (`fn` and `expr` helpers are inlined into their callers' compiled SQL).
+Only top-level `query` / `query one` and `mut` / `mut one` definitions produce functions in the generated file (`fn` and `expr` helpers are inlined into their callers' compiled SQL).
 
 For each entry point, `sqlm gen` emits:
-- A typed row model (`@dataclass` in Python, `export interface` in TypeScript) with exact column nullability (`str | None`, `string | null`).
+- A typed row model (`@dataclass(frozen=True)` in Python, `export interface` in TypeScript) with exact column nullability (`str | None`, `string | null`).
 - An async function accepting your database connection/pool plus each `$param` with its inferred type.
 - The compiled, parameterized Postgres SQL constant (`$1::text`, `$2::interval`, ...).
-- Doc comments copied from your `.sqlm` definitions as Python docstrings or TypeScript JSDoc.
 
-### Example Python (`asyncpg`) usage
+### Return types & single-row cardinality
+
+| Definition | Python (`asyncpg`) | TypeScript (`pg`) |
+| :--- | :--- | :--- |
+| `query` / `mut` (returning rows) | `list[Row]` (via `conn.fetch`) | `Promise<Row[]>` |
+| `query one` / `mut one` (provably 1 row) | `Row` (via `conn.fetchrow`) | `Promise<Row>` |
+| `query one` / `mut one` (0 or 1 row) | `Row \| None` (via `conn.fetchrow`) | `Promise<Row \| null>` |
+| `mut` (no `returning`) | `None` (via `conn.execute`) | `Promise<void>` |
+
+### Python (`asyncpg`) parameter conventions
+
+When an entry point has parameters, Python functions use **keyword-only arguments** after `conn` (`*`), and every nullable `$param?` defaults to `= None` regardless of parameter order:
 
 ```python
 import asyncpg
 from db import queries
 
 conn = await asyncpg.connect(DATABASE_URL)
-rows = await queries.get_user(conn, id="usr_123")
-for row in rows:
-    print(row.id, row.email)
+
+# `query one get_user($id text)` -> GetUserRow | None
+user = await queries.get_user(conn, id="usr_123")
+if user is not None:
+    print(user.id, user.email)
+
+# Nullable filters default to None
+issues = await queries.list_issues(conn, project_id=1, search="LSP")
 ```
 
-### Example TypeScript (`pg`) usage
+### TypeScript (`pg`) usage
 
 ```ts
 import { Pool } from 'pg';
-import { getUser } from './db/queries';
+import { getUser, listIssues } from './db/queries';
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const rows = await getUser(pool, { id: 'usr_123' });
-for (const row of rows) {
-  console.log(row.id, row.email);
+
+// `query one get_user($id text)` -> Promise<GetUserRow | null>
+const user = await getUser(pool, { id: 'usr_123' });
+if (user) {
+  console.log(user.id, user.email);
 }
+
+const issues = await listIssues(pool, { projectId: 1, search: 'LSP' });
 ```
 
 ## Custom type overrides

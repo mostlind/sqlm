@@ -10,7 +10,7 @@ use crate::ast::{
 };
 use crate::diagnostic::Diagnostic;
 use crate::dialect::{
-    CallArgInfo, CallPosition, Dialect, RecordedExternCall, suggest_similar_name,
+    CallArgInfo, CallPosition, Dialect, ExternKind, RecordedExternCall, suggest_similar_name,
 };
 use crate::resolver::{ResolvedProject, TableLookup};
 
@@ -130,6 +130,18 @@ pub fn format_param(p: &Param) -> String {
     format!("${} {}", p.name, format_param_type(p))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCardinality {
+    /// Zero or more rows (`query` / `mut` returning rows without `one`).
+    Many,
+    /// Provably exactly one row (`query one` / `mut one`).
+    One,
+    /// Provably zero or one row (`query one` / `mut one`).
+    Optional,
+    /// No rows returned (`mut` without `RETURNING` or `expr`).
+    Void,
+}
+
 #[derive(Debug, Clone)]
 pub struct Signature {
     pub kind: DefKind,
@@ -137,6 +149,7 @@ pub struct Signature {
     pub params: Vec<Param>,
     pub returns: Option<RowType>,
     pub returns_value: Option<ValueType>,
+    pub cardinality: RowCardinality,
 }
 
 impl Signature {
@@ -148,7 +161,11 @@ impl Signature {
             .collect::<Vec<_>>()
             .join(", ");
         let ret = match (&self.returns, &self.returns_value) {
-            (Some(row), _) => row.format(),
+            (Some(row), _) => match self.cardinality {
+                RowCardinality::One => format!("{}!", row.format()),
+                RowCardinality::Optional => format!("{}?", row.format()),
+                RowCardinality::Many | RowCardinality::Void => row.format(),
+            },
             (None, Some(vt)) => vt.format(),
             (None, None) => "void".to_string(),
         };
@@ -602,11 +619,7 @@ impl<'a> TypeChecker<'a> {
                         nullable: c.nullable,
                     })
                     .collect();
-                let rest_from = if spec.open {
-                    vec![p.name.clone()]
-                } else {
-                    Vec::new()
-                };
+                let rest_from = vec![p.name.clone()];
                 table_env.insert(
                     p.name.clone(),
                     RowType {
@@ -652,6 +665,7 @@ impl<'a> TypeChecker<'a> {
                 params: def.params.clone(),
                 returns: None,
                 returns_value: Some(vt),
+                cardinality: RowCardinality::Void,
             });
         }
 
@@ -695,12 +709,44 @@ impl<'a> TypeChecker<'a> {
             Stmt::Insert(ins) => self.infer_insert(ins, module_path, &scope)?,
         };
 
+        let cardinality = if returns.is_none() {
+            if def.single_row {
+                return Err(vec![Diagnostic::error(
+                    format!(
+                        "{} one '{}' requires a RETURNING clause",
+                        def.kind.as_str(),
+                        def.name
+                    ),
+                    def.range,
+                )]);
+            }
+            RowCardinality::Void
+        } else if def.single_row {
+            let inferred = self.infer_stmt_cardinality(stmt, module_path);
+            match inferred {
+                RowCardinality::One | RowCardinality::Optional => inferred,
+                RowCardinality::Many | RowCardinality::Void => {
+                    return Err(vec![Diagnostic::error(
+                        format!(
+                            "Cannot prove {} one '{}' returns at most one row; add LIMIT 1, an ungrouped aggregate, a single-row VALUES insert, or filter by a PRIMARY KEY / UNIQUE column",
+                            def.kind.as_str(),
+                            def.name
+                        ),
+                        def.range,
+                    )]);
+                }
+            }
+        } else {
+            RowCardinality::Many
+        };
+
         Ok(Signature {
             kind: def.kind,
             name: def.name.clone(),
             params: def.params.clone(),
             returns,
             returns_value: None,
+            cardinality,
         })
     }
 
@@ -729,11 +775,7 @@ impl<'a> TypeChecker<'a> {
                                 nullable: c.nullable,
                             })
                             .collect(),
-                        rest_from: if spec.open {
-                            vec![p.name.clone()]
-                        } else {
-                            Vec::new()
-                        },
+                        rest_from: vec![p.name.clone()],
                     },
                 );
             } else {
@@ -1990,6 +2032,9 @@ impl<'a> TypeChecker<'a> {
             let owned_overloads: Vec<_> = overloads.into_iter().cloned().collect();
             let arg_infos =
                 self.infer_call_arg_infos(&call.args, module_path, scope, has_group_by)?;
+            for oi in &call.order_by {
+                self.infer_expr(&oi.expr, module_path, scope, false)?;
+            }
             let pos = CallPosition::Scalar {
                 has_group_by,
                 has_filter,
@@ -2046,6 +2091,9 @@ impl<'a> TypeChecker<'a> {
             let ext_path = ext_path.clone();
             let owned_overloads: Vec<_> = overloads.into_iter().cloned().collect();
             let arg_infos = self.infer_call_arg_infos(&call.args, module_path, scope, false)?;
+            for oi in &call.order_by {
+                self.infer_expr(&oi.expr, module_path, scope, false)?;
+            }
             let pos = CallPosition::Window {
                 has_filter,
                 has_frame,
@@ -2069,6 +2117,690 @@ impl<'a> TypeChecker<'a> {
             call.range,
         )])
     }
+
+    fn infer_stmt_cardinality(&self, stmt: &Stmt, module_path: &Path) -> RowCardinality {
+        let mut cte_info: HashMap<String, (RowCardinality, Vec<Vec<String>>)> = HashMap::new();
+        let table_param_info: HashMap<String, (RowCardinality, Vec<Vec<String>>)> = HashMap::new();
+        let mut visited: HashSet<(PathBuf, String)> = HashSet::new();
+        self.infer_stmt_card_and_keys(stmt, module_path, &mut cte_info, &table_param_info, &mut visited)
+            .0
+    }
+
+    fn infer_stmt_card_and_keys(
+        &self,
+        stmt: &Stmt,
+        module_path: &Path,
+        cte_info: &HashMap<String, (RowCardinality, Vec<Vec<String>>)>,
+        table_param_info: &HashMap<String, (RowCardinality, Vec<Vec<String>>)>,
+        visited: &mut HashSet<(PathBuf, String)>,
+    ) -> (RowCardinality, Vec<Vec<String>>) {
+        match stmt {
+            Stmt::Select(sel) => {
+                let mut local_ctes = cte_info.clone();
+                if let Some(w) = &sel.with {
+                    for cte in &w.ctes {
+                        let info = match &cte.body {
+                            CteBody::Stmt(inner) => self.infer_stmt_card_and_keys(
+                                inner,
+                                module_path,
+                                &local_ctes,
+                                table_param_info,
+                                visited,
+                            ),
+                            CteBody::Call(call) => self.infer_fn_call_card_and_keys(
+                                call,
+                                module_path,
+                                &local_ctes,
+                                table_param_info,
+                                visited,
+                            ),
+                        };
+                        local_ctes.insert(cte.name.clone(), info);
+                    }
+                }
+
+                let limit_num = sel.limit.as_ref().and_then(expr_literal_u64);
+                let has_srf = sel.projection.iter().any(|item| match item {
+                    SelectItem::Expr { expr, .. } => self.expr_has_srf(expr, module_path),
+                    _ => false,
+                });
+                let has_agg = sel.projection.iter().any(|item| match item {
+                    SelectItem::Expr { expr, .. } => self.expr_has_aggregate(expr, module_path),
+                    _ => false,
+                });
+
+                // Compute output unique keys for downstream callers/joins
+                let out_keys = self.infer_select_unique_keys(
+                    sel,
+                    module_path,
+                    &local_ctes,
+                    table_param_info,
+                    visited,
+                );
+
+                if has_srf {
+                    return if limit_num.is_some_and(|n| n <= 1) {
+                        (RowCardinality::Optional, out_keys)
+                    } else {
+                        (RowCardinality::Many, Vec::new())
+                    };
+                }
+
+                if sel.from.is_empty() {
+                    let card = if sel.selection.is_none()
+                        && sel.having.is_none()
+                        && limit_num != Some(0)
+                    {
+                        RowCardinality::One
+                    } else {
+                        RowCardinality::Optional
+                    };
+                    return (card, out_keys);
+                }
+
+                if has_agg && sel.group_by.is_empty() {
+                    let card = if sel.having.is_none() && limit_num != Some(0) {
+                        RowCardinality::One
+                    } else {
+                        RowCardinality::Optional
+                    };
+                    return (card, out_keys);
+                }
+
+                if limit_num.is_some_and(|n| n <= 1) {
+                    return (RowCardinality::Optional, out_keys);
+                }
+
+                if sel.from.len() == 1 {
+                    let (base_aliases, base_card, base_keys) = self.infer_tf_card_and_keys(
+                        &sel.from[0],
+                        module_path,
+                        &local_ctes,
+                        table_param_info,
+                        visited,
+                    );
+
+                    let mut all_joins_at_most_one = true;
+                    let mut all_joins_preserve_one = true;
+                    for j in &sel.joins {
+                        let (r_aliases, r_card, r_keys) = self.infer_tf_card_and_keys(
+                            &j.table,
+                            module_path,
+                            &local_ctes,
+                            table_param_info,
+                            visited,
+                        );
+                        let right_unique = matches!(
+                            r_card,
+                            RowCardinality::One | RowCardinality::Optional
+                        ) || j.on.as_ref().is_some_and(|on_e| {
+                            join_on_covers_unique_key(on_e, &r_aliases, &r_keys)
+                        });
+                        if !right_unique || matches!(j.kind, JoinKind::Right | JoinKind::Full) {
+                            all_joins_at_most_one = false;
+                            all_joins_preserve_one = false;
+                            break;
+                        }
+                        if j.kind != JoinKind::Left && r_card != RowCardinality::One {
+                            all_joins_preserve_one = false;
+                        }
+                    }
+
+                    if all_joins_at_most_one {
+                        if base_card == RowCardinality::One
+                            && sel.selection.is_none()
+                            && sel.having.is_none()
+                            && all_joins_preserve_one
+                        {
+                            return (RowCardinality::One, out_keys);
+                        }
+                        if matches!(base_card, RowCardinality::One | RowCardinality::Optional) {
+                            return (RowCardinality::Optional, out_keys);
+                        }
+                        if sel.selection.as_ref().is_some_and(|w| {
+                            where_covers_unique_key(w, &base_aliases, &base_keys)
+                        }) {
+                            return (RowCardinality::Optional, out_keys);
+                        }
+                    }
+                }
+
+                (RowCardinality::Many, out_keys)
+            }
+            Stmt::Insert(ins) => {
+                if ins.returning.is_empty() {
+                    return (RowCardinality::Void, Vec::new());
+                }
+                let mut local_ctes = cte_info.clone();
+                if let Some(w) = &ins.with {
+                    for cte in &w.ctes {
+                        let info = match &cte.body {
+                            CteBody::Stmt(inner) => self.infer_stmt_card_and_keys(
+                                inner,
+                                module_path,
+                                &local_ctes,
+                                table_param_info,
+                                visited,
+                            ),
+                            CteBody::Call(call) => self.infer_fn_call_card_and_keys(
+                                call,
+                                module_path,
+                                &local_ctes,
+                                table_param_info,
+                                visited,
+                            ),
+                        };
+                        local_ctes.insert(cte.name.clone(), info);
+                    }
+                }
+                let conflict_may_skip = ins.on_conflict.as_ref().is_some_and(|oc| {
+                    matches!(
+                        oc.action,
+                        ConflictAction::DoNothing
+                            | ConflictAction::DoUpdate {
+                                selection: Some(_),
+                                ..
+                            }
+                    )
+                });
+                let card = if !ins.values.is_empty() {
+                    if ins.values.len() == 1 {
+                        if conflict_may_skip {
+                            RowCardinality::Optional
+                        } else {
+                            RowCardinality::One
+                        }
+                    } else {
+                        RowCardinality::Many
+                    }
+                } else if let Some(q) = &ins.query {
+                    let (q_card, _) = self.infer_stmt_card_and_keys(
+                        q,
+                        module_path,
+                        &local_ctes,
+                        table_param_info,
+                        visited,
+                    );
+                    match (q_card, conflict_may_skip) {
+                        (RowCardinality::One, false) => RowCardinality::One,
+                        (RowCardinality::One, true) | (RowCardinality::Optional, _) => {
+                            RowCardinality::Optional
+                        }
+                        _ => RowCardinality::Many,
+                    }
+                } else {
+                    RowCardinality::Many
+                };
+                (card, Vec::new())
+            }
+            Stmt::Update(upd) => {
+                if upd.returning.is_empty() {
+                    return (RowCardinality::Void, Vec::new());
+                }
+                if upd.from.is_empty() && upd.joins.is_empty() {
+                    let (aliases, _, keys) = self.infer_tf_card_and_keys(
+                        &upd.target,
+                        module_path,
+                        cte_info,
+                        table_param_info,
+                        visited,
+                    );
+                    if upd
+                        .selection
+                        .as_ref()
+                        .is_some_and(|w| where_covers_unique_key(w, &aliases, &keys))
+                    {
+                        return (RowCardinality::Optional, Vec::new());
+                    }
+                }
+                (RowCardinality::Many, Vec::new())
+            }
+            Stmt::Delete(del) => {
+                if del.returning.is_empty() {
+                    return (RowCardinality::Void, Vec::new());
+                }
+                if del.using.is_empty() {
+                    let (aliases, _, keys) = self.infer_tf_card_and_keys(
+                        &del.target,
+                        module_path,
+                        cte_info,
+                        table_param_info,
+                        visited,
+                    );
+                    if del
+                        .selection
+                        .as_ref()
+                        .is_some_and(|w| where_covers_unique_key(w, &aliases, &keys))
+                    {
+                        return (RowCardinality::Optional, Vec::new());
+                    }
+                }
+                (RowCardinality::Many, Vec::new())
+            }
+            Stmt::SetOp(_) => (RowCardinality::Many, Vec::new()),
+        }
+    }
+
+    fn infer_select_unique_keys(
+        &self,
+        sel: &SelectStmt,
+        module_path: &Path,
+        cte_info: &HashMap<String, (RowCardinality, Vec<Vec<String>>)>,
+        table_param_info: &HashMap<String, (RowCardinality, Vec<Vec<String>>)>,
+        visited: &mut HashSet<(PathBuf, String)>,
+    ) -> Vec<Vec<String>> {
+        // GROUP BY columns form a unique key if all of them are projected cleanly.
+        if !sel.group_by.is_empty() {
+            let group_cols: Option<Vec<String>> = sel
+                .group_by
+                .iter()
+                .map(|e| match e {
+                    Expr::Column { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(gcols) = group_cols {
+                if let Some(mapped) = project_key_columns(&sel.projection, &gcols) {
+                    return vec![mapped];
+                }
+            }
+            return Vec::new();
+        }
+
+        if sel.from.len() == 1 && sel.joins.is_empty() {
+            let (_, _, base_keys) = self.infer_tf_card_and_keys(
+                &sel.from[0],
+                module_path,
+                cte_info,
+                table_param_info,
+                visited,
+            );
+            let mut out = Vec::new();
+            for key in base_keys {
+                if let Some(mapped) = project_key_columns(&sel.projection, &key) {
+                    out.push(mapped);
+                }
+            }
+            return out;
+        }
+
+        Vec::new()
+    }
+
+    fn infer_tf_card_and_keys(
+        &self,
+        tf: &TableFactor,
+        module_path: &Path,
+        cte_info: &HashMap<String, (RowCardinality, Vec<Vec<String>>)>,
+        table_param_info: &HashMap<String, (RowCardinality, Vec<Vec<String>>)>,
+        visited: &mut HashSet<(PathBuf, String)>,
+    ) -> (Vec<String>, RowCardinality, Vec<Vec<String>>) {
+        match tf {
+            TableFactor::Table { name, alias, .. } => {
+                let mut aliases = Vec::new();
+                if let Some(a) = alias {
+                    aliases.push(a.name.clone());
+                } else {
+                    aliases.push(name.clone());
+                    let bare = table_default_alias(name);
+                    if bare != *name {
+                        aliases.push(bare.to_string());
+                    }
+                }
+                if let Some((card, keys)) = cte_info.get(name) {
+                    return (aliases, *card, keys.clone());
+                }
+                let keys = self
+                    .project
+                    .lookup_table(module_path, name)
+                    .map(|l| l.schema().unique_keys.clone())
+                    .unwrap_or_default();
+                (aliases, RowCardinality::Many, keys)
+            }
+            TableFactor::FnCall { call, alias, .. } => {
+                let aliases = vec![
+                    alias
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| call.name.clone()),
+                ];
+                let (card, keys) = self.infer_fn_call_card_and_keys(
+                    call,
+                    module_path,
+                    cte_info,
+                    table_param_info,
+                    visited,
+                );
+                (aliases, card, keys)
+            }
+            TableFactor::Subquery { stmt, alias, .. } => {
+                let aliases = alias.as_ref().map(|a| vec![a.name.clone()]).unwrap_or_default();
+                let (card, keys) = self.infer_stmt_card_and_keys(
+                    stmt,
+                    module_path,
+                    cte_info,
+                    table_param_info,
+                    visited,
+                );
+                (aliases, card, keys)
+            }
+            TableFactor::Param { name, alias, .. } => {
+                let aliases = vec![
+                    alias
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| name.clone()),
+                ];
+                let (card, keys) = table_param_info
+                    .get(name)
+                    .cloned()
+                    .unwrap_or((RowCardinality::Many, Vec::new()));
+                (aliases, card, keys)
+            }
+        }
+    }
+
+    fn infer_fn_call_card_and_keys(
+        &self,
+        call: &CallExpr,
+        module_path: &Path,
+        cte_info: &HashMap<String, (RowCardinality, Vec<Vec<String>>)>,
+        table_param_info: &HashMap<String, (RowCardinality, Vec<Vec<String>>)>,
+        visited: &mut HashSet<(PathBuf, String)>,
+    ) -> (RowCardinality, Vec<Vec<String>>) {
+        let Some((target_path, target_def)) = self.project.get_fn(module_path, &call.name) else {
+            return (RowCardinality::Many, Vec::new());
+        };
+        if target_def.kind != DefKind::Fn {
+            return (RowCardinality::Many, Vec::new());
+        }
+        let key = (target_path.clone(), target_def.name.clone());
+        if !visited.insert(key.clone()) {
+            return (RowCardinality::Many, Vec::new());
+        }
+
+        let mut child_param_info: HashMap<String, (RowCardinality, Vec<Vec<String>>)> =
+            HashMap::new();
+        for (arg, param) in call.args.iter().zip(target_def.params.iter()) {
+            if param.is_table() {
+                let info = match arg {
+                    Expr::Column { table, name, .. } => {
+                        let full = match table {
+                            Some(t) => format!("{t}.{name}"),
+                            None => name.clone(),
+                        };
+                        if let Some(ci) = cte_info.get(&full) {
+                            ci.clone()
+                        } else if let Ok(l) =
+                            self.project.lookup_table(module_path, &full)
+                        {
+                            (RowCardinality::Many, l.schema().unique_keys.clone())
+                        } else {
+                            (RowCardinality::Many, Vec::new())
+                        }
+                    }
+                    Expr::Param { name, .. } => table_param_info
+                        .get(name)
+                        .cloned()
+                        .unwrap_or((RowCardinality::Many, Vec::new())),
+                    Expr::Call(inner_call) => self.infer_fn_call_card_and_keys(
+                        inner_call,
+                        module_path,
+                        cte_info,
+                        table_param_info,
+                        visited,
+                    ),
+                    _ => (RowCardinality::Many, Vec::new()),
+                };
+                child_param_info.insert(param.name.clone(), info);
+            }
+        }
+
+        let res = if let Some(body) = &target_def.body {
+            self.infer_stmt_card_and_keys(
+                body,
+                &target_path,
+                &HashMap::new(),
+                &child_param_info,
+                visited,
+            )
+        } else {
+            (RowCardinality::Many, Vec::new())
+        };
+        visited.remove(&key);
+        res
+    }
+
+    fn expr_has_aggregate(&self, expr: &Expr, module_path: &Path) -> bool {
+        match expr {
+            Expr::Filter { .. } => true,
+            Expr::Over { .. } | Expr::Subquery { .. } | Expr::Exists { .. } => false,
+            Expr::Call(c) => {
+                if let Some((_, overloads)) = self.project.get_extern(module_path, &c.name) {
+                    if overloads.iter().any(|o| o.kind == ExternKind::Agg) {
+                        return true;
+                    }
+                }
+                c.args.iter().any(|a| self.expr_has_aggregate(a, module_path))
+            }
+            Expr::Paren { inner, .. }
+            | Expr::Unary { expr: inner, .. }
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::Extract { expr: inner, .. } => self.expr_has_aggregate(inner, module_path),
+            Expr::Binary { left, right, .. } => {
+                self.expr_has_aggregate(left, module_path)
+                    || self.expr_has_aggregate(right, module_path)
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                self.expr_has_aggregate(expr, module_path)
+                    || self.expr_has_aggregate(low, module_path)
+                    || self.expr_has_aggregate(high, module_path)
+            }
+            Expr::InList { expr, list, .. } => {
+                self.expr_has_aggregate(expr, module_path)
+                    || list.iter().any(|e| self.expr_has_aggregate(e, module_path))
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                operand
+                    .as_deref()
+                    .is_some_and(|e| self.expr_has_aggregate(e, module_path))
+                    || whens.iter().any(|(w, t)| {
+                        self.expr_has_aggregate(w, module_path)
+                            || self.expr_has_aggregate(t, module_path)
+                    })
+                    || else_expr
+                        .as_deref()
+                        .is_some_and(|e| self.expr_has_aggregate(e, module_path))
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_has_srf(&self, expr: &Expr, module_path: &Path) -> bool {
+        match expr {
+            Expr::Subquery { .. } | Expr::Exists { .. } => false,
+            Expr::Call(c) => {
+                if self.project.dialect.is_srf_builtin(&c.name) {
+                    return true;
+                }
+                if let Some((_, overloads)) = self.project.get_extern(module_path, &c.name) {
+                    if overloads.iter().any(|o| o.kind == ExternKind::Fn) {
+                        return true;
+                    }
+                }
+                c.args.iter().any(|a| self.expr_has_srf(a, module_path))
+            }
+            Expr::Paren { inner, .. }
+            | Expr::Unary { expr: inner, .. }
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::Extract { expr: inner, .. } => self.expr_has_srf(inner, module_path),
+            Expr::Binary { left, right, .. } => {
+                self.expr_has_srf(left, module_path) || self.expr_has_srf(right, module_path)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn expr_literal_u64(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Literal {
+            value: Literal::Number(n),
+            ..
+        } => n.parse::<u64>().ok(),
+        Expr::Paren { inner, .. } => expr_literal_u64(inner),
+        _ => None,
+    }
+}
+
+fn project_key_columns(projection: &[SelectItem], key: &[String]) -> Option<Vec<String>> {
+    if projection.is_empty()
+        || projection
+            .iter()
+            .any(|p| matches!(p, SelectItem::Star { .. } | SelectItem::QualifiedStar { .. }))
+    {
+        return Some(key.to_vec());
+    }
+    let mut mapped = Vec::with_capacity(key.len());
+    for k in key {
+        let found = projection.iter().find_map(|item| match item {
+            SelectItem::Expr {
+                expr: Expr::Column { name, .. },
+                alias,
+                ..
+            } if name == k => Some(alias.clone().unwrap_or_else(|| name.clone())),
+            _ => None,
+        })?;
+        mapped.push(found);
+    }
+    Some(mapped)
+}
+
+fn expr_is_row_independent(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal { .. }
+        | Expr::TypedLiteral { .. }
+        | Expr::Interval { .. }
+        | Expr::Param { .. }
+        | Expr::BindParam { .. } => true,
+        Expr::Column { .. } | Expr::Star { .. } => false,
+        Expr::Paren { inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. } => expr_is_row_independent(inner),
+        Expr::Binary { left, right, .. } => {
+            expr_is_row_independent(left) && expr_is_row_independent(right)
+        }
+        Expr::Call(c) => c.args.iter().all(expr_is_row_independent),
+        _ => false,
+    }
+}
+
+fn collect_where_eq_cols(expr: &Expr, aliases: &[String], out: &mut HashSet<String>) {
+    match expr {
+        Expr::Paren { inner, .. } => collect_where_eq_cols(inner, aliases, out),
+        Expr::Binary { op, left, right, .. } if op.eq_ignore_ascii_case("and") => {
+            collect_where_eq_cols(left, aliases, out);
+            collect_where_eq_cols(right, aliases, out);
+        }
+        Expr::Binary { op, left, right, .. } if op == "=" => {
+            let mut try_side = |col_e: &Expr, val_e: &Expr| {
+                if let Expr::Column { table, name, .. } = col_e {
+                    if expr_is_row_independent(val_e)
+                        && (table.is_none()
+                            || table
+                                .as_deref()
+                                .is_some_and(|t| aliases.iter().any(|a| a == t)))
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+            };
+            try_side(left, right);
+            try_side(right, left);
+        }
+        _ => {}
+    }
+}
+
+fn where_covers_unique_key(expr: &Expr, aliases: &[String], keys: &[Vec<String>]) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    let mut eq_cols = HashSet::new();
+    collect_where_eq_cols(expr, aliases, &mut eq_cols);
+    keys.iter()
+        .any(|key| !key.is_empty() && key.iter().all(|c| eq_cols.contains(c)))
+}
+
+fn expr_references_any_alias(expr: &Expr, aliases: &[String]) -> bool {
+    match expr {
+        Expr::Column { table, .. } => table
+            .as_deref()
+            .is_some_and(|t| aliases.iter().any(|a| a == t)),
+        Expr::Paren { inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. } => expr_references_any_alias(inner, aliases),
+        Expr::Binary { left, right, .. } => {
+            expr_references_any_alias(left, aliases) || expr_references_any_alias(right, aliases)
+        }
+        Expr::Call(c) => c
+            .args
+            .iter()
+            .any(|a| expr_references_any_alias(a, aliases)),
+        _ => false,
+    }
+}
+
+fn collect_join_eq_cols(expr: &Expr, right_aliases: &[String], out: &mut HashSet<String>) {
+    match expr {
+        Expr::Paren { inner, .. } => collect_join_eq_cols(inner, right_aliases, out),
+        Expr::Binary { op, left, right, .. } if op.eq_ignore_ascii_case("and") => {
+            collect_join_eq_cols(left, right_aliases, out);
+            collect_join_eq_cols(right, right_aliases, out);
+        }
+        Expr::Binary { op, left, right, .. } if op == "=" => {
+            let mut try_side = |r_e: &Expr, other_e: &Expr| {
+                if let Expr::Column {
+                    table: Some(t),
+                    name,
+                    ..
+                } = r_e
+                {
+                    if right_aliases.iter().any(|a| a == t)
+                        && !expr_references_any_alias(other_e, right_aliases)
+                    {
+                        out.insert(name.clone());
+                    }
+                }
+            };
+            try_side(left, right);
+            try_side(right, left);
+        }
+        _ => {}
+    }
+}
+
+fn join_on_covers_unique_key(expr: &Expr, right_aliases: &[String], keys: &[Vec<String>]) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    let mut eq_cols = HashSet::new();
+    collect_join_eq_cols(expr, right_aliases, &mut eq_cols);
+    keys.iter()
+        .any(|key| !key.is_empty() && key.iter().all(|c| eq_cols.contains(c)))
 }
 
 fn stmt_has_dml_cte(stmt: &Stmt) -> bool {
@@ -2092,6 +2824,9 @@ fn expr_calls_any_fn(expr: &Expr, names: &HashSet<String>) -> bool {
         Expr::Call(c) => {
             names.contains(&c.name.to_ascii_lowercase())
                 || c.args.iter().any(|a| expr_calls_any_fn(a, names))
+                || c.order_by
+                    .iter()
+                    .any(|oi| expr_calls_any_fn(&oi.expr, names))
         }
         Expr::Paren { inner, .. }
         | Expr::Unary { expr: inner, .. }
@@ -2205,5 +2940,8 @@ mod tests {
         assert_eq!(normalize_pg_type("geometry(Point, 4326)"), "geometry");
         assert_eq!(normalize_pg_type("timestamp(6) with time zone"), "timestamptz");
         assert_eq!(normalize_pg_type("timestamp(6) with time zone[]"), "timestamptz[]");
+        assert_eq!(normalize_pg_type("bigserial"), "bigint");
+        assert_eq!(normalize_pg_type("serial"), "integer");
+        assert_eq!(normalize_pg_type("smallserial"), "smallint");
     }
 }

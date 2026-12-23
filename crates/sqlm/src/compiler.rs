@@ -413,6 +413,15 @@ fn substitute_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
             raw_name: c.raw_name.clone(),
             distinct: c.distinct,
             args: c.args.iter().map(|a| substitute_expr(a, map)).collect(),
+            order_by: c
+                .order_by
+                .iter()
+                .map(|o| OrderItem {
+                    expr: substitute_expr(&o.expr, map),
+                    desc: o.desc,
+                    nulls_first: o.nulls_first,
+                })
+                .collect(),
             range: c.range,
         }),
         Expr::Filter {
@@ -593,6 +602,15 @@ fn substitute_tf(
                 raw_name: call.raw_name.clone(),
                 distinct: call.distinct,
                 args: call.args.iter().map(|a| substitute_expr(a, map)).collect(),
+                order_by: call
+                    .order_by
+                    .iter()
+                    .map(|o| OrderItem {
+                        expr: substitute_expr(&o.expr, map),
+                        desc: o.desc,
+                        nulls_first: o.nulls_first,
+                    })
+                    .collect(),
                 range: call.range,
             },
             alias: alias.clone(),
@@ -626,6 +644,15 @@ fn substitute_with(
                         raw_name: call.raw_name.clone(),
                         distinct: call.distinct,
                         args: call.args.iter().map(|a| substitute_expr(a, map)).collect(),
+                        order_by: call
+                            .order_by
+                            .iter()
+                            .map(|o| OrderItem {
+                                expr: substitute_expr(&o.expr, map),
+                                desc: o.desc,
+                                nulls_first: o.nulls_first,
+                            })
+                            .collect(),
                         range: call.range,
                     }),
                 },
@@ -980,6 +1007,7 @@ impl<'a> Compiler<'a> {
         self.rewrite_required_tables_stmt(&mut stmt, &canonical, &HashSet::new());
         normalize_ctes_stmt(&mut stmt);
         self.expand_statement(&mut stmt, &canonical)?;
+        flatten_simple_subqueries_stmt(&mut stmt);
 
         let sql = format_stmt(&stmt, 0);
         Ok(CompiledEntryPoint {
@@ -1504,6 +1532,14 @@ impl<'a> Compiler<'a> {
             Expr::Call(c) => {
                 for arg in &mut c.args {
                     self.rewrite_required_tables_expr(arg, module_path, shadowed, qual_rewrites);
+                }
+                for oi in &mut c.order_by {
+                    self.rewrite_required_tables_expr(
+                        &mut oi.expr,
+                        module_path,
+                        shadowed,
+                        qual_rewrites,
+                    );
                 }
             }
             Expr::Paren { inner, .. }
@@ -2206,6 +2242,9 @@ impl<'a> Compiler<'a> {
             Expr::Call(call) => {
                 for arg in &mut call.args {
                     self.expand_expr_in_place(arg, module_path)?;
+                }
+                for oi in &mut call.order_by {
+                    self.expand_expr_in_place(&mut oi.expr, module_path)?;
                 }
                 if let Some((target_path, def)) = self.project.get_fn(module_path, &call.name) {
                     if def.kind == DefKind::Expr {
@@ -2956,7 +2995,292 @@ fn format_call(call: &CallExpr) -> String {
         .map(format_expr)
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{}({dist}{args})", call.raw_name)
+    let order = if call.order_by.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", format_order_items(&call.order_by))
+    };
+    format!("{}({dist}{args}{order})", call.raw_name)
+}
+
+fn is_plain_star_filter(sel: &SelectStmt) -> bool {
+    sel.with.is_none()
+        && !sel.distinct
+        && sel.distinct_on.is_empty()
+        && (sel.projection.is_empty()
+            || matches!(sel.projection.as_slice(), [SelectItem::Star { .. }]))
+        && sel.from.len() == 1
+        && sel.joins.is_empty()
+        && sel.group_by.is_empty()
+        && sel.having.is_none()
+        && sel.order_by.is_empty()
+        && sel.limit.is_none()
+        && sel.offset.is_none()
+        && sel.lock_clause.is_none()
+}
+
+fn expr_has_qualified_col(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { table: Some(_), .. } => true,
+        Expr::Paren { inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. } => expr_has_qualified_col(inner),
+        Expr::Binary { left, right, .. } => {
+            expr_has_qualified_col(left) || expr_has_qualified_col(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_qualified_col(expr)
+                || expr_has_qualified_col(low)
+                || expr_has_qualified_col(high)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_qualified_col(expr) || list.iter().any(expr_has_qualified_col)
+        }
+        Expr::Call(c) => {
+            c.args.iter().any(expr_has_qualified_col)
+                || c.order_by.iter().any(|o| expr_has_qualified_col(&o.expr))
+        }
+        Expr::Filter {
+            agg, where_expr, ..
+        } => expr_has_qualified_col(agg) || expr_has_qualified_col(where_expr),
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_has_qualified_col)
+                || whens
+                    .iter()
+                    .any(|(w, t)| expr_has_qualified_col(w) || expr_has_qualified_col(t))
+                || else_expr.as_deref().is_some_and(expr_has_qualified_col)
+        }
+        Expr::Exists { .. } | Expr::Subquery { .. } => true,
+        _ => false,
+    }
+}
+
+fn wrap_for_and(expr: Expr) -> Expr {
+    match &expr {
+        Expr::Binary { op, range, .. } if op.eq_ignore_ascii_case("or") => {
+            let r = *range;
+            Expr::Paren {
+                inner: Box::new(expr),
+                range: r,
+            }
+        }
+        _ => expr,
+    }
+}
+
+fn combine_and(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(l), Some(r)) => {
+            let range = l.range();
+            Some(Expr::Binary {
+                left: Box::new(wrap_for_and(l)),
+                op: "AND".to_string(),
+                right: Box::new(wrap_for_and(r)),
+                range,
+            })
+        }
+    }
+}
+
+fn flatten_simple_subqueries_tf(tf: &mut TableFactor) {
+    if let TableFactor::Subquery { stmt, .. } = tf {
+        flatten_simple_subqueries_stmt(stmt);
+    }
+}
+
+fn flatten_simple_subqueries_expr(expr: &mut Expr) {
+    match expr {
+        Expr::Exists { stmt, .. } | Expr::Subquery { stmt, .. } => {
+            flatten_simple_subqueries_stmt(stmt);
+        }
+        Expr::Paren { inner, .. }
+        | Expr::Unary { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. } => flatten_simple_subqueries_expr(inner),
+        Expr::Binary { left, right, .. } => {
+            flatten_simple_subqueries_expr(left);
+            flatten_simple_subqueries_expr(right);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            flatten_simple_subqueries_expr(expr);
+            flatten_simple_subqueries_expr(low);
+            flatten_simple_subqueries_expr(high);
+        }
+        Expr::InList { expr, list, .. } => {
+            flatten_simple_subqueries_expr(expr);
+            for e in list {
+                flatten_simple_subqueries_expr(e);
+            }
+        }
+        Expr::Call(c) => {
+            for a in &mut c.args {
+                flatten_simple_subqueries_expr(a);
+            }
+            for o in &mut c.order_by {
+                flatten_simple_subqueries_expr(&mut o.expr);
+            }
+        }
+        Expr::Filter {
+            agg, where_expr, ..
+        } => {
+            flatten_simple_subqueries_expr(agg);
+            flatten_simple_subqueries_expr(where_expr);
+        }
+        Expr::Over {
+            expr,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            flatten_simple_subqueries_expr(expr);
+            for e in partition_by {
+                flatten_simple_subqueries_expr(e);
+            }
+            for o in order_by {
+                flatten_simple_subqueries_expr(&mut o.expr);
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(o) = operand {
+                flatten_simple_subqueries_expr(o);
+            }
+            for (w, t) in whens {
+                flatten_simple_subqueries_expr(w);
+                flatten_simple_subqueries_expr(t);
+            }
+            if let Some(e) = else_expr {
+                flatten_simple_subqueries_expr(e);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn flatten_simple_subqueries_stmt(stmt: &mut Stmt) {
+    match stmt {
+        Stmt::Select(sel) => {
+            if let Some(w) = &mut sel.with {
+                for cte in &mut w.ctes {
+                    if let CteBody::Stmt(inner) = &mut cte.body {
+                        flatten_simple_subqueries_stmt(inner);
+                    }
+                }
+            }
+            for tf in &mut sel.from {
+                flatten_simple_subqueries_tf(tf);
+            }
+            for j in &mut sel.joins {
+                flatten_simple_subqueries_tf(&mut j.table);
+                if let Some(on) = &mut j.on {
+                    flatten_simple_subqueries_expr(on);
+                }
+            }
+            for item in &mut sel.projection {
+                if let SelectItem::Expr { expr, .. } = item {
+                    flatten_simple_subqueries_expr(expr);
+                }
+            }
+            if let Some(w) = &mut sel.selection {
+                flatten_simple_subqueries_expr(w);
+            }
+            if let Some(h) = &mut sel.having {
+                flatten_simple_subqueries_expr(h);
+            }
+            for o in &mut sel.order_by {
+                flatten_simple_subqueries_expr(&mut o.expr);
+            }
+
+            // Merge redundant `SELECT * FROM (SELECT * FROM base WHERE a) AS x WHERE b`
+            if is_plain_star_filter(sel)
+                && !sel.selection.as_ref().is_some_and(expr_has_qualified_col)
+            {
+                let can_flatten = matches!(
+                    &sel.from[0],
+                    TableFactor::Subquery { stmt: inner_stmt, alias, .. }
+                    if alias.as_ref().is_none_or(|a| a.columns.is_empty())
+                        && matches!(inner_stmt.as_ref(), Stmt::Select(inner_sel) if is_plain_star_filter(inner_sel))
+                );
+                if can_flatten {
+                    if let TableFactor::Subquery { stmt: inner_stmt, .. } = sel.from.remove(0) {
+                        if let Stmt::Select(inner_sel) = *inner_stmt {
+                            sel.from = inner_sel.from;
+                            sel.selection = combine_and(inner_sel.selection, sel.selection.take());
+                        }
+                    }
+                }
+            }
+        }
+        Stmt::SetOp(so) => {
+            flatten_simple_subqueries_stmt(&mut so.left);
+            flatten_simple_subqueries_stmt(&mut so.right);
+        }
+        Stmt::Update(u) => {
+            if let Some(w) = &mut u.with {
+                for cte in &mut w.ctes {
+                    if let CteBody::Stmt(inner) = &mut cte.body {
+                        flatten_simple_subqueries_stmt(inner);
+                    }
+                }
+            }
+            for tf in &mut u.from {
+                flatten_simple_subqueries_tf(tf);
+            }
+            for j in &mut u.joins {
+                flatten_simple_subqueries_tf(&mut j.table);
+            }
+            for (_, rhs) in &mut u.assignments {
+                flatten_simple_subqueries_expr(rhs);
+            }
+            if let Some(w) = &mut u.selection {
+                flatten_simple_subqueries_expr(w);
+            }
+        }
+        Stmt::Delete(d) => {
+            if let Some(w) = &mut d.with {
+                for cte in &mut w.ctes {
+                    if let CteBody::Stmt(inner) = &mut cte.body {
+                        flatten_simple_subqueries_stmt(inner);
+                    }
+                }
+            }
+            for tf in &mut d.using {
+                flatten_simple_subqueries_tf(tf);
+            }
+            if let Some(w) = &mut d.selection {
+                flatten_simple_subqueries_expr(w);
+            }
+        }
+        Stmt::Insert(i) => {
+            if let Some(w) = &mut i.with {
+                for cte in &mut w.ctes {
+                    if let CteBody::Stmt(inner) = &mut cte.body {
+                        flatten_simple_subqueries_stmt(inner);
+                    }
+                }
+            }
+            if let Some(q) = &mut i.query {
+                flatten_simple_subqueries_stmt(q);
+            }
+        }
+    }
 }
 
 pub fn format_expr(expr: &Expr) -> String {

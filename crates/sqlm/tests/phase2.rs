@@ -425,13 +425,18 @@ fn test_row_polymorphic_table_params_and_implicit_select_star() {
         "counted_users() → {id bigint!, org_id bigint!, email text!, deleted boolean!, total_rows bigint!}"
     );
 
-    // 5. Compilation succeeds and emits valid SQL
+    // 5. Compilation succeeds and emits flattened SQL
     let compiled = Compiler::new(&proj)
         .compile_definition(&queries, "org_users")
         .unwrap();
     assert!(compiled.sql.contains("FROM users"), "{}", compiled.sql);
-    assert!(compiled.sql.contains("WHERE NOT deleted"), "{}", compiled.sql);
-    assert!(compiled.sql.contains("WHERE org_id = $1::bigint"), "{}", compiled.sql);
+    assert!(
+        compiled
+            .sql
+            .contains("WHERE NOT deleted AND org_id = $1::bigint"),
+        "{}",
+        compiled.sql
+    );
 
     // 6. Error: missing required column (`invoices` has no `deleted`)
     let bad_missing = dir.join("bad_missing.sqlm");
@@ -852,11 +857,14 @@ fn test_mut_unsafe_select_dml_cte_trailing_select_and_on_conflict() {
     std::fs::write(
         &schema_file,
         r#"
-        CREATE TABLE items (
+        CREATE TABLE IF NOT EXISTS items (
             id text NOT NULL,
+            seq bigserial PRIMARY KEY,
             name text NOT NULL,
             views integer NOT NULL
         );
+
+        CREATE INDEX IF NOT EXISTS items_views_idx ON items (views DESC);
         "#,
     )
     .unwrap();

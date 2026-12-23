@@ -1,0 +1,1414 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>sqlm Issue Tracker</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0f1117;
+      --surface: #161923;
+      --surface-2: #1e2230;
+      --border: #2a2f42;
+      --text: #eceef5;
+      --muted: #939bb4;
+      --accent: #6366f1;
+      --accent-hover: #818cf8;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+      --ok: #10b981;
+      --radius: 10px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f7fb;
+        --surface: #ffffff;
+        --surface-2: #f0f2f8;
+        --border: #dde1ee;
+        --text: #12131a;
+        --muted: #5c647d;
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    .app {
+      display: grid;
+      grid-template-columns: 260px 1fr;
+      min-height: 100vh;
+    }
+
+    aside {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 18px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      padding: 0 6px;
+    }
+    .brand h1 {
+      font-size: 1.05rem;
+      margin: 0;
+      letter-spacing: -0.02em;
+    }
+    .brand .m { color: var(--accent); }
+    .brand .tag {
+      font-size: 0.72rem;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+
+    .nav-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 6px;
+      margin-bottom: 6px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+
+    .nav-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .nav-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text);
+      padding: 7px 9px;
+      border-radius: 8px;
+      cursor: pointer;
+      font: inherit;
+      font-size: 0.9rem;
+      text-align: left;
+    }
+    .nav-btn:hover { background: var(--surface-2); }
+    .nav-btn.active {
+      background: color-mix(in srgb, var(--accent) 16%, transparent);
+      border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+      font-weight: 600;
+    }
+
+    .nav-count {
+      font-size: 0.75rem;
+      color: var(--muted);
+      background: var(--surface-2);
+      padding: 1px 7px;
+      border-radius: 999px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+
+    .icon-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    .icon-btn:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .topbar {
+      padding: 18px 24px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+    }
+
+    .project-title h2 {
+      margin: 0;
+      font-size: 1.25rem;
+      letter-spacing: -0.02em;
+    }
+    .project-title p {
+      margin: 2px 0 0;
+      color: var(--muted);
+      font-size: 0.86rem;
+    }
+
+    .btn {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 13px;
+      font: inherit;
+      font-size: 0.87rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn.primary:hover { background: var(--accent-hover); }
+    .btn.danger {
+      color: var(--danger);
+      border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+    }
+    .btn.danger:hover {
+      background: color-mix(in srgb, var(--danger) 14%, transparent);
+    }
+    .btn.sm { padding: 4px 9px; font-size: 0.8rem; }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+      gap: 10px;
+      padding: 14px 24px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 13px;
+    }
+    .stat-card .label {
+      font-size: 0.74rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .stat-card .value {
+      font-size: 1.35rem;
+      font-weight: 700;
+      margin-top: 2px;
+    }
+    .stat-card.warn .value { color: var(--warn); }
+    .stat-card.danger .value { color: var(--danger); }
+    .stat-card.ok .value { color: var(--ok); }
+
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 0 24px 14px;
+      align-items: center;
+    }
+    .filters input,
+    .filters select,
+    .field input,
+    .field select,
+    .field textarea {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font: inherit;
+      font-size: 0.87rem;
+    }
+    .filters input[type="search"] {
+      flex: 1;
+      min-width: 190px;
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 1fr 420px;
+      gap: 16px;
+      padding: 0 24px 28px;
+      align-items: start;
+    }
+    .workspace.no-detail {
+      grid-template-columns: 1fr;
+    }
+
+    .issue-list {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .issue-row {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      gap: 12px;
+      align-items: center;
+      padding: 12px 15px;
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .issue-row:last-child { border-bottom: none; }
+    .issue-row:hover { background: var(--surface-2); }
+    .issue-row.selected {
+      background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+    }
+
+    .status-pill {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      white-space: nowrap;
+      cursor: pointer;
+      color: var(--text);
+    }
+    .status-pill.open { color: #60a5fa; border-color: rgba(96, 165, 250, 0.4); }
+    .status-pill.in_progress { color: var(--warn); border-color: rgba(245, 158, 11, 0.45); }
+    .status-pill.done { color: var(--ok); border-color: rgba(16, 185, 129, 0.45); }
+
+    .issue-main { min-width: 0; }
+    .issue-title-line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+    }
+    .issue-num {
+      color: var(--muted);
+      font-size: 0.82rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .issue-title {
+      font-weight: 600;
+      font-size: 0.94rem;
+    }
+    .issue-meta {
+      margin-top: 4px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.73rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .chip.overdue {
+      color: var(--danger);
+      border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+      background: color-mix(in srgb, var(--danger) 12%, transparent);
+      font-weight: 600;
+    }
+    .chip.priority-urgent { color: #f87171; border-color: rgba(248, 113, 113, 0.4); }
+    .chip.priority-high { color: #fb923c; border-color: rgba(251, 146, 60, 0.4); }
+    .chip.priority-medium { color: var(--muted); }
+    .chip.priority-low { color: var(--muted); opacity: 0.8; }
+
+    .detail-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      position: sticky;
+      top: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .detail-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .field label {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .field .hint {
+      font-size: 0.74rem;
+      color: var(--muted);
+    }
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .field textarea {
+      resize: vertical;
+      min-height: 76px;
+    }
+
+    .error-msg {
+      display: none;
+      color: var(--danger);
+      font-size: 0.78rem;
+      margin-top: 2px;
+    }
+    :is(:user-invalid, .user-invalid-fallback) {
+      border-color: var(--danger) !important;
+    }
+    :is(:user-invalid, .user-invalid-fallback) + .error-msg {
+      display: block;
+    }
+
+    .label-toggles {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .label-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    .label-toggle.attached {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+
+    .comments {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .comment-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 0.85rem;
+    }
+    .comment-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .comment-head strong { color: var(--text); }
+
+    .empty {
+      padding: 36px 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    /* Native modal dialog with background scroll containment */
+    dialog {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0;
+      width: min(520px, calc(100vw - 32px));
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(2px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+    .dialog-body {
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .dialog-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .dialog-head h3 { margin: 0; font-size: 1.05rem; }
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 6px;
+    }
+
+    @media (max-width: 980px) {
+      .app { grid-template-columns: 1fr; }
+      aside { border-right: none; border-bottom: 1px solid var(--border); }
+      .workspace { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside>
+      <div class="brand">
+        <h1>sql<span class="m">m</span> issues</h1>
+        <span class="tag">Python + asyncpg</span>
+      </div>
+
+      <div>
+        <div class="nav-section-head">
+          <span>Projects</span>
+          <button type="button" class="icon-btn" id="openProjectBtn">+ New</button>
+        </div>
+        <ul class="nav-list" id="projectList"></ul>
+      </div>
+
+      <div>
+        <div class="nav-section-head">
+          <span>Labels</span>
+          <button type="button" class="icon-btn" id="openLabelBtn">+ Upsert</button>
+        </div>
+        <ul class="nav-list" id="labelList"></ul>
+      </div>
+
+      <div>
+        <div class="nav-section-head"><span>Views</span></div>
+        <ul class="nav-list">
+          <li>
+            <button type="button" class="nav-btn" id="activeViewBtn">
+              <span>Active Issues</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-btn" id="trashViewBtn">
+              <span>Trash (Soft Deleted)</span>
+              <span class="nav-count" id="trashCount">0</span>
+            </button>
+          </li>
+        </ul>
+      </div>
+    </aside>
+
+    <main>
+      <header class="topbar">
+        <div class="project-title">
+          <h2 id="projectHeading">Loading…</h2>
+          <p id="projectDesc"></p>
+        </div>
+        <div>
+          <button type="button" class="btn primary" id="openIssueBtn">+ New Issue</button>
+        </div>
+      </header>
+
+      <section class="stats" id="statsBar" aria-label="Project summary"></section>
+
+      <section class="filters" id="filterBar" aria-label="Filter issues">
+        <input type="search" id="searchInput" placeholder="Search title or body…" aria-label="Search issues" />
+        <select id="statusFilter" aria-label="Filter by status">
+          <option value="">All statuses</option>
+          <option value="open">Open</option>
+          <option value="in_progress">In Progress</option>
+          <option value="done">Done</option>
+        </select>
+        <select id="priorityFilter" aria-label="Filter by priority">
+          <option value="">All priorities</option>
+          <option value="urgent">Urgent</option>
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+        </select>
+        <button type="button" class="btn sm" id="clearFiltersBtn">Reset</button>
+      </section>
+
+      <section class="workspace no-detail" id="workspace">
+        <div class="issue-list" id="issueList"></div>
+        <div class="detail-panel" id="detailPanel" hidden></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Create Issue Dialog -->
+  <dialog id="issueDialog" closedby="any" aria-labelledby="issueDialogTitle">
+    <form id="issueForm" class="dialog-body" novalidate>
+      <div class="dialog-head">
+        <h3 id="issueDialogTitle">New Issue</h3>
+        <button type="button" class="icon-btn" data-close-dialog="issueDialog" aria-label="Close">✕</button>
+      </div>
+      <div class="field">
+        <label for="newTitle">Title</label>
+        <input id="newTitle" name="title" required maxlength="200" placeholder="Short summary of the issue" data-error="newTitleError" />
+        <div id="newTitleError" class="error-msg"><span role="img" aria-label="Error">❌</span> Please enter an issue title.</div>
+      </div>
+      <div class="field">
+        <label for="newBody">Description</label>
+        <textarea id="newBody" name="body" placeholder="Steps to reproduce, context, acceptance criteria…"></textarea>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="newStatus">Status</label>
+          <select id="newStatus" name="status">
+            <option value="open">Open</option>
+            <option value="in_progress">In Progress</option>
+            <option value="done">Done</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="newPriority">Priority</label>
+          <select id="newPriority" name="priority">
+            <option value="low">Low</option>
+            <option value="medium" selected>Medium</option>
+            <option value="high">High</option>
+            <option value="urgent">Urgent</option>
+          </select>
+        </div>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="newAssignee">Assignee</label>
+          <input id="newAssignee" name="assignee" placeholder="e.g. alice (optional)" />
+        </div>
+        <div class="field">
+          <label for="newDueAt">Due Date</label>
+          <input id="newDueAt" name="due_at" type="date" />
+        </div>
+      </div>
+      <div class="field">
+        <label>Labels</label>
+        <div class="label-toggles" id="newIssueLabels"></div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" data-close-dialog="issueDialog">Cancel</button>
+        <button type="submit" class="btn primary">Create Issue</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Upsert Project Dialog -->
+  <dialog id="projectDialog" closedby="any" aria-labelledby="projectDialogTitle">
+    <form id="projectForm" class="dialog-body" novalidate>
+      <div class="dialog-head">
+        <h3 id="projectDialogTitle">Create / Update Project</h3>
+        <button type="button" class="icon-btn" data-close-dialog="projectDialog" aria-label="Close">✕</button>
+      </div>
+      <div class="field">
+        <label for="projSlug">Slug</label>
+        <span id="projSlugHint" class="hint">Lowercase letters, digits, hyphens (existing slug updates in place via ON CONFLICT)</span>
+        <input id="projSlug" name="slug" required pattern="[a-z0-9][a-z0-9-]*" aria-describedby="projSlugHint" data-error="projSlugError" placeholder="e.g. mobile-app" />
+        <div id="projSlugError" class="error-msg"><span role="img" aria-label="Error">❌</span> Use lowercase letters, numbers, and hyphens (starting with a letter or number).</div>
+      </div>
+      <div class="field">
+        <label for="projName">Name</label>
+        <input id="projName" name="name" required data-error="projNameError" placeholder="Mobile App" />
+        <div id="projNameError" class="error-msg"><span role="img" aria-label="Error">❌</span> Please enter a project name.</div>
+      </div>
+      <div class="field">
+        <label for="projDesc">Description</label>
+        <input id="projDesc" name="description" placeholder="Optional short description" />
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" data-close-dialog="projectDialog">Cancel</button>
+        <button type="submit" class="btn primary">Save Project</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Upsert Label Dialog -->
+  <dialog id="labelDialog" closedby="any" aria-labelledby="labelDialogTitle">
+    <form id="labelForm" class="dialog-body" novalidate>
+      <div class="dialog-head">
+        <h3 id="labelDialogTitle">Upsert Label</h3>
+        <button type="button" class="icon-btn" data-close-dialog="labelDialog" aria-label="Close">✕</button>
+      </div>
+      <div class="field">
+        <label for="labelName">Label Name</label>
+        <span id="labelNameHint" class="hint">Existing label name updates its color via ON CONFLICT (project_id, name)</span>
+        <input id="labelName" name="name" required aria-describedby="labelNameHint" data-error="labelNameError" placeholder="e.g. security" />
+        <div id="labelNameError" class="error-msg"><span role="img" aria-label="Error">❌</span> Please enter a label name.</div>
+      </div>
+      <div class="field">
+        <label for="labelColor">Color</label>
+        <input id="labelColor" name="color" type="color" value="#6366f1" />
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" data-close-dialog="labelDialog">Cancel</button>
+        <button type="submit" class="btn primary">Save Label</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    const state = {
+      projects: [],
+      projectId: null,
+      labels: [],
+      issues: [],
+      trash: [],
+      summary: null,
+      view: "active", // "active" | "trash"
+      selectedIssueId: null,
+      selectedIssue: null,
+      filters: { status: "", priority: "", label: "", search: "" },
+      newIssueLabelIds: new Set(),
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function esc(str) {
+      return String(str ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+        ...opts,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(text || `HTTP ${res.status}`);
+      }
+      return res.json();
+    }
+
+    // Light-dismiss fallback for browsers without <dialog closedby="any">
+    function wireDialog(dialog) {
+      if (!("closedBy" in HTMLDialogElement.prototype)) {
+        dialog.addEventListener("click", (event) => {
+          if (event.target !== dialog) return;
+          const rect = dialog.getBoundingClientRect();
+          const inside =
+            rect.top <= event.clientY &&
+            event.clientY <= rect.top + rect.height &&
+            rect.left <= event.clientX &&
+            event.clientX <= rect.left + rect.width;
+          if (!inside) dialog.close();
+        });
+      }
+    }
+    document.querySelectorAll("dialog").forEach(wireDialog);
+    document.querySelectorAll("[data-close-dialog]").forEach((btn) => {
+      btn.addEventListener("click", () => $(btn.dataset.closeDialog).close());
+    });
+
+    // Accessible :user-invalid ARIA sync & polite announcer
+    const announcer = document.createElement("div");
+    announcer.setAttribute("aria-live", "polite");
+    announcer.classList.add("visually-hidden");
+    document.body.append(announcer);
+    let announceTimer;
+    const flagged = new WeakSet();
+
+    function linkError(el, shown) {
+      const errorId = el.dataset.error;
+      if (!errorId) return;
+      const ids = (el.getAttribute("aria-describedby") || "")
+        .split(/\s+/)
+        .filter((id) => id && id !== errorId);
+      if (shown) ids.push(errorId);
+      if (ids.length) el.setAttribute("aria-describedby", ids.join(" "));
+      else el.removeAttribute("aria-describedby");
+    }
+
+    function syncAria(el, announce = false) {
+      if (!el.matches?.("input, select, textarea") || !el.dataset.error) return;
+      const supportsUserInvalid = CSS.supports("selector(:user-invalid)");
+      const invalid = supportsUserInvalid
+        ? el.matches(":user-invalid")
+        : el.classList.contains("user-invalid-fallback");
+      if (invalid) {
+        el.setAttribute("aria-invalid", "true");
+        linkError(el, true);
+        flagged.add(el);
+        if (announce) {
+          const err = $(el.dataset.error);
+          if (err) {
+            clearTimeout(announceTimer);
+            announcer.textContent = "";
+            announceTimer = setTimeout(() => {
+              announcer.textContent = err.textContent.trim();
+            }, 350);
+          }
+        }
+      } else if (flagged.has(el) || el.getAttribute("aria-invalid") !== "true") {
+        el.setAttribute("aria-invalid", "false");
+        linkError(el, false);
+        flagged.delete(el);
+      }
+    }
+
+    document.querySelectorAll("input, select, textarea").forEach((el) => syncAria(el));
+    document.addEventListener("blur", (e) => {
+      if (!CSS.supports("selector(:user-invalid)") && e.target.checkValidity) {
+        e.target.classList.toggle("user-invalid-fallback", !e.target.validity.valid);
+      }
+      syncAria(e.target, true);
+    }, true);
+    document.addEventListener("input", (e) => {
+      if (!CSS.supports("selector(:user-invalid)") && e.target.classList?.contains("user-invalid-fallback")) {
+        e.target.classList.toggle("user-invalid-fallback", !e.target.validity.valid);
+      }
+      syncAria(e.target, false);
+    });
+    document.addEventListener("reset", (e) => {
+      setTimeout(() => {
+        for (const el of e.target.elements || []) {
+          el.classList?.remove("user-invalid-fallback");
+          syncAria(el, false);
+        }
+      });
+    }, true);
+
+    function validateForm(form) {
+      const fields = [...form.querySelectorAll("input, select, textarea")];
+      let firstInvalid = null;
+      for (const el of fields) {
+        if (!el.checkValidity()) {
+          if (!CSS.supports("selector(:user-invalid)")) {
+            el.classList.add("user-invalid-fallback");
+          }
+          syncAria(el, false);
+          if (!firstInvalid) firstInvalid = el;
+        }
+      }
+      if (firstInvalid) {
+        firstInvalid.focus();
+        return false;
+      }
+      return true;
+    }
+
+    function fmtStatus(s) {
+      return s === "in_progress" ? "In Progress" : s === "done" ? "Done" : "Open";
+    }
+
+    function nextStatus(s) {
+      return s === "open" ? "in_progress" : s === "in_progress" ? "done" : "open";
+    }
+
+    function fmtDate(iso) {
+      if (!iso) return "";
+      return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    }
+
+    function toDateInput(iso) {
+      if (!iso) return "";
+      return new Date(iso).toISOString().slice(0, 10);
+    }
+
+    async function loadProjects() {
+      state.projects = await api("/api/projects");
+      if (!state.projectId && state.projects.length) {
+        state.projectId = state.projects[0].id;
+      }
+      renderSidebar();
+    }
+
+    async function loadProjectData() {
+      if (!state.projectId) return;
+      const qs = new URLSearchParams();
+      if (state.filters.status) qs.set("status", state.filters.status);
+      if (state.filters.priority) qs.set("priority", state.filters.priority);
+      if (state.filters.label) qs.set("label", state.filters.label);
+      if (state.filters.search) qs.set("search", state.filters.search);
+
+      const [summary, labels, issues, trash] = await Promise.all([
+        api(`/api/projects/${state.projectId}/summary`),
+        api(`/api/projects/${state.projectId}/labels`),
+        api(`/api/projects/${state.projectId}/issues?${qs.toString()}`),
+        api(`/api/projects/${state.projectId}/trash`),
+      ]);
+      state.summary = summary;
+      state.labels = labels;
+      state.issues = issues;
+      state.trash = trash;
+
+      if (state.selectedIssueId) {
+        try {
+          state.selectedIssue = await api(`/api/issues/${state.selectedIssueId}`);
+        } catch {
+          state.selectedIssueId = null;
+          state.selectedIssue = null;
+        }
+      }
+
+      renderAll();
+    }
+
+    function renderSidebar() {
+      const pList = $("projectList");
+      pList.innerHTML = state.projects
+        .map((p) => {
+          const active = p.id === state.projectId ? "active" : "";
+          const badge = p.open_count + p.in_progress_count;
+          return `<li>
+            <button type="button" class="nav-btn ${active}" data-project-id="${p.id}">
+              <span>${esc(p.name)}</span>
+              <span class="nav-count" title="${p.overdue_count} overdue">${badge}</span>
+            </button>
+          </li>`;
+        })
+        .join("");
+
+      pList.querySelectorAll("[data-project-id]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          state.projectId = Number(btn.dataset.projectId);
+          state.filters.label = "";
+          state.selectedIssueId = null;
+          state.selectedIssue = null;
+          state.view = "active";
+          await loadProjectData();
+        });
+      });
+
+      const lList = $("labelList");
+      lList.innerHTML = state.labels.length
+        ? state.labels
+            .map((l) => {
+              const active = state.filters.label === l.name && state.view === "active" ? "active" : "";
+              return `<li>
+                <button type="button" class="nav-btn ${active}" data-label-name="${esc(l.name)}">
+                  <span style="display:flex;align-items:center;gap:8px;">
+                    <span class="dot" style="background:${esc(l.color)}"></span>
+                    ${esc(l.name)}
+                  </span>
+                  <span class="nav-count">${l.issue_count}</span>
+                </button>
+              </li>`;
+            })
+            .join("")
+        : `<li style="padding:4px 9px;font-size:0.82rem;color:var(--muted);">No labels yet</li>`;
+
+      lList.querySelectorAll("[data-label-name]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const name = btn.dataset.labelName;
+          state.view = "active";
+          state.filters.label = state.filters.label === name ? "" : name;
+          await loadProjectData();
+        });
+      });
+
+      $("trashCount").textContent = String(state.trash.length);
+      $("activeViewBtn").classList.toggle("active", state.view === "active");
+      $("trashViewBtn").classList.toggle("active", state.view === "trash");
+    }
+
+    function renderHeaderAndStats() {
+      const proj = state.projects.find((p) => p.id === state.projectId);
+      $("projectHeading").textContent = proj ? proj.name : "No Project";
+      $("projectDesc").textContent = proj ? proj.description : "";
+
+      const s = state.summary;
+      if (!s) return;
+      $("statsBar").innerHTML = `
+        <div class="stat-card"><div class="label">Total</div><div class="value">${s.total_count}</div></div>
+        <div class="stat-card"><div class="label">Open</div><div class="value">${s.open_count}</div></div>
+        <div class="stat-card warn"><div class="label">In Progress</div><div class="value">${s.in_progress_count}</div></div>
+        <div class="stat-card ok"><div class="label">Done</div><div class="value">${s.done_count}</div></div>
+        <div class="stat-card danger"><div class="label">Overdue</div><div class="value">${s.overdue_count}</div></div>
+        <div class="stat-card"><div class="label">Unassigned</div><div class="value">${s.unassigned_count}</div></div>
+      `;
+    }
+
+    function renderIssues() {
+      const list = $("issueList");
+      $("filterBar").hidden = state.view === "trash";
+
+      if (state.view === "trash") {
+        if (!state.trash.length) {
+          list.innerHTML = `<div class="empty">Trash is empty. Soft-deleted issues appear here and can be restored.</div>`;
+          return;
+        }
+        list.innerHTML = state.trash
+          .map(
+            (i) => `
+          <div class="issue-row">
+            <span class="issue-num">#${i.number}</span>
+            <div class="issue-main">
+              <div class="issue-title-line">
+                <span class="issue-title">${esc(i.title)}</span>
+                <span class="chip priority-${esc(i.priority)}">${esc(i.priority)}</span>
+              </div>
+              <div class="issue-meta">
+                <span>Deleted ${fmtDate(i.deleted_at)}</span>
+                ${i.assignee ? `<span>@${esc(i.assignee)}</span>` : ""}
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn sm" data-restore="${i.id}">Restore</button>
+              <button type="button" class="btn sm danger" data-hard-delete="${i.id}">Delete Forever</button>
+            </div>
+          </div>`
+          )
+          .join("");
+
+        list.querySelectorAll("[data-restore]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/issues/${btn.dataset.restore}/restore`, { method: "POST" });
+            await loadProjects();
+            await loadProjectData();
+          });
+        });
+        list.querySelectorAll("[data-hard-delete]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/issues/${btn.dataset.hardDelete}/permanent`, { method: "DELETE" });
+            await loadProjectData();
+          });
+        });
+        return;
+      }
+
+      if (!state.issues.length) {
+        list.innerHTML = `<div class="empty">No matching issues. Try clearing filters or create a new issue.</div>`;
+        return;
+      }
+
+      list.innerHTML = state.issues
+        .map((i) => {
+          const selected = i.id === state.selectedIssueId ? "selected" : "";
+          const labelsHtml = (i.labels || [])
+            .map(
+              (l) => `<span class="chip"><span class="dot" style="background:${esc(l.color)}"></span>${esc(l.name)}</span>`
+            )
+            .join("");
+          return `
+          <div class="issue-row ${selected}" data-issue-id="${i.id}">
+            <button type="button" class="status-pill ${esc(i.status)}" data-cycle-status="${i.id}" data-cur-status="${esc(i.status)}" title="Click to advance status">
+              ${fmtStatus(i.status)}
+            </button>
+            <div class="issue-main">
+              <div class="issue-title-line">
+                <span class="issue-num">#${i.number}</span>
+                <span class="issue-title">${esc(i.title)}</span>
+                ${i.overdue ? `<span class="chip overdue">Overdue</span>` : ""}
+                ${labelsHtml}
+              </div>
+              <div class="issue-meta">
+                <span class="chip priority-${esc(i.priority)}">${esc(i.priority)}</span>
+                <span>${i.assignee ? `@${esc(i.assignee)}` : "Unassigned"}</span>
+                ${i.due_at ? `<span>Due ${fmtDate(i.due_at)}</span>` : ""}
+                <span>💬 ${i.comment_count}</span>
+              </div>
+            </div>
+            <span class="issue-num">›</span>
+          </div>`;
+        })
+        .join("");
+
+      list.querySelectorAll("[data-cycle-status]").forEach((btn) => {
+        btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const id = Number(btn.dataset.cycleStatus);
+          const next = nextStatus(btn.dataset.curStatus);
+          await api(`/api/issues/${id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ status: next }),
+          });
+          await loadProjects();
+          await loadProjectData();
+        });
+      });
+
+      list.querySelectorAll("[data-issue-id]").forEach((row) => {
+        row.addEventListener("click", async () => {
+          state.selectedIssueId = Number(row.dataset.issueId);
+          state.selectedIssue = await api(`/api/issues/${state.selectedIssueId}`);
+          renderAll();
+        });
+      });
+    }
+
+    function renderDetail() {
+      const panel = $("detailPanel");
+      const ws = $("workspace");
+      const issue = state.view === "active" ? state.selectedIssue : null;
+
+      if (!issue) {
+        panel.hidden = true;
+        ws.classList.add("no-detail");
+        return;
+      }
+      panel.hidden = false;
+      ws.classList.remove("no-detail");
+
+      const attachedIds = new Set((issue.labels || []).map((l) => l.id));
+      const labelButtons = state.labels
+        .map((l) => {
+          const attached = attachedIds.has(l.id);
+          return `<button type="button" class="label-toggle ${attached ? "attached" : ""}" data-toggle-label="${l.id}" data-attached="${attached ? "1" : "0"}">
+            <span class="dot" style="background:${esc(l.color)}"></span>${esc(l.name)}
+          </button>`;
+        })
+        .join("");
+
+      const commentsHtml = (issue.comments || []).length
+        ? issue.comments
+            .map(
+              (c) => `
+          <div class="comment-card">
+            <div class="comment-head">
+              <span><strong>@${esc(c.author)}</strong> · ${fmtDate(c.created_at)}</span>
+              <button type="button" class="icon-btn" data-del-comment="${c.id}" title="Soft-delete comment">✕</button>
+            </div>
+            <div>${esc(c.body)}</div>
+          </div>`
+            )
+            .join("")
+        : `<div style="font-size:0.83rem;color:var(--muted);">No comments yet.</div>`;
+
+      panel.innerHTML = `
+        <div class="detail-head">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="issue-num">#${issue.number}</span>
+            ${issue.overdue ? `<span class="chip overdue">Overdue</span>` : ""}
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn sm danger" id="softDeleteBtn">Move to Trash</button>
+            <button type="button" class="icon-btn" id="closeDetailBtn" aria-label="Close detail">✕</button>
+          </div>
+        </div>
+
+        <form id="editIssueForm" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="field">
+            <label for="editTitle">Title</label>
+            <input id="editTitle" value="${esc(issue.title)}" required />
+          </div>
+          <div class="field">
+            <label for="editBody">Description</label>
+            <textarea id="editBody">${esc(issue.body)}</textarea>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="editStatus">Status</label>
+              <select id="editStatus">
+                <option value="open" ${issue.status === "open" ? "selected" : ""}>Open</option>
+                <option value="in_progress" ${issue.status === "in_progress" ? "selected" : ""}>In Progress</option>
+                <option value="done" ${issue.status === "done" ? "selected" : ""}>Done</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="editPriority">Priority</label>
+              <select id="editPriority">
+                <option value="low" ${issue.priority === "low" ? "selected" : ""}>Low</option>
+                <option value="medium" ${issue.priority === "medium" ? "selected" : ""}>Medium</option>
+                <option value="high" ${issue.priority === "high" ? "selected" : ""}>High</option>
+                <option value="urgent" ${issue.priority === "urgent" ? "selected" : ""}>Urgent</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="editAssignee">Assignee</label>
+              <input id="editAssignee" value="${esc(issue.assignee || "")}" placeholder="Unassigned" />
+            </div>
+            <div class="field">
+              <label for="editDueAt">Due Date</label>
+              <input id="editDueAt" type="date" value="${toDateInput(issue.due_at)}" />
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="submit" class="btn primary sm">Save Changes</button>
+          </div>
+        </form>
+
+        <div class="field">
+          <label>Labels (click to toggle)</label>
+          <div class="label-toggles">${labelButtons || `<span style="font-size:0.8rem;color:var(--muted);">Create a label in the sidebar first</span>`}</div>
+        </div>
+
+        <div class="comments">
+          <div class="nav-section-head" style="padding:0;margin:0;">
+            <span>Comments (${(issue.comments || []).length})</span>
+          </div>
+          ${commentsHtml}
+          <form id="commentForm" style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
+            <input id="commentAuthor" placeholder="Your name (e.g. matt)" value="matt" required />
+            <textarea id="commentBody" placeholder="Add a comment…" required style="min-height:58px;"></textarea>
+            <div style="display:flex;justify-content:flex-end;">
+              <button type="submit" class="btn sm primary">Post Comment</button>
+            </div>
+          </form>
+        </div>
+      `;
+
+      $("closeDetailBtn").addEventListener("click", () => {
+        state.selectedIssueId = null;
+        state.selectedIssue = null;
+        renderAll();
+      });
+
+      $("softDeleteBtn").addEventListener("click", async () => {
+        await api(`/api/issues/${issue.id}`, { method: "DELETE" });
+        state.selectedIssueId = null;
+        state.selectedIssue = null;
+        await loadProjects();
+        await loadProjectData();
+      });
+
+      $("editIssueForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const assigneeVal = $("editAssignee").value.trim();
+        const dueVal = $("editDueAt").value;
+        await api(`/api/issues/${issue.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            title: $("editTitle").value.trim(),
+            body: $("editBody").value,
+            status: $("editStatus").value,
+            priority: $("editPriority").value,
+            assignee: assigneeVal || null,
+            clear_assignee: !assigneeVal,
+            due_at: dueVal ? `${dueVal}T23:59:59Z` : null,
+            clear_due_at: !dueVal,
+          }),
+        });
+        await loadProjects();
+        await loadProjectData();
+      });
+
+      panel.querySelectorAll("[data-toggle-label]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const labelId = Number(btn.dataset.toggleLabel);
+          const attached = btn.dataset.attached === "1";
+          await api(`/api/issues/${issue.id}/labels/${labelId}`, {
+            method: attached ? "DELETE" : "PUT",
+          });
+          await loadProjectData();
+        });
+      });
+
+      $("commentForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const author = $("commentAuthor").value.trim();
+        const body = $("commentBody").value.trim();
+        if (!author || !body) return;
+        await api(`/api/issues/${issue.id}/comments`, {
+          method: "POST",
+          body: JSON.stringify({ author, body }),
+        });
+        await loadProjectData();
+      });
+
+      panel.querySelectorAll("[data-del-comment]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await api(`/api/comments/${btn.dataset.delComment}`, { method: "DELETE" });
+          await loadProjectData();
+        });
+      });
+    }
+
+    function renderAll() {
+      renderSidebar();
+      renderHeaderAndStats();
+      renderIssues();
+      renderDetail();
+    }
+
+    // View & filter controls
+    $("activeViewBtn").addEventListener("click", () => {
+      state.view = "active";
+      renderAll();
+    });
+    $("trashViewBtn").addEventListener("click", () => {
+      state.view = "trash";
+      renderAll();
+    });
+    $("statusFilter").addEventListener("change", async (e) => {
+      state.filters.status = e.target.value;
+      await loadProjectData();
+    });
+    $("priorityFilter").addEventListener("change", async (e) => {
+      state.filters.priority = e.target.value;
+      await loadProjectData();
+    });
+    let searchTimer;
+    $("searchInput").addEventListener("input", (e) => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(async () => {
+        state.filters.search = e.target.value.trim();
+        await loadProjectData();
+      }, 180);
+    });
+    $("clearFiltersBtn").addEventListener("click", async () => {
+      state.filters = { status: "", priority: "", label: "", search: "" };
+      $("statusFilter").value = "";
+      $("priorityFilter").value = "";
+      $("searchInput").value = "";
+      await loadProjectData();
+    });
+
+    // Dialog launchers & submits
+    $("openIssueBtn").addEventListener("click", () => {
+      state.newIssueLabelIds.clear();
+      $("issueForm").reset();
+      const box = $("newIssueLabels");
+      box.innerHTML = state.labels
+        .map(
+          (l) => `<button type="button" class="label-toggle" data-pick-label="${l.id}">
+            <span class="dot" style="background:${esc(l.color)}"></span>${esc(l.name)}
+          </button>`
+        )
+        .join("");
+      box.querySelectorAll("[data-pick-label]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = Number(btn.dataset.pickLabel);
+          if (state.newIssueLabelIds.has(id)) {
+            state.newIssueLabelIds.delete(id);
+            btn.classList.remove("attached");
+          } else {
+            state.newIssueLabelIds.add(id);
+            btn.classList.add("attached");
+          }
+        });
+      });
+      $("issueDialog").showModal();
+    });
+
+    $("issueForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!validateForm(e.target)) return;
+      const due = $("newDueAt").value;
+      const created = await api(`/api/projects/${state.projectId}/issues`, {
+        method: "POST",
+        body: JSON.stringify({
+          title: $("newTitle").value.trim(),
+          body: $("newBody").value,
+          status: $("newStatus").value,
+          priority: $("newPriority").value,
+          assignee: $("newAssignee").value.trim() || null,
+          due_at: due ? `${due}T23:59:59Z` : null,
+          label_ids: [...state.newIssueLabelIds],
+        }),
+      });
+      $("issueDialog").close();
+      state.view = "active";
+      state.selectedIssueId = created.id;
+      await loadProjects();
+      await loadProjectData();
+    });
+
+    $("openProjectBtn").addEventListener("click", () => {
+      $("projectForm").reset();
+      $("projectDialog").showModal();
+    });
+
+    $("projectForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!validateForm(e.target)) return;
+      const saved = await api("/api/projects", {
+        method: "POST",
+        body: JSON.stringify({
+          slug: $("projSlug").value.trim().toLowerCase(),
+          name: $("projName").value.trim(),
+          description: $("projDesc").value.trim(),
+        }),
+      });
+      $("projectDialog").close();
+      state.projectId = saved.id;
+      state.selectedIssueId = null;
+      state.selectedIssue = null;
+      await loadProjects();
+      await loadProjectData();
+    });
+
+    $("openLabelBtn").addEventListener("click", () => {
+      $("labelForm").reset();
+      $("labelDialog").showModal();
+    });
+
+    $("labelForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!validateForm(e.target)) return;
+      await api(`/api/projects/${state.projectId}/labels`, {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("labelName").value.trim().toLowerCase(),
+          color: $("labelColor").value,
+        }),
+      });
+      $("labelDialog").close();
+      await loadProjectData();
+    });
+
+    // Boot
+    (async () => {
+      await loadProjects();
+      await loadProjectData();
+    })();
+  </script>
+</body>
+</html>

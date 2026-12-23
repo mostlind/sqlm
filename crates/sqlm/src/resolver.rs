@@ -909,6 +909,7 @@ impl<'a> Loader<'a> {
                 TableSchema {
                     name: req.name.clone(),
                     columns,
+                    unique_keys: Vec::new(),
                     range: req.range,
                     name_range: req.name_range,
                 },

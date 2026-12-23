@@ -10,7 +10,7 @@ description: Syntax highlighting, live type diagnostics, hover, completions, aut
 - **Syntax highlighting** for `.sqlm`, `sqlm.toml`, and `sqlm.lock` files.
 - **Live diagnostics** as you type — syntax errors, unresolved imports, unknown tables or columns, type & nullability mismatches, and Postgres overload errors.
 - **Hover** — shows inferred row types, parameter types, CTE materialization info, and Markdown doc comments across files and packages.
-- **Context-aware completions** — columns after `alias.`, `$params`, schema tables, local/exported `fn` and `expr` definitions, bundled Postgres built-ins, and file/package import paths.
+- **Context-aware completions** — top-level definition snippets (`query`, `query one`, `mut`, `mut one`, `fn`, `expr`, `requires table`), columns after `alias.`, `$params`, schema tables, local/exported `fn` and `expr` definitions, bundled Postgres built-ins, and file/package import paths.
 - **Auto-imports** — accepting a completion for an exported function from a dependency or `pg/unsafe` automatically inserts the `from '...' import ...;` statement at the top of the file.
 - **Go to definition, Find references, and Rename** — works across `.sqlm` modules and jumps directly into `.sqlm/schema.sql`.
 - **Signature help** — parameter hints while typing `fn(...)`, `expr(...)`, and Postgres built-in calls.

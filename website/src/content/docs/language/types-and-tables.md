@@ -47,17 +47,30 @@ export fn for_org($rows table { org_id text, .. }, $org_id text) as (
 
 ## `from`-first syntax & implicit `select *`
 
-`sqlm` supports both standard SQL (`select ... from ...`) and `from`-first ordering:
+`sqlm` supports standard SQL (`select ... from ...`) as well as `from`-first ordering — with `select` either before or after `order by` / `limit` / locking clauses:
 
 ```sqlm
 export fn active_users() as (
   from users
   where deleted_at is null
 );
+
+query recent_users($limit integer) as (
+  from active_users()
+  order by created_at desc
+  limit $limit
+  select id, email, created_at
+);
 ```
 
 - Putting `from` first lets editor autocomplete know every table and column in scope before you write `select`.
 - Omitting `select` in a `from`-first query implies `select *`.
+- Output columns must have a deterministic name: computed expressions like `count(*)` or `a + b` require an explicit `as <alias>` so generated code never produces `?column?`.
+- Aggregate calls support inline `order by`, such as `string_agg(name, ', ' order by name asc)` and `array_agg(tag order by tag)`.
+
+## Schema snapshots & `schema.sql`
+
+Hand-written or pulled `.sqlm/schema.sql` files support `CREATE TABLE [IF NOT EXISTS]`, `PRIMARY KEY` / `UNIQUE` constraints (used to verify `query one` / `mut one`), `CREATE DOMAIN`, Postgres `serial` / `bigserial` / `smallserial` types, and ignore auxiliary DDL like `CREATE [UNIQUE] INDEX`.
 
 ## Schema-qualified tables
 

@@ -63,4 +63,6 @@ pub use resolver::{
     resolve_project_with_overrides,
 };
 pub use schema::{ColumnSchema, Schema, TableSchema, load_schema, parse_schema};
-pub use types::{ColumnType, RowType, Signature, TypeChecker, ValueType, normalize_pg_type};
+pub use types::{
+    ColumnType, RowCardinality, RowType, Signature, TypeChecker, ValueType, normalize_pg_type,
+};

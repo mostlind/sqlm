@@ -9,7 +9,7 @@ When run inside a directory containing `sqlm.toml` (or any subdirectory), `sqlm`
 
 | Command | Description |
 | :--- | :--- |
-| `sqlm init` | Initialize a new `sqlm.toml` in the current directory (interactive by default; pass `--yes --pull` for scripts/CI) |
+| `sqlm init` | Initialize `sqlm.toml`, starter `.sqlm/schema.sql`, and `example.sqlm` in the current directory (interactive by default; pass `--yes --pull` for scripts/CI) |
 | `sqlm schema pull` | Introspect Postgres via `pg_catalog` and write DDL to `.sqlm/schema.sql` |
 | `sqlm check [<file>...]` | Parse, resolve imports, and type/nullability-check `.sqlm` files; prints inferred signatures |
 | `sqlm build [<file>...]` | Compile `query` and `mut` entry points into plain Postgres SQL (`--out-dir <dir>` writes one `.sql` per entry point) |
@@ -55,8 +55,8 @@ edition = "2026"
 # Environment variable read by `sqlm schema pull` (default: DATABASE_URL)
 database_url_env = "DATABASE_URL"
 
-# Directories or files containing .sqlm source modules
-sources = ["sql"]
+# Directories or files containing .sqlm source modules (default from `sqlm init`: ["."])
+sources = ["."]
 
 # Optional default output directory for `sqlm build`
 out_dir = "dist/sql"

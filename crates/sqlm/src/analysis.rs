@@ -2192,8 +2192,12 @@ fn top_level_keyword_completions(prefix: &str) -> Vec<CompletionEntry> {
             .with_snippet("expr $1($2) as (\n\t$0\n);"),
         CompletionEntry::new("query", "read-only entry point for build and codegen", CompletionKind::Keyword)
             .with_snippet("query $1($2) as (\n\t$0\n);"),
+        CompletionEntry::new("query one", "single-row read-only entry point (compiler-verified ≤ 1 row)", CompletionKind::Keyword)
+            .with_snippet("query one $1($2) as (\n\t$0\n);"),
         CompletionEntry::new("mut", "data-modifying entry point for build and codegen", CompletionKind::Keyword)
             .with_snippet("mut $1($2) as (\n\t$0\n);"),
+        CompletionEntry::new("mut one", "single-row data-modifying entry point (compiler-verified ≤ 1 row)", CompletionKind::Keyword)
+            .with_snippet("mut one $1($2) as (\n\t$0\n);"),
         CompletionEntry::new("requires table", "declare a required table contract", CompletionKind::Keyword)
             .with_snippet("requires table $1 {\n\t$0\n};"),
     ]

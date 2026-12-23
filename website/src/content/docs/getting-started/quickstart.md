@@ -13,13 +13,13 @@ Run `sqlm init` in your repository root:
 sqlm init
 ```
 
-This creates a `sqlm.toml` file (pass `--yes --pull` to accept defaults and pull your schema immediately):
+This creates `sqlm.toml`, a starter `.sqlm/schema.sql`, and an `example.sqlm` file (pass `--yes --pull` to accept defaults and pull your live Postgres schema immediately):
 
 ```toml title="sqlm.toml"
 schema = ".sqlm/schema.sql"
 dialect = "postgres"
 database_url_env = "DATABASE_URL"
-sources = ["sql"]
+sources = ["."]
 ```
 
 ## 2. Snapshot your Postgres schema
@@ -43,9 +43,9 @@ create table users (
 
 ## 3. Write your first two modules
 
-Create a reusable soft-delete helper in `sql/filters.sqlm`:
+Create a reusable soft-delete helper in `filters.sqlm`:
 
-```sqlm title="sql/filters.sqlm"
+```sqlm title="filters.sqlm"
 -- Accepts any table with `deleted_at` and preserves every other column.
 export fn active($rows table { deleted_at timestamp?, .. }) as (
   from $rows
@@ -53,13 +53,13 @@ export fn active($rows table { deleted_at timestamp?, .. }) as (
 );
 ```
 
-Import and use it in `sql/users.sqlm`:
+Import and use it in `users.sqlm`:
 
-```sqlm title="sql/users.sqlm"
+```sqlm title="users.sqlm"
 from './filters.sqlm' import active;
 
--- Fetch a non-deleted user by ID.
-query get_user($id text) as (
+-- Fetch a non-deleted user by ID (compiler-verified <= 1 row via PRIMARY KEY).
+query one get_user($id text) as (
   from active(users)
   where id = $id
   select id, email
@@ -75,7 +75,7 @@ sqlm check
 ```
 
 ```text
-get_user($id text) -> {id text, email text?}
+users.sqlm: get_user($id text) → {id text!, email text?}?
 ```
 
 Compile all `query` and `mut` entry points into standalone Postgres SQL:
@@ -85,7 +85,7 @@ sqlm build
 ```
 
 ```sql
--- get_user: get_user($id text) -> {id text, email text?}
+-- get_user: get_user($id text) → {id text!, email text?}?
 SELECT id, email
 FROM (
   SELECT *

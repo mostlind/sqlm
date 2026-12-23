@@ -108,6 +108,7 @@ impl Param {
 pub struct Definition {
     pub kind: DefKind,
     pub exported: bool,
+    pub single_row: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub body: Option<Stmt>,
@@ -329,6 +330,7 @@ pub struct CallExpr {
     pub raw_name: String,
     pub distinct: bool,
     pub args: Vec<Expr>,
+    pub order_by: Vec<OrderItem>,
     pub range: TextRange,
 }
 
@@ -937,6 +939,16 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
         _ => return None,
     };
     idx += 1;
+    let mut single_row = false;
+    if matches!(kind, DefKind::Query | DefKind::Mut)
+        && toks
+            .get(idx)
+            .is_some_and(|t| t.text().eq_ignore_ascii_case("one"))
+        && toks.get(idx + 1).is_some_and(|t| t.kind().is_soft_ident())
+    {
+        single_row = true;
+        idx += 1;
+    }
     let name = toks.get(idx).map(ident_text)?;
 
     let mut params = Vec::new();
@@ -1021,6 +1033,7 @@ fn lower_def(node: &SyntaxNode, errors: &mut Vec<Diagnostic>) -> Option<Definiti
     Some(Definition {
         kind,
         exported,
+        single_row,
         name,
         params,
         body,
@@ -1837,12 +1850,27 @@ fn lower_call(node: &SyntaxNode) -> Option<CallExpr> {
         name_tok.text().to_string()
     };
     let distinct = toks.iter().any(|t| t.kind() == SyntaxKind::DISTINCT_KW);
-    let args = node.children().filter_map(|c| lower_expr(&c)).collect();
+    let mut args = Vec::new();
+    let mut order_by = Vec::new();
+    for child in node.children() {
+        if child.kind() == SyntaxKind::ORDER_BY_CLAUSE {
+            for item in child.children() {
+                if item.kind() == SyntaxKind::ORDER_ITEM {
+                    if let Some(oi) = lower_order_item(&item) {
+                        order_by.push(oi);
+                    }
+                }
+            }
+        } else if let Some(e) = lower_expr(&child) {
+            args.push(e);
+        }
+    }
     Some(CallExpr {
         name,
         raw_name,
         distinct,
         args,
+        order_by,
         range: node.text_range(),
     })
 }

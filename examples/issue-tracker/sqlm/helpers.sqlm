@@ -1,0 +1,64 @@
+-- Reusable expressions and table functions shared across queries and mutations.
+
+-- Whether an issue is past its due date and not yet completed.
+export expr is_overdue($status text?, $due_at timestamptz?) as (
+  coalesce($status <> 'done' and $due_at < now(), false)
+);
+
+-- Sort rank for issue priorities (urgent first).
+export expr priority_rank($priority text) as (
+  case $priority
+    when 'urgent' then 1
+    when 'high' then 2
+    when 'medium' then 3
+    else 4
+  end
+);
+
+-- Row-polymorphic soft-delete filter: works on any table with a nullable `deleted_at`.
+export fn active($rows table { deleted_at timestamptz? }) as (
+  from $rows
+  where deleted_at is null
+);
+
+-- Active (non-deleted) issues belonging to a project.
+export fn project_issues($project_id bigint) as (
+  from active(issues)
+  where project_id = $project_id
+);
+
+-- Active comment counts per issue.
+export fn issue_comment_counts() as (
+  from active(comments)
+  group by issue_id
+  select issue_id, count(*) as comment_count
+);
+
+-- Searchable, filterable view of a project's active issues.
+export fn filtered_issues(
+  $project_id bigint,
+  $status text?,
+  $priority text?,
+  $assignee text?,
+  $label text?,
+  $search text?
+) as (
+  from project_issues($project_id) i
+  where ($status is null or i.status = $status)
+    and ($priority is null or i.priority = $priority)
+    and ($assignee is null or i.assignee = $assignee)
+    and (
+      $label is null
+      or exists (
+        from issue_labels il
+        join labels l on l.id = il.label_id
+        where il.issue_id = i.id and l.name = $label
+        select 1
+      )
+    )
+    and (
+      $search is null
+      or i.title ilike '%' || $search || '%'
+      or i.body ilike '%' || $search || '%'
+    )
+);
