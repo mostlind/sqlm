@@ -378,6 +378,32 @@ fn collect_sqlm_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// Like `collect_sqlm_files`, but rejects inputs that would otherwise be
+/// silently dropped: a path that does not exist, a file that is not a
+/// `.sqlm` file, or a set of inputs containing no `.sqlm` files at all.
+/// Without this, a renamed `sources` directory or a typo'd path makes
+/// `check` / `build` / `gen` succeed on zero files.
+fn collect_sqlm_files_checked(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    for p in inputs {
+        if !p.exists() {
+            return Err(format!("Input path '{}' does not exist", p.display()));
+        }
+        if p.is_file() && !p.extension().is_some_and(|e| e == "sqlm") {
+            return Err(format!("Input file '{}' is not a .sqlm file", p.display()));
+        }
+    }
+    let files = collect_sqlm_files(inputs);
+    if files.is_empty() {
+        let listed = inputs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("No .sqlm files found in: {listed}"));
+    }
+    Ok(files)
+}
+
 fn print_diagnostics(diags: &[Diagnostic]) {
     let s = Style::stderr();
     for d in diags {
@@ -1048,7 +1074,13 @@ fn run_check(args: &[String]) -> ExitCode {
         }
     };
 
-    let files = collect_sqlm_files(&raw_inputs);
+    let files = match collect_sqlm_files_checked(&raw_inputs) {
+        Ok(files) => files,
+        Err(msg) => {
+            eprint_err(&msg);
+            return ExitCode::FAILURE;
+        }
+    };
     let Some(project) = resolve_or_report(&files, schema, cfg.as_ref()) else {
         return ExitCode::FAILURE;
     };
@@ -1105,7 +1137,13 @@ fn run_build(args: &[String]) -> ExitCode {
         }
     };
 
-    let files = collect_sqlm_files(&raw_inputs);
+    let files = match collect_sqlm_files_checked(&raw_inputs) {
+        Ok(files) => files,
+        Err(msg) => {
+            eprint_err(&msg);
+            return ExitCode::FAILURE;
+        }
+    };
     let Some(project) = resolve_or_report(&files, schema, cfg.as_ref()) else {
         return ExitCode::FAILURE;
     };
@@ -1271,7 +1309,13 @@ fn run_gen(args: &[String]) -> ExitCode {
         }
     };
 
-    let files = collect_sqlm_files(&raw_inputs);
+    let files = match collect_sqlm_files_checked(&raw_inputs) {
+        Ok(files) => files,
+        Err(msg) => {
+            eprint_err(&msg);
+            return ExitCode::FAILURE;
+        }
+    };
     let Some(project) = resolve_or_report(&files, schema, cfg.as_ref()) else {
         return ExitCode::FAILURE;
     };
