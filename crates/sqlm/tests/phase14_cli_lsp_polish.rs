@@ -545,3 +545,90 @@ create table scores (
 
     let _ = std::fs::remove_dir_all(&app_dir);
 }
+
+#[test]
+fn test_cli_rejects_missing_non_sqlm_and_empty_inputs() {
+    let base = unique_temp_dir("cli_bad_inputs");
+    let bin = env!("CARGO_BIN_EXE_sqlm");
+    write_file(
+        &base.join("schema.sql"),
+        "create table users (id text primary key);\n",
+    );
+    write_file(
+        &base.join("users.sqlm"),
+        "query get_user($id text) as (from users where id = $id select id);\n",
+    );
+    write_file(&base.join("README.md"), "# not sqlm\n");
+    std::fs::create_dir_all(base.join("empty")).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .current_dir(&base)
+            .args(args)
+            .output()
+            .expect("run sqlm")
+    };
+
+    // A missing input path must fail instead of succeeding on zero files.
+    for cmd in ["check", "build"] {
+        let out = run(&[cmd, "--schema", "schema.sql", "missing-dir/"]);
+        assert!(
+            !out.status.success(),
+            "{cmd} on a missing path should fail:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("does not exist"),
+            "{cmd} stderr should name the problem: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = run(&[
+        "gen",
+        "--schema",
+        "schema.sql",
+        "--lang",
+        "python",
+        "missing-dir/",
+    ]);
+    assert!(!out.status.success(), "gen on a missing path should fail");
+
+    // A non-.sqlm file and an empty directory are rejected too.
+    let out = run(&["check", "--schema", "schema.sql", "README.md"]);
+    assert!(!out.status.success(), "check on README.md should fail");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a .sqlm file"),
+        "stderr should name the problem: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["check", "--schema", "schema.sql", "empty/"]);
+    assert!(!out.status.success(), "check on an empty dir should fail");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("No .sqlm files found"),
+        "stderr should name the problem: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A sqlm.toml whose sources directory was renamed must not pass either.
+    write_file(
+        &base.join("sqlm.toml"),
+        "schema = \"schema.sql\"\nsources = [\"renamed-sql\"]\n",
+    );
+    let out = run(&["check"]);
+    assert!(
+        !out.status.success(),
+        "check with a missing sources dir should fail"
+    );
+
+    // The valid file still checks cleanly.
+    let out = run(&["check", "--schema", "schema.sql", "users.sqlm"]);
+    assert!(
+        out.status.success(),
+        "check on users.sqlm should succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
